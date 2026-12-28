@@ -1,0 +1,650 @@
+old_path	new_path	module	reason	decide
+bench/safetensors.h	engine/exl3/safetensors.h	exl3	Checkpoint container reader (mmap, JSON header, tensor bounds). Six engine headers include it from bench/.	Decision (Oct 10): move it.
+engine/ablation.h	engine/layers/ablation.h	layers	Host half of the opt-in HC write-back edit (CRUCIBLE_ABLATE).	
+engine/layers/ablation_core.h	engine/layers/ablation_core.h	layers	Family-agnostic pure-host Rank-1/Rank-2 ablation parser, SHA-256, packing, and FP32/FP64 references.	New file (ablate-v04424); tests/ablation_test.cpp.
+engine/ablation_device.h	engine/layers/ablation_device.h	layers	Device half of the HC write-back edit.	
+engine/layers/ablation_ext_device.h	engine/layers/ablation_ext_device.h	layers	Device half of the extended Qwen4 ablation write (abl_attn_in, abl_routed, abl_shexp).	New file (qwen4-ablate); tests/qwen4_ablation_kernel_test.hip.
+engine/layers/ablation_inplace_device.h	engine/layers/ablation_inplace_device.h	layers	Standalone gfx1151 in-place Rank-1/Rank-2 ablation kernels for GLM-5.3-Flash and Inkling-2-Mini.	New file (ablate-v04424); tests/ablation_inplace_kernel_test.hip.
+engine/model/flashnext/active_config.h	engine/model/flashnext/active_config.h	model/flashnext	One stderr line at engine start: set CRUCIBLE_* switches and the MTP sidecar by size and sha prefix.	
+engine/balanced_items.h	engine/exl3/balanced_items.h	exl3	Dense EXL3 work lists per column block.	
+engine/batch_admission.h	engine/runtime/batch_admission.h	runtime	Memory admission for batched streams.	
+engine/batch_cli.h	engine/cli/batch_cli.h	cli	Greedy multi-stream CLI mode.	
+engine/batch_contract.h	engine/runtime/batch_contract.h	runtime	CPU checks before a stream advances its retained prefix.	
+engine/batch_conversation_cache.h	engine/serve/batch_conversation_cache.h	serve	LRU of conversation states owned by the batched serve worker.	
+engine/ffi/glm5next_reserved_frontiers.h	engine/ffi/glm5next_reserved_frontiers.h	ffi	Slot-owned device history and bounded pinned cuts for GLM text retries and extensions.	Used by the GLM-5.3-Flash HIP serving backend.
+engine/batch_forward.h	engine/runtime/batch_forward.h	runtime	Fragment inside class Engine: packed multi-row forward.	
+engine/batch_inputs.h	engine/runtime/batch_inputs.h	runtime	Row input lifetime for queued device copies.	
+engine/batch_mtp_history.h	engine/serve/batch_mtp_history.h	serve	MTP history for batched serve requests.	
+engine/batch_options.h	engine/cli/batch_options.h	cli	Batch CLI option parsing.	
+engine/batch_session.h	engine/serve/batch_session.h	serve	Batched serve session: one caller owns the engine.	
+engine/batch_spec_contract.h	engine/runtime/batch_spec_contract.h	runtime	Span checks before a request changes recurrent state.	
+engine/batch_spec_forward.h	engine/runtime/batch_spec_forward.h	runtime	Fragment inside class Engine: packed verification.	
+engine/batch_state_disk.h	engine/serve/batch_state_disk.h	serve	Disk tier of batched serve.	
+engine/serve/handover_spill.h	engine/serve/handover_spill.h	serve	Release plan for a refused slot tail: lazy spill for every release, bounded handover drain.	New file (cache-epoch); tests/handover_spill_test.cpp.
+engine/serve/miss_ledger.h	engine/serve/miss_ledger.h	serve	Miss ledger of batched serve: closed word sets, the verdict of one open, the release line (start plan B1a).	New file; tests/miss_ledger_test.cpp.
+engine/serve/serve_line.h	engine/serve/serve_line.h	serve	Serve JSON-line limit that follows the context, and the block line reader of both serve loops.	New file; tests/serve_line_test.cpp.
+engine/serve/state_stop.h	engine/serve/state_stop.h	serve	Stop rule of the disk tier: flush time and the stop signals that a tier engine outlives.	New file (stop-fit); tests/state_stop_test.cpp.
+engine/batched_serve.h	engine/serve/batched_serve.h	serve	Batched serve protocol loop.	
+engine/serve/batch_event.h	engine/serve/batch_event.h	serve	The event of the batched session and its done and step fields.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_hooks.h	engine/serve/batch_session_hooks.h	serve	The hook set of the batched session: caches, disk, drafts and remote prefill.	New file; tests/batch_session_test.cpp.
+engine/serve/draft_caps.h	engine/serve/draft_caps.h	serve	The draft row caps of one shared verification pass.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_validate.h	engine/serve/batch_session_validate.h	serve	BatchSession members: the request checks before an open.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_open.h	engine/serve/batch_session_open.h	serve	BatchSession members: slot choice, claim, cache restore and the open report.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_slots.h	engine/serve/batch_session_slots.h	serve	BatchSession members: append, fork, pause, end and close of a slot.	New file; tests/batch_append_test.cpp, tests/batch_fork_test.cpp.
+engine/serve/batch_session_copies.h	engine/serve/batch_session_copies.h	serve	BatchSession members: twin and prefix copies between slots.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_launch.h	engine/serve/batch_session_launch.h	serve	BatchSession members: the plan of one prefill launch (rows, cuts and save points).	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_prefill.h	engine/serve/batch_session_prefill.h	serve	BatchSession members: one prefill chunk, alone or in a bucket.	New file; tests/prefill_join_test.cpp.
+engine/serve/batch_session_decode.h	engine/serve/batch_session_decode.h	serve	BatchSession members: decode steps and speculative verification.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_session_publish.h	engine/serve/batch_session_publish.h	serve	BatchSession members: sampled tokens to events, commits and request ends.	New file; tests/batch_session_test.cpp.
+engine/serve/batch_mtp_slots.h	engine/serve/batch_mtp_slots.h	serve	Shared MTP carry buffers of the batched slots.	New file; tests/test_carry_bytes.py.
+engine/serve/batch_prefix_cache.h	engine/serve/batch_prefix_cache.h	serve	BatchPrefixCacheT: the prefix caches of batched serve (slot, host and disk).	New file; tests/test_lazy_order.py.
+engine/serve/batch_prefix_hooks.h	engine/serve/batch_prefix_hooks.h	serve	BatchPrefixCacheT members: the session hooks that reach the caches.	New file; tests/test_lazy_order.py.
+engine/serve/batch_prefix_restore.h	engine/serve/batch_prefix_restore.h	serve	BatchPrefixCacheT members: restores from the slot, host and disk tiers.	New file; tests/test_lazy_order.py.
+engine/serve/batch_prefix_save.h	engine/serve/batch_prefix_save.h	serve	BatchPrefixCacheT members: snapshots, prefill cuts and saves.	New file; tests/test_lazy_order.py.
+engine/serve/batch_prefix_disk.h	engine/serve/batch_prefix_disk.h	serve	BatchPrefixCacheT members: spill, staging and flush of the disk tier.	New file; tests/batch_state_disk_test.cpp.
+engine/serve/paged_pd_bridge.h	engine/serve/paged_pd_bridge.h	serve	PagedPdBridgeT: remote prefill hooks of the paged KV pool.	New file; tests/pd_native_test.cpp.
+engine/serve/batch_spec_decoder.h	engine/serve/batch_spec_decoder.h	serve	BatchSpecDecoderT: the MTP draft state of each batched request.	New file; tests/test_draft_stop.py, tests/test_carry_bytes.py.
+engine/serve/batch_spec_warmup.h	engine/serve/batch_spec_warmup.h	serve	BatchSpecDecoderT members: open, resume and MTP warm-up of a request.	New file; tests/test_draft_stop.py.
+engine/serve/batch_spec_propose.h	engine/serve/batch_spec_propose.h	serve	BatchSpecDecoderT members: solo and grouped draft chains.	New file; tests/test_draft_stop.py.
+engine/serve/batch_spec_accept.h	engine/serve/batch_spec_accept.h	serve	BatchSpecDecoderT members: acceptance of the verified drafts.	New file; tests/test_draft_stop.py.
+engine/batched_serve_protocol.h	engine/serve/batched_serve_protocol.h	serve	Batched serve commands.	
+engine/batched_serve_settings.h	engine/serve/batched_serve_settings.h	serve	Batched serve startup settings.	
+engine/serve/batch_serve_loop.h	engine/serve/batch_serve_loop.h	serve	The command loop, ready line and output sink of batched serve (CPU code; the CLI and the serve line share it).	New file (Pillar 2 M2); tests/batch_serve_loop_test.cpp.
+engine/bounds.h	engine/runtime/bounds.h	runtime	Request bounds checked before upload or cache write.	
+engine/cache_status.h	engine/serve/cache_status.h	serve	Cache visibility fields for the serve protocol.	
+engine/cache_storage.h	engine/layers/cache_storage.h	layers	KV and state storage addresses that ops.h reads.	Could be model/flashnext (state layout), but then ops.h -> cache_storage.h is upward.
+engine/common.h	engine/gfx1151/common.h	gfx1151	Wave32 device helpers (HIP_OK, wave sums).	Includes the load and transform helpers.
+engine/gfx1151/cache_hints.h	engine/gfx1151/cache_hints.h	gfx1151	Raw buffer descriptors and load hints.	tests/gfx1151_primitives_test.hip.
+engine/gfx1151/channel_stagger.h	engine/gfx1151/channel_stagger.h	gfx1151	Channel offsets and cyclic tile order.	tests/channel_stagger_test.cpp.
+engine/gfx1151/dual_dot.h	engine/gfx1151/dual_dot.h	gfx1151	Ordered pairs of FP16 dot products.	tests/gfx1151_primitives_test.hip.
+engine/gfx1151/exl3_k4_ring_gemm.cuh	engine/gfx1151/exl3_k4_ring_gemm.cuh	gfx1151	Wave-specialized 1:7 LdsStreamRing EXL3 K=4 prefill GEMM kernel (zero spills, 4 KiB LDS).	New file (v0.45.2); tests/test_huffman_silicon_v0452_gpu.hip.
+engine/gfx1151/huffman_bf16_codec.h	engine/gfx1151/huffman_bf16_codec.h	gfx1151	Shared 0-ULP Wave32 BF16 exponent-Huffman codec, F16 exactness gate, and single-blob packer.	New file (v0.45.2); tests/huffman_bf16_codec_test.cpp.
+engine/gfx1151/huffman_bf16_gemv.cuh	engine/gfx1151/huffman_bf16_gemv.cuh	gfx1151	Zero-spill Wave32 gfx1151 BF16 Huffman-in-LDS GEMV, superblock, unpack, and draft kernels.	New file (v0.45.2); tests/test_huffman_silicon_v0452_gpu.hip.
+engine/gfx1151/stride_pad.h	engine/gfx1151/stride_pad.h	gfx1151	LPDDR5X bank-camping stride padding and MALL-resident MoE expert-band planner helpers.	New file (v0.45.2); tests/stride_mall_v0452_test.cpp.
+engine/gfx1151/wht128_dpp.h	engine/gfx1151/wht128_dpp.h	gfx1151	Wave32 Hadamard transforms.	tests/gfx1151_primitives_test.hip.
+engine/conversation_admission.h	engine/runtime/conversation_admission.h	runtime	Chunk reuse rules for growing conversations.	
+engine/conversation_cache.h	engine/runtime/conversation_cache.h	runtime	Immutable conversation cache entries.	
+engine/conversation_resume.h	engine/runtime/conversation_resume.h	runtime	Resume metadata for a prefix.	
+engine/conversation_snapshot.h	engine/runtime/conversation_snapshot.h	runtime	Fragment after class Engine: snapshot copies.	
+engine/decode_policy.h	engine/runtime/decode_policy.h	runtime	User-facing decode defaults.	
+engine/decode_split.h	engine/exl3/decode_split.h	exl3	Split policy shared by EXL3 plan building and front tile order.	
+engine/decode_support.h	engine/exl3/decode_support.h	exl3	Supported EXL3 decode capabilities.	
+engine/exl3/embed_trellis.h	engine/exl3/embed_trellis.h	exl3	Host codec for ExLlamaV3 trellis-quantized token embeddings (embed_tokens.trellis and signs).	New file (turboderp EXL3 embed); tests/embed_trellis_test.cpp.
+engine/dense_rows.h	engine/layers/dense_rows.h	layers	Multi-row fp16 matvec (router, PLE dense).	
+engine/device_zero.h	engine/runtime/device_zero.h	runtime	Zero-span check for gen --jobs state.	
+engine/draft_adapt.h	engine/runtime/draft_adapt.h	runtime	Draft block selection.	
+engine/draft_dense.h	engine/runtime/draft_dense.h	runtime	Draft-only fp16 weights.	Could be layers/ if the draft head becomes a layer kind.
+engine/draft_head_policy.h	engine/runtime/draft_head_policy.h	runtime	Proposal head choice.	
+engine/draft_ops.h	engine/runtime/draft_ops.h	runtime	Draft-only sampling kernels.	
+engine/draft_overlap.h	engine/runtime/draft_overlap.h	runtime	Fragment in engine.hip: draft overlap.	
+engine/draft_policy.h	engine/runtime/draft_policy.h	runtime	CPU proposal helpers.	
+engine/draft_value.h	engine/runtime/draft_value.h	runtime	Value-aware draft length.	
+engine/runtime/draft_accept.h	engine/runtime/draft_accept.h	runtime	Draft acceptance prior from the MTP margin (moved down from cli).	
+engine/runtime/dflash_tree.h	engine/runtime/dflash_tree.h	runtime	Shared DFlash2 and NemoChonk verification topology, ancestor paths and row compaction.	Tests: tests/dflash_tree_test.cpp.
+engine/runtime/dflash_accept.h	engine/runtime/dflash_accept.h	runtime	Shared linear and tree target verification and sparse rejection sampling.	Tests: tests/dflash_tree_test.cpp.
+engine/runtime/dflash_lookup_greedy.h	engine/runtime/dflash_lookup_greedy.h	runtime	Greedy DFlash2 and prompt lookup decode loop shared by gen_cli.h and CPU property tests.	New file (tdlk-review M1); tests/dflash_lookup_prop_test.cpp.
+engine/runtime/draft_stop.h	engine/runtime/draft_stop.h	runtime	No draft row after a stop ID or past the token limit.	
+engine/runtime/gen_options.h	engine/runtime/gen_options.h	runtime	Generation options and draft selection rules (moved down from cli).	
+engine/runtime/kv_page_pool.h	engine/runtime/kv_page_pool.h	runtime	Unified dynamic 64-token paged KV pool, refcounted prefix tree, and strict FIFO admission controller.	Tests: tests/kv_page_pool_test.cpp.
+engine/runtime/kv_pool_release.h	engine/runtime/kv_pool_release.h	runtime	On-demand release of paged KV tail segments and its JSON reply.	Tests: tests/qwen4_unified_kv_test.cpp.
+engine/runtime/kv_spill_budget.h	engine/runtime/kv_spill_budget.h	runtime	Daily wear cap, MB/s token bucket, bounded queue, and thermal gate for async KV spill.	Tests: tests/kv_page_pool_test.cpp.
+engine/runtime/qwen4_kv_pool.h	engine/runtime/qwen4_kv_pool.h	runtime	Qwen4 unified dynamic paged KV controller, prefix checkpoints, thermal SSD spill, LIFO pause, and kv-pool JSON.	Tests: tests/qwen4_unified_kv_test.cpp.
+engine/runtime/kv_spill_policy.h	engine/runtime/kv_spill_policy.h	runtime	Shared paged KV write-through, checkpoint, shutdown and reload policy.	Tests: tests/nemochonk/test_session.cc, tests/qwen4_unified_kv_test.cpp.
+engine/runtime/kv_segment_controller.h	engine/runtime/kv_segment_controller.h	runtime	Shared paged KV segment growth and contraction, SSD spill flow, host checkpoint store and kv-pool JSON.	Tests: tests/paged_kv_coordinator_test.cpp.
+engine/runtime/paged_kv_coordinator.h	engine/runtime/paged_kv_coordinator.h	runtime	Slot-mapped paged KV admission, decode growth, LIFO pause and release for GLM-5.3 and DeepSeek-V4.1.	Tests: tests/paged_kv_coordinator_test.cpp.
+engine/runtime/prefill_checkpoints.h	engine/runtime/prefill_checkpoints.h	runtime	Shared pure-host prefill checkpoint alignment, periodic/breakpoint planning, parser, and budget warnings.	New file (feat/prefill-checkpoints-347); tests/prefill_checkpoints_test.cpp.
+engine/runtime/kv_spill_io.h	engine/runtime/kv_spill_io.h	runtime	Bounded async SSD spill writer, SHA-256 verified page reload, and NVMe Sensor 2 thermal reader.	Tests: tests/nemochonk/test_session.cc.
+engine/runtime/kv_spill_storage.h	engine/runtime/kv_spill_storage.h	runtime	Resolve --state-dir mount, dm/md/Btrfs/ZFS/NVMe multipath topology to backing NVMe controllers.	Tests: tests/kv_spill_thermal_test.cpp.
+engine/runtime/kv_spill_zfs.h	engine/runtime/kv_spill_zfs.h	runtime	Bounded posix_spawn OpenZFS pool member enumeration for KV-spill thermal scoping.	Tests: tests/kv_spill_thermal_test.cpp.
+engine/runtime/kv_write_ledger.h	engine/runtime/kv_write_ledger.h	runtime	Daily SSD write ledger of all paged KV engines on one state folder: add and rename under write-ledger.lock.	New file: moved out of kv_spill_io.h; tests/kv_spill_store_test.cpp.
+engine/runtime/nvme_controller.h	engine/runtime/nvme_controller.h	runtime	NVMe controller sysfs identity parsing shared by spill storage resolution and hwmon thermal reader.	Tests: tests/kv_spill_thermal_test.cpp.
+engine/runtime/prefill_rows.h	engine/runtime/prefill_rows.h	runtime	Prefill row limits (moved down from engine.hip).	
+engine/draft_vocab.h	engine/runtime/draft_vocab.h	runtime	Embedded draft vocabulary selection.	
+engine/draft_warmup.h	engine/runtime/draft_warmup.h	runtime	Bounded auxiliary prefix for proposals.	
+engine/dump_io.h	engine/runtime/dump_io.h	runtime	Checked residual dump output.	
+engine/engine.hip	engine/engine.hip	engine	The one translation unit: class Engine, its fragments and main.	Stays at engine/ (advice: do not split engine.hip now). Its own module is the TU root.
+engine/exl3.h	engine/exl3/exl3.h	exl3	EXL3 linear op: input transform, matvec, output transform.	
+engine/exl3_ring.h	engine/exl3/exl3_ring.h	exl3	Opt-in dense EXL3 ring schedule.	
+engine/expert_count.h	engine/layers/expert_count.h	layers	Measurement: distinct routed experts per MoE call.	
+engine/fixed_state.h	engine/model/flashnext/fixed_state.h	model/flashnext	Fixed-size sequence state list (state layout).	
+engine/exl3/front6.h	engine/exl3/front6.h	exl3	Wave-local front-order K6 projection pipeline.	New file.
+engine/front_order.h	engine/exl3/front_order.h	exl3	Front tile order of dense EXL3 matrices.	
+engine/gdn_rows.h	engine/layers/gdn_rows.h	layers	GDN kernel for R = 2..8 rows.	
+engine/gen_cli.h	engine/cli/gen_cli.h	cli	The gen command (RunGen).	
+engine/gen_job_state.h	engine/cli/gen_job_state.h	cli	State checks between gen --jobs captures.	
+engine/gen_jobs.h	engine/cli/gen_jobs.h	cli	gen --jobs driver.	
+engine/generation.h	engine/runtime/generation.h	runtime	Greedy decode and verification steps.	
+engine/geometry.h	engine/model/flashnext/geometry.h	model/flashnext	Model config leaf (named geometry). Every layer may include it.	Config leaf exception: any module may include it; it includes nothing.
+engine/hc_wmma.h	engine/layers/hc_wmma.h	layers	Decode HC read on WMMA.	
+engine/hc_int8.h	engine/layers/hc_int8.h	layers	Int8 HC weights: layout and host quantizer (CRUCIBLE_HC_WMMA=2).	
+engine/layers/bf16_dispatch.h	engine/layers/bf16_dispatch.h	layers	Pure-host BF16 linear decode/prefill dispatch rule (keeps R<=kPackedRows on bit-exact <=16-row GEMV).	
+engine/layers/hc_wmma2.h	engine/layers/hc_wmma2.h	layers	Decode HC read on WMMA, exact rewrite (column groups, fragment order).	
+engine/layers/hc_mix_hi.h	engine/layers/hc_mix_hi.h	layers	CRUCIBLE_HC_MIX_HI switch (HC mix with the fp16 high half of t only): read, row blocks, the VALU-read refusal.	
+engine/layers/prefill_hc_hi.h	engine/layers/prefill_hc_hi.h	layers	Bulk prefill HC mid and mix launchers, and the high-half mix kernel (CRUCIBLE_HC_MIX_HI).	
+engine/layers/hc_frag.h	engine/layers/hc_frag.h	layers	Host reorders of HC weights into WMMA fragment orders.	
+engine/exl3/hc8_layout.h	engine/exl3/hc8_layout.h	exl3	Byte sizes of an int8 HC block, for the static arena plan (CRUCIBLE_HC_WMMA=2).	New file (hc8).
+engine/load_tasks.h	engine/exl3/load_tasks.h	exl3	Weight load task split (no HIP).	
+engine/lookahead.h	engine/exl3/lookahead.h	exl3	Static-weight lookahead for EXL3 rows.	
+engine/migration_wait.h	engine/gfx1151/migration_wait.h	gfx1151	Wait for the KFD migration counter.	
+engine/model.h	engine/model/flashnext/model.h	model/flashnext	Model weights, tensor names and load.	The EXL3 loader part could split into exl3/ later.
+engine/moe_chunk_map.h	engine/layers/moe_chunk_map.h	layers	Compact expert jobs for packed rows.	
+engine/moe_rows.h	engine/layers/moe_rows.h	layers	Row-sparse routed experts for verify rows.	
+engine/moe_shared_first.h	engine/layers/moe_shared_first.h	layers	Shared-expert-first plan order.	
+engine/moe_window_policy.h	engine/layers/moe_window_policy.h	layers	MoE window compile switch.	
+engine/mtp_bulk.h	engine/runtime/mtp_bulk.h	runtime	Bulk MTP warm-up.	
+engine/mtp_sidecar.h	engine/model/flashnext/mtp_sidecar.h	model/flashnext	MTP draft sidecar text.	
+engine/multimodal.h	engine/model/flashnext/multimodal.h	model/flashnext	Image request rules and mRoPE positions.	Request parsing could move to serve/. It includes the leaf sha256.h.
+engine/numerics.h	engine/layers/numerics.h	layers	Numerics mode (NUMERICS.md) for layer kernels.	
+engine/layers/keyed_noise.h	engine/layers/keyed_noise.h	layers	Shared host and device sampling noise by seed, position and token ID.	Tests: tests/inkling2/test_inkling2_dflash_gpu.hip.
+engine/model/inkling2/dflash_device_state.h	engine/model/inkling2/dflash_device_state.h	model/inkling2	Target taps, draft weights and device workspace for Inkling 2 DFlash.	Tests: tests/inkling2/test_inkling2_dflash_gpu.hip.
+engine/model/inkling2/gpu_dflash_runtime.h	engine/model/inkling2/gpu_dflash_runtime.h	model/inkling2	DFlash context updates and proposal generation for Inkling 2.	Tests: tests/inkling2/test_inkling2_dflash_gpu.hip.
+engine/ops.h	engine/layers/ops.h	layers	Non-EXL3 operators of the forward pass.	
+engine/packed_rows_option.h	engine/runtime/packed_rows_option.h	runtime	Rows of one packed verify pass (switch).	
+engine/packed_state.h	engine/layers/packed_state.h	layers	Kernel descriptor copies for ops.h.	
+engine/pass_rows.h	engine/runtime/pass_rows.h	runtime	Rows of one packed verify pass.	
+engine/persistent_gdn.h	engine/layers/persistent_gdn.h	layers	Persistent R=1 attention-side prototype.	
+engine/persistent_hc.h	engine/layers/persistent_hc.h	layers	HC read for the persistent kernel.	
+engine/persistent_ops.h	engine/layers/persistent_ops.h	layers	Generated reference contractions.	
+engine/pinned_allocator.h	engine/gfx1151/pinned_allocator.h	gfx1151	Locked-page allocator.	
+engine/pinned_buffer.h	engine/gfx1151/pinned_buffer.h	gfx1151	Fixed pinned transfer storage.	
+engine/gfx1151/uma_ring.h	engine/gfx1151/uma_ring.h	gfx1151	UMA zero-copy coherent CPU/GPU ping-pong ring (CRUCIBLE_UMA_OVERLAP).	tests/uma_ring_test.cpp.
+engine/plans.h	engine/exl3/plans.h	exl3	EXL3 linear plan descriptors.	
+engine/ple_host.h	engine/model/flashnext/ple_host.h	model/flashnext	PLE n-gram rows gathered on the CPU.	
+engine/prefill_bench.h	engine/cli/prefill_bench.h	cli	Fragment after class Engine: prefill bench mode.	
+engine/prefill_engine.inc	engine/runtime/prefill_engine.inc	runtime	Fragment inside class Engine: bulk prefill.	
+engine/prefill_front_check.h	engine/runtime/prefill_front_check.h	runtime	Engine-order check for MoE prefill tiles.	
+engine/prefill_hc.h	engine/layers/prefill_hc.h	layers	Prefill HC kernels.	
+engine/prefill_interleave.h	engine/runtime/prefill_interleave.h	runtime	Decode passes between prefill layers.	
+engine/prefill_items.h	engine/exl3/prefill_items.h	exl3	Input-transform item arithmetic.	
+engine/prefill_launch.h	engine/model/flashnext/prefill_launch.h	model/flashnext	Prefill row schedule constants.	Could be runtime/; kernels/prefill_moe.h includes it.
+engine/prefill_linear.h	engine/exl3/prefill_linear.h	exl3	Batched EXL3 prefill plans.	
+engine/prefill_moe.h	engine/layers/prefill_moe.h	layers	Prefill MoE transforms and combine.	
+engine/layers/prefill_moe_pair.h	engine/layers/prefill_moe_pair.h	layers	Prefill MoE M1: gate/up and the mid step in one kernel.	New file.
+engine/layers/prefill_moe_kset.h	engine/layers/prefill_moe_kset.h	layers	Prefill MoE M1: the K sets of the pair path (host only).	New file.
+engine/layers/prefill_moe_tile.h	engine/layers/prefill_moe_tile.h	layers	Prefill MoE 192-row tile kernels: gate/up with the mid step, and down (P1).	New file (owner prefill-moe).
+engine/prefill_plan_budget.h	engine/runtime/prefill_plan_budget.h	runtime	Prefill plan eviction rule.	
+engine/prefill_ple.h	engine/layers/prefill_ple.h	layers	Prefill PLE mix.	
+engine/prefill_prune.h	engine/runtime/prefill_prune.h	runtime	Partial last-layer pruning.	
+engine/prompt.h	engine/runtime/prompt.h	runtime	Prompt row schedule.	
+engine/qsa_capture.h	engine/layers/qsa_capture.h	layers	Opt-in QSA input capture.	
+engine/qsa_capture_policy.h	engine/layers/qsa_capture_policy.h	layers	Full or index-only QSA capture rule.	
+engine/qsa_union_lds.h	engine/layers/kernels/qsa_union_lds.h	layers/kernels	QSA union bitmap budget and staging layouts.	tests/qsa_union_stage_test.cpp.
+engine/layers/kernels/qsa_union_merge.h	engine/layers/kernels/qsa_union_merge.h	layers/kernels	Fixed-size merge of QSA selections beyond the bitmap budget.	tests/qsa_union_merge_test.cpp.
+engine/qsa_long.h	engine/layers/qsa_long.h	layers	Long-context QSA decode.	
+engine/retained_prefix.h	engine/runtime/retained_prefix.h	runtime	Recurrent-state prefix contract.	
+engine/ring_rows.h	engine/exl3/ring_rows.h	exl3	R > 1 dense EXL3 ring.	
+engine/row_policy.h	engine/exl3/row_policy.h	exl3	Row-dependent EXL3 launch selection.	
+engine/runtime/layer_loop.h	engine/runtime/layer_loop.h	runtime	The one trunk layer loop, RunTrunk.	New in train 20 (s-loop86); tests/test_layer_loops.py allows one trunk loop, here.
+engine/runtime_memory_policy.h	engine/gfx1151/runtime_memory_policy.h	gfx1151	SVM migration policy.	
+engine/sampling.h	engine/runtime/sampling.h	runtime	Filtered sampling.	
+engine/runtime/sampling_topk_gpu.h	engine/runtime/sampling_topk_gpu.h	runtime	Parallel top-k candidate selection for keyed sampling.	Bounded transfer with full-logit fallback.
+engine/sampling_generation.h	engine/runtime/sampling_generation.h	runtime	Sampled decode and rejection.	
+engine/runtime/sampling_shortlist.h	engine/runtime/sampling_shortlist.h	runtime	Bounded GPU candidate transfer for keyed verification.	New file.
+engine/runtime/sampling_penalty.h	engine/runtime/sampling_penalty.h	runtime	Presence, frequency and repetition penalties of a request (other engines semantics).	
+engine/sequence_state.h	engine/runtime/sequence_state.h	runtime	Mutable per-sequence state.	
+engine/serve.h	engine/serve/serve.h	serve	Serial serve loop (retires in train 19).	
+engine/serve_protocol.h	engine/serve/serve_protocol.h	serve	JSON-line request parsing.	
+engine/serve_settings.h	engine/serve/serve_settings.h	serve	Serve startup switches.	
+engine/serve/slot_base.h	engine/serve/slot_base.h	serve	Per-slot base snapshot of an incremental tail save.	New in tail-incr; tests/tail_incr_test.cpp SlotBaseLifecycle.
+engine/sha256.h	engine/runtime/sha256.h	runtime	SHA-256 for image and state digests. A leaf: standard library only (and <immintrin.h> on x86 hosts, for the SHA extensions).	Decision (Oct 10): a leaf that any file may include.
+engine/slot_checkpoint_io.h	engine/runtime/slot_checkpoint_io.h	runtime	Fragment after class Engine: slot checkpoint copies.	
+engine/slot_checkpoints.h	engine/runtime/slot_checkpoints.h	runtime	In-slot resume points.	
+engine/snapshot_bytes.h	engine/runtime/snapshot_bytes.h	runtime	Pinned snapshot chunk pool.	
+engine/spec_steps.h	engine/runtime/spec_steps.h	runtime	Speculative step timing.	
+engine/stage_arena.h	engine/runtime/stage_arena.h	runtime	Row buffer arena.	
+engine/runtime/stage_plan.h	engine/runtime/stage_plan.h	runtime	Byte plan of the prefill stage arena: which row buffers share bytes (host code, CPU-tested).	New in arena-trim; tests/stage_plan_test.cpp.
+engine/state_disk.h	engine/runtime/state_disk.h	runtime	NVMe tier for conversation states.	
+engine/static_layout.h	engine/model/flashnext/static_layout.h	model/flashnext	Metadata-only weight sizing.	Sizes Flash-Next and Qwen4 checkpoint tensors by name; tests/qwen4_loader_test.cpp.
+engine/switches.h	engine/switches.h	engine	The CRUCIBLE_* switch registry. A leaf: standard library only; every switch read goes through it.	Stays at engine/ (tools/layout.py LEAVES). Any module, kernels too, may include it.
+engine/vision.h	engine/model/flashnext/vision.h	model/flashnext	Vision encoder (a model part).	
+engine/warmup.h	engine/gfx1151/warmup.h	gfx1151	Page-migration warm-up for gfx1151 queues.	
+engine/weight_validation.h	engine/model/flashnext/weight_validation.h	model/flashnext	Supported tensor geometry checks.	
+kernels/exl3_gemm.h	engine/exl3/kernels/exl3_gemm.h	exl3/kernels	EXL3 WMMA prefill GEMM.	
+kernels/exl3_gemm_loader.h	bench/kernels/exl3_gemm_loader.h	bench	Bench-only kernel header; GEMM loader variant.	Decision (Oct 10): next to its benches, so that it moves once.
+kernels/exl3_gemm_pair.h	engine/exl3/kernels/exl3_gemm_pair.h	exl3/kernels	Two-tile GEMM body.	
+kernels/exl3_gemm_pipe.h	bench/kernels/exl3_gemm_pipe.h	bench	Bench-only kernel header; GEMM pipeline.	Decision (Oct 10): next to its benches, so that it moves once.
+kernels/exl3_gemm_stage.h	bench/kernels/exl3_gemm_stage.h	bench	Bench-only kernel header; packed-A stage.	Decision (Oct 10): next to its benches, so that it moves once.
+kernels/exl3_gemm_tiled.h	bench/kernels/exl3_gemm_tiled.h	bench	Bench-only kernel header.	Decision (Oct 10): next to its benches.
+kernels/exl3_gemv.h	engine/exl3/kernels/exl3_gemv.h	exl3/kernels	EXL3 trellis decode and GEMV.	
+kernels/exl3_moe_lut.h	bench/kernels/exl3_moe_lut.h	bench	Bench-only kernel header; codebook probe.	Decision (Oct 10): next to its benches, so that it moves once.
+kernels/exl3_moe_mid_probe.h	bench/kernels/exl3_moe_mid_probe.h	bench	Bench-only kernel header; MoE probe.	Decision (Oct 10): next to its benches, so that it moves once.
+kernels/exl3_moe_window.h	engine/exl3/kernels/exl3_moe_window.h	exl3/kernels	MoE A-fragment reuse window.	
+kernels/exl3_pack_x.h	bench/kernels/exl3_pack_x.h	bench	Bench-only kernel header.	Decision (Oct 10): next to its benches.
+kernels/hc_multirow.h	engine/layers/kernels/hc_multirow.h	layers/kernels	Multi-row HC kernels.	
+kernels/lds_stream_ring.h	engine/gfx1151/lds_stream_ring.h	gfx1151	LDS stream handoff primitive.	
+kernels/persistent_gdn_load.h	engine/layers/kernels/persistent_gdn_load.h	layers/kernels	Ordered GDN coefficient load.	
+kernels/persistent_sync.h	engine/gfx1151/persistent_sync.h	gfx1151	Compute-only barriers.	
+kernels/prefill_gdn.h	engine/layers/kernels/prefill_gdn.h	layers/kernels	Chunked GDN prefill.	
+kernels/prefill_gdn_packed.h	bench/kernels/prefill_gdn_packed.h	bench	Bench-only kernel header; packed GDN.	Decision (Oct 10): next to its benches, so that it moves once.
+bench/kernels/exl3_gemv.h	bench/kernels/exl3_gemv.h	bench	Bench-only kernel header: the 1-8 row EXL3 GEMV and the debug tile decoder from engine/exl3/kernels/exl3_gemv.h.	New file: no engine launch, so it leaves engine/.
+bench/kernels/exl3_ring.h	bench/kernels/exl3_ring.h	bench	Bench-only kernel header: the dense ring kernel LinRingKernel from engine/exl3/exl3_ring.h.	New file: no engine launch, so it leaves engine/.
+bench/kernels/exl3_sub2.h	bench/kernels/exl3_sub2.h	bench	Exact paired mul1 lookup.	Shared by the EXL3 probe and its CPU test.
+bench/kernels/exl3_sub2_gemv.h	bench/kernels/exl3_sub2_gemv.h	bench	Sub-2-bpw EXL3 decode experiments.	Standalone GEMV probe only.
+bench/kernels/hc_multirow.h	bench/kernels/hc_multirow.h	bench	Bench-only kernel header: HcRowsDotsRegister from engine/layers/kernels/hc_multirow.h.	New file: no engine launch, so it leaves engine/.
+bench/kernels/moe_rows.h	bench/kernels/moe_rows.h	bench	Bench-only kernel header: the unique-expert MoE path of ops.h and the first compact-row kernels of moe_rows.h.	New file: no engine launch, so it leaves engine/.
+bench/kernels/prefill_hc.h	bench/kernels/prefill_hc.h	bench	Bench-only kernel header: the first prefill HC stages and the HC dots and dense GEMM variants of prefill_hc.h.	New file: no engine launch, so it leaves engine/.
+bench/kernels/hc_next.h	bench/kernels/hc_next.h	bench	Bench-only kernel header (prefill-hc): HC mix and dots candidates of bench/hc_next.hip.	New file (prefill-hc): candidates with no engine launch.
+bench/kernels/dense_next.h	bench/kernels/dense_next.h	bench	Bench-only kernel header (prefill-hc): the dense supertile kernel with a k-order mutant for bench/dense_next.hip.	New file (prefill-hc): bench mutant, no engine launch.
+bench/kernels/moe_combine_next.h	bench/kernels/moe_combine_next.h	bench	Bench-only kernel header (prefill-hc): MoE combine candidates with a k-order mutant for bench/moe_combine_next.hip.	New file (prefill-hc): candidates with no engine launch.
+bench/kernels/prefill_moe_route.h	bench/kernels/prefill_moe_route.h	bench	Bench-only kernel header: the pruned prefill MoE router of prefill_moe.h.	New file: no engine launch, so it leaves engine/.
+bench/kernels/qsa_decode.h	bench/kernels/qsa_decode.h	bench	Bench-only kernel header: the old QSA decode select and attention baselines of ops.h.	New file: no engine launch, so it leaves engine/.
+bench/kernels/prefill_gdn_lanes.h	bench/kernels/prefill_gdn_lanes.h	bench	Bench-only launch: the GDN lanes path before the vscan default, the reference of bench/gdn_vscan.hip and bench/prefill_gdn.hip.	New file (train 20, retire-pf19): CRUCIBLE_PF_GDN_VSCAN left, so the older launch leaves engine/.
+engine/layers/nonfinite_probe.h	engine/layers/nonfinite_probe.h	layers	Debug-build non-finite probes (CRUCIBLE_DEBUG_NONFINITE & 1): one device site word, the hidden-row scan, the host check. Owner: nan-contract.	New file (train 21).
+bench/kernels/prefill_qsa_pack.h	bench/kernels/prefill_qsa_pack.h	bench	Bench-only kernel header: QsaPrefillPackKernel from engine/layers/kernels/prefill_qsa.h, the reference of tests/qsa_prep_half_test.hip and two benches.	New file (train 20, retire-pf19): CRUCIBLE_PF_QSA_PREP_HALF left, so the kernel has no engine launch.
+kernels/prefill_moe.h	engine/layers/kernels/prefill_moe.h	layers/kernels	Expert-major prefill dispatch.	
+kernels/prefill_qsa.h	engine/layers/kernels/prefill_qsa.h	layers/kernels	QSA prefill kernels.	
+kernels/prefill_qsa_score.h	engine/layers/kernels/prefill_qsa_score.h	layers/kernels	QSA indexer scores.	
+kernels/prefill_qsa_score_sgpr.h	engine/layers/kernels/prefill_qsa_score_sgpr.h	layers/kernels	QSA scores with SGPR queries.	
+kernels/prefill_qsa_select.h	engine/layers/kernels/prefill_qsa_select.h	layers/kernels	Fused QSA top-512.	
+kernels/prefill_qsa_union.h	engine/layers/kernels/prefill_qsa_union.h	layers/kernels	QSA row-tile attention.	
+kernels/prefill_wmma.h	engine/gfx1151/prefill_wmma.h	gfx1151	Wave32 WMMA primitives.	
+kernels/vision.h	engine/layers/kernels/vision.h	layers/kernels	Vision tower kernels.	
+engine/gfx1151/README.md	engine/gfx1151/README.md	gfx1151	Module charter; the move puts it in place.	
+engine/exl3/README.md	engine/exl3/README.md	exl3	Module charter; the move puts it in place.	
+engine/exl3/kernels/README.md	engine/exl3/kernels/README.md	exl3/kernels	Module charter; the move puts it in place.	
+engine/layers/README.md	engine/layers/README.md	layers	Module charter; the move puts it in place.	
+engine/layers/kernels/README.md	engine/layers/kernels/README.md	layers/kernels	Module charter; the move puts it in place.	
+engine/model/flashnext/README.md	engine/model/flashnext/README.md	model/flashnext	Module charter; the move puts it in place.	
+engine/runtime/README.md	engine/runtime/README.md	runtime	Module charter; the move puts it in place.	
+engine/serve/README.md	engine/serve/README.md	serve	Module charter; the move puts it in place.	
+engine/cli/README.md	engine/cli/README.md	cli	Module charter; the move puts it in place.	
+engine/serve/draft_tally.h	engine/serve/draft_tally.h	serve	Per-position and per-token draft acceptance counters of batched serve.	
+engine/runtime/state_blocks.h	engine/runtime/state_blocks.h	runtime	Block plan, range copies and block digests of the NVMe tier.	New file (ssd-blocks); tests/state_blocks_test.cpp.
+engine/runtime/lazy_snapshot.h	engine/runtime/lazy_snapshot.h	runtime	Lazy save plan: the full blocks of a slot tail stay on the device for the disk writer.	New file (cache-direct); tests/lazy_snapshot_test.cpp.
+engine/runtime/ablate_request.h	engine/runtime/ablate_request.h	runtime	Per-request ablation: the start switch read and the ablated state tenant (CRUCIBLE_ABLATE_MODE=request).	New file; tests/ablate_request_test.cpp.
+engine/runtime/tenant.h	engine/runtime/tenant.h	runtime	Tenant key of a request and of every cached state.	New file (w1-key); tests/tenant_test.cpp.
+engine/runtime/state_format.h	engine/runtime/state_format.h	runtime	File formats of the NVMe tier: checksums, state and block headers.	New file (ssd-blocks): moved out of state_disk.h.
+engine/runtime/state_root.h	engine/runtime/state_root.h	runtime	Where the state folder can be: the rule that the host copy (tools/crucible_cli/state_root.py) shares.	New file (cache-folder, Nov 12): moved out of state_disk.h PrepareRoot.
+engine/runtime/state_private_dir.h	engine/runtime/state_private_dir.h	runtime	The private state folders, made one name at a time from the root folder with no link (host copy: tools/crucible_cli/private_dir.py).	New file (state-dir-race, Nov 18): review cache-folder-r4 L-A.
+engine/runtime/state_siblings.h	engine/runtime/state_siblings.h	runtime	One disk cap over the identity folders of --state-dir: lock, scan and removal, shared by the slot-state and paged KV stores.	New file (issue #344): moved out of state_disk.h; tests/state_siblings_test.cpp.
+engine/runtime/state_epoch.h	engine/runtime/state_epoch.h	runtime	State epoch slot that tools/state_epoch.py stamps; input of the state identity.	New file (cache-epoch); tests/state_epoch_test.cpp.
+engine/runtime/state_switches.h	engine/runtime/state_switches.h	runtime	Which CRUCIBLE_* switches are part of a state identity, with a reason each.	New file (cache-epoch); tests/state_epoch_test.cpp.
+engine/runtime/state_disk_limits.h	engine/runtime/state_disk_limits.h	runtime	Default SSD spill and state-dir write-budget and thermal guard limits.	New file (opt-in-defaults); tests/state_disk_test.cpp.
+engine/exl3/kernels/sub2_mul1.h	engine/exl3/kernels/sub2_mul1.h	exl3/kernels	Scheduled mul1 products, integer lane pairs and exact dual dots for wave32 decode.	New file; tests/exl3_sub2_test.cpp
+engine/exl3/kernels/lane_window.h	engine/exl3/kernels/lane_window.h	exl3/kernels	Lane geometry and trellis state extraction of DecodeLane, host-visible for tests/lane_window_test.cpp (K7, K8, K3.5).	New file (packs).
+engine/layers/ple_row_codec.h	engine/layers/ple_row_codec.h	layers	N-gram row codec of PleGatherKernel (8-bit n-gram table), host-visible for tests/ple_row_codec_test.cpp.	New file (packs).
+engine/model/flashnext/load_plan.h	engine/model/flashnext/load_plan.h	model/flashnext	Pure load decisions of the Loader: matrix width, dense front order, n-gram row width (tests/load_plan_test.cpp).	New file (packs).
+engine/serve/logprobs.h	engine/serve/logprobs.h	serve	Top-N log-probabilities of the scoring position (opt-in).	
+engine/layers/moe_stage.h	engine/layers/moe_stage.h	layers	R=1 MoE stage in one launch: route, map, input transform, experts and combine (decode-fuse).	
+engine/cli/version.h	engine/cli/version.h	cli	The text of crucible --version. Plain host text, not a compiler flag, so no device code object changes.	New file (release-versioning); tests/cli_version_test.cpp.
+engine/exl3/prefill_half.h	engine/exl3/prefill_half.h	exl3	Half path of the fused dense prefill GEMM: decode copy and LDS fp16 GEMM (prefill-gemm).	New file (prefill-gemm).
+engine/cli/gen_debug_schedule.h	engine/cli/gen_debug_schedule.h	cli	gen --debug-schedule diagnostic: explicit chunk schedule and slot restore check.	New file (extend-dump); HIP builds only.
+bench/kernels/prefill_gdn_trunk_scan.h	bench/kernels/prefill_gdn_trunk_scan.h	bench	Bench-only kernel header: the trunk fe17edc7 GDN SGPR scan, the reference of bench/gdn_split.hip.	New file: a bench reference, no engine launch.
+bench/kernels/verify_moe.h	bench/kernels/verify_moe.h	bench	Bench-only kernel header (verify-moe): the decode expert stage variants of bench/verify_moe.hip.	New file (verify-moe, moe-d1): no engine launch.
+bench/kernels/moe_flow.h	bench/kernels/moe_flow.h	bench	Bench-only kernel header (moe-d1): persistent, own-dword, b128 transpose, prefetch-before-x and stream probes of the decode expert stage.	New file (moe-d1): no engine launch.
+engine/layers/moe_b128.h	engine/layers/moe_b128.h	layers	Exact decode expert bodies with b128 (Q4) and b64 (B64) weight loads (CRUCIBLE_MOE_B128).	New file (moe-b128).
+engine/layers/gdn_verify.h	engine/layers/gdn_verify.h	layers	Exact GDN verify core: row waves compute every row input, state waves run the recurrence with no block barrier per row (CRUCIBLE_GDN_VERIFY).	New file (gdn-verify).
+engine/layers/gdn_verify_switch.h	engine/layers/gdn_verify_switch.h	layers	Resolution of CRUCIBLE_GDN_VERIFY (0 off, 1..8 row threshold) and the row test; host only.	New file (gdn-verify).
+engine/layers/gdn_pend.h	engine/layers/gdn_pend.h	layers	Layout of the pending GDN rows with a verify span: rows 0..7 keep their place, rows 8..15 follow; host only.	New file (adaptive span).
+engine/runtime/spec_span.h	engine/runtime/spec_span.h	runtime	Rows of one single-session verify span (CRUCIBLE_SPEC_SPAN): resolution, pending GDN rows, request depth map, PLE side rows, MTP trim passes.	New file.
+engine/layers/moe_sg.h	engine/layers/moe_sg.h	layers	Exact stream-grid decode expert stage: one launch for gate/up, mid and down, b128 weight loads (CRUCIBLE_MOE_B128=12, the default, and 3).	New file (moe-b128).
+engine/layers/moe_sg_stage.h	engine/layers/moe_sg_stage.h	layers	Unified fused-stage stream-grid decode MoE kernel for R=1..4 (CRUCIBLE_MOE_B128=13): route, unique, on-the-fly WHT, b128 gate/up/mid/down with LookaheadHold, and fused combine.	New file (v0.44.7).
+bench/kernels/moe_b128.h	bench/kernels/moe_b128.h	bench	Bench-only kernel header (moe-b128): b128 stream ladder and the launchers of verify_moe variants 110 to 163.	New file (moe-b128): no engine launch.
+engine/layers/moe_b128_switch.h	engine/layers/moe_b128_switch.h	layers	Resolution of CRUCIBLE_MOE_B128 (default 12 since moe-r35b, 3 the t28 stream grid, 0 rollback), the stream-grid row range and the mode 12 shape.	New file (t28).
+bench/kernels/qsa_attn_trunk.h	bench/kernels/qsa_attn_trunk.h	bench	Bench-only kernel header (qsa-attn): the verbatim v0.30.0 QSA union build and QsaUnionHalfQKernel, the byte reference of bench/qsa_attn.hip.	New file (qsa-attn): a bench reference, no engine launch.
+engine/runtime/draft_quant.h	engine/runtime/draft_quant.h	runtime	Low-bit draft head with EXL3 rescoring (CRUCIBLE_DRAFT_HEAD).	New file; tests/draft_quant_test.hip.
+engine/runtime/draft_quant_host.h	engine/runtime/draft_quant_host.h	runtime	Host side of the low-bit draft head: switch, row format, block order.	New file; tests/draft_quant_host_test.cpp.
+engine/exl3/dense_rows.h	engine/exl3/dense_rows.h	exl3	Dense fp16 rows of chosen output blocks of an EXL3 linear.	New file for runtime/draft_quant.h.
+engine/model/flashnext/draft_chain_switch.h	engine/model/flashnext/draft_chain_switch.h	model/flashnext	Resolution of CRUCIBLE_DRAFT_CHAIN (MTP-only int8 HC, lead pass, chain prior); host only.	New file; tests/draft_chain_switch_test.cpp.
+engine/model/flashnext/bf16_half.h	engine/model/flashnext/bf16_half.h	model/flashnext	BF16 to F16 conversion of vision tensors at load (host only).	New file; tests/vision_bf16_test.cpp
+engine/runtime/constraint.h	engine/runtime/constraint.h	runtime	Structured output: the grammar phases, masked targets and the draft cut.	
+engine/runtime/constraint_vocab.h	engine/runtime/constraint_vocab.h	runtime	Structured output: the vocabulary and grammar factory, the only interface to third_party/xgrammar.	
+engine/runtime/constraint_xgr.cc	engine/runtime/constraint_xgr.cc	runtime	Structured output: the xgrammar wrapper, built into build/third_party/libcrucible_constraint.a.	
+engine/runtime/constraint_helper.h	engine/runtime/constraint_helper.h	runtime	Structured output: the grammar compile helper (limits, fixed results and texts).	New file.
+engine/runtime/constraint_helper_image.S	engine/runtime/constraint_helper_image.S	runtime	Structured output: the helper program as bytes in the constraint library (.incbin).	New file.
+engine/runtime/constraint_helper_image.cc	engine/runtime/constraint_helper_image.cc	runtime	Structured output: the span of the helper image of constraint_helper_image.S.	New file.
+engine/runtime/constraint_helper_main.cc	engine/runtime/constraint_helper_main.cc	runtime	Structured output: main() of the grammar compile helper program (holds no image).	New file.
+engine/layers/rope_tables.h	engine/layers/rope_tables.h	layers	YaRN RoPE tables (factors 2 and 4), generated from the Hugging Face reference by tools/yarn/rope_header.py.	New file; tests/test_yarn_rope_header.py, tests/rope_table_test.hip.
+engine/runtime/rope_mode.h	engine/runtime/rope_mode.h	runtime	RoPE mode of a sequence (plain, YaRN factor 2 or 4), CRUCIBLE_ROPE_MODE and the context cap.	New file; tests/rope_mode_test.cpp.
+engine/runtime/rope_policy.h	engine/runtime/rope_policy.h	runtime	Y2 host policy: the RoPE length gate (RopeModeFor), the YaRN state tenant and its mark (RopeTenant, RopeTenantMode), ApplyStreamRope for serial serve.	New file; tests/rope_policy_test.cpp.
+engine/layers/hc_dots_index.h	engine/layers/hc_dots_index.h	layers	Index of the bulk prefill HC dots buffer, stream-major (stream, row, column) order (host and device).	New file (prefill-resid); tests/hc_dots_index_test.cpp.
+engine/gfx1151/sleep_wait.h	engine/gfx1151/sleep_wait.h	gfx1151	A host wait for the device that sleeps between ready tests (prefill host lever H1).	New file (prefill-resid); tests/sleep_wait_test.cpp.
+engine/gfx1151/fp16_clamp.h	engine/gfx1151/fp16_clamp.h	gfx1151	IEEE-754 float32 to float16 range clamp that preserves NaN and signed zero (host and device).	New file; tests/qwen4_prefill_fast_test.cpp.
+engine/model/flashnext/ple_stage.h	engine/model/flashnext/ple_stage.h	model/flashnext	Rows of the pinned PLE host stage: a whole prefill launch for every row kind.	New file (prefill-resid); tests/ple_stage_rows_test.cpp.
+engine/runtime/fork_point.h	engine/runtime/fork_point.h	runtime	Fork point pick at a release: the longest slot point below the tail that goes to disk.	New file; tests/fork_point_test.cpp.
+engine/exl3/kernels/codebook.h	engine/exl3/kernels/codebook.h	exl3/kernels	EXL3 codebook tags kCbMul1, kCbMul24 and kCbMul24Int8, the mul24 tile order TilePos and the .mul1 marker check Exl3CodebookOfMarker.	New file.
+engine/layers/qsa_kv_pair.h	engine/layers/qsa_kv_pair.h	layers	Paired QSA cache addresses for decode and prefill.	Host and device.
+engine/layers/qsa_top_plan.h	engine/layers/qsa_top_plan.h	layers	Tiled QsaTop chunk plan and merge candidate count for contexts above 262K (host and device).	New file; tests/qsa_top_long_test.cpp.
+engine/runtime/addon_pipeline.h	engine/runtime/addon_pipeline.h	runtime	First-class runtime addon pipeline interface: canonical AddonSet, SHA-256 tenant isolation, typed hooks, and micro-bucketing (host only).	Architecture 3 Phase 2 foundation; tests/addon_pipeline_test.cpp.
+engine/runtime/addon_pipeline.cc	engine/runtime/addon_pipeline.cc	runtime	First-class runtime addon pipeline implementation compiled as a pure CXX20 host TU (zero HIP dependency).	Architecture 3 Phase 2 foundation; tests/addon_pipeline_test.cpp.
+engine/cli/version_tu.cc	engine/cli/version_tu.cc	cli	Pure host CXX20 CLI version translation unit for modular CMake and Ninja builds (zero HIP dependency).	Architecture 3 Phase 1 modular host TU.
+engine/exl3/exl3_kernels_tu.hip	engine/exl3/exl3_kernels_tu.hip	exl3	Standalone EXL3 kernel translation unit for modular CMake and Ninja builds without -fgpu-rdc (front order and dense rows).	Architecture 3 Phase 1 modular EXL3 TU.
+engine/layers/layers_kernels_tu.hip	engine/layers/layers_kernels_tu.hip	layers	Standalone layers kernel translation unit for modular CMake and Ninja builds without -fgpu-rdc (prefill PLE and ablation).	Architecture 3 Phase 1 modular layers TU.
+engine/layers/ablation_ext_tu.hip	engine/layers/ablation_ext_tu.hip	layers	Standalone extended-ablation kernel translation unit for the modular CMake and Ninja Qwen4 build (abl_attn_in, abl_routed, abl_shexp).	New file (qwen4-ablate); Qwen4 only, CMakeLists.txt.
+engine/layers/ple_args.h	engine/layers/ple_args.h	layers	Shared PleArgs descriptor header for decode and prefill PLE mix kernels (eliminates modular ABI duplication).	Architecture 3 Phase 1 MED-6 fix.
+engine/layers/hc_kernels_tu.hip	engine/layers/hc_kernels_tu.hip	layers	Standalone HC kernel translation unit for modular CMake and Ninja builds without -fgpu-rdc (prefill HC, dense half, and decode HC WMMA2).	Architecture 3 Phase 1 modular HC TU.
+engine/layers/gdn_kernels_tu.hip	engine/layers/gdn_kernels_tu.hip	layers	Standalone GDN prefill kernel translation unit for modular CMake and Ninja builds without -fgpu-rdc (vscan, scan-gate, micro, and materialize).	Architecture 3 Phase 1 modular GDN TU.
+engine/layers/qsa_kernels_tu.hip	engine/layers/qsa_kernels_tu.hip	layers	Standalone QSA prefill kernel translation unit for modular CMake and Ninja builds without -fgpu-rdc (cache, select, flash, union, and raw retention).	Architecture 3 Phase 1 modular QSA TU.
+engine/layers/moe_tile_kernels_tu.hip	engine/layers/moe_tile_kernels_tu.hip	layers	Standalone prefill MoE tile and producer/consumer kernel translation unit for modular CMake and Ninja builds without -fgpu-rdc.	Architecture 3 Phase 1 modular MoE tile TU.
+engine/layers/gdn_state_bf16.h	engine/layers/gdn_state_bf16.h	layers	Opt-in BF16 GDN recurrent state conversion helpers, RNE rounding, and in-place FP32<->BF16 kernels (CRUCIBLE_GDN_STATE_BF16).	New file; tests/gdn_bf16_state_test.cpp.
+engine/runtime/verify_dispatch.h	engine/runtime/verify_dispatch.h	runtime	Exact R=1..16 single-stream verify dispatch, scratch bounds, and prefill vs decode kernel selection (A2-F4, verify16 cliff fix).	New file; tests/verify16_dispatch_test.cpp.
+engine/layers/persistent_decode.h	engine/layers/persistent_decode.h	layers	Persistent 40-WG decode block and gfx1151 grid barrier fusing HcRead, RMSNorm, HcMix, and ResidualWriteBack across layers.	Architecture 3 Phase 4; tests/persistent_decode_test.cpp.
+engine/layers/moe_tile_pair_lo_tu.hip	engine/layers/moe_tile_pair_lo_tu.hip	layers	Standalone prefill MoE tile pair (KMAX 5, 6, 7) kernel translation unit for modular CMake and Ninja builds without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/moe_tile_pair_hi_tu.hip	engine/layers/moe_tile_pair_hi_tu.hip	layers	Standalone prefill MoE tile pair (KMAX 8, K6Low) kernel translation unit for modular CMake and Ninja builds without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/moe_tile_pair_k75_tu.hip	engine/layers/moe_tile_pair_k75_tu.hip	layers	Standalone prefill MoE tile pair (KMAX 75) kernel translation unit for modular CMake and Ninja builds without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/exl3/prefill_linear_tu.hip	engine/exl3/prefill_linear_tu.hip	exl3	Standalone EXL3 prefill linear kernel translation unit (transforms, Exl3Gemm, GemmDecodeCopy, HalfGemmOut, PrefillGemmOut/Wide without epilogue) without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/prefill_gdn_epi_tu.hip	engine/layers/prefill_gdn_epi_tu.hip	layers	Standalone GDN-epilogue fused prefill GEMM kernel translation unit (PrefillGemmOut/Wide and HalfGemmOut with GdnPrepEpi) without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/prefill_moe_gemm_f32_tu.hip	engine/layers/prefill_moe_gemm_f32_tu.hip	layers	Standalone prefill MoE f32 GEMM, dispatch, route, plan, input, mid, and combine kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/prefill_moe_gemm_f16_tu.hip	engine/layers/prefill_moe_gemm_f16_tu.hip	layers	Standalone prefill MoE fp16-output GEMM kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/prefill_moe_fx_tu.hip	engine/layers/prefill_moe_fx_tu.hip	layers	Standalone prefill MoE fused FX queue kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/prefill_moe_pair_tu.hip	engine/layers/prefill_moe_pair_tu.hip	layers	Standalone prefill MoE M1 pair kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/exl3/decode_gemv_policy_tu.hip	engine/exl3/decode_gemv_policy_tu.hip	exl3	Standalone decode EXL3 LinPolicyKernel (R=1..4) translation unit with TU-local lookahead init without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/exl3/decode_gemv_policy_hi_tu.hip	engine/exl3/decode_gemv_policy_hi_tu.hip	exl3	Standalone decode EXL3 LinPolicyKernel (R=5..8) translation unit with TU-local lookahead init without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/exl3/decode_gemv_base_tu.hip	engine/exl3/decode_gemv_base_tu.hip	exl3	Standalone decode EXL3 LinGemvKernel translation unit with TU-local lookahead init without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/exl3/decode_gemv_ring_tu.hip	engine/exl3/decode_gemv_ring_tu.hip	exl3	Standalone decode EXL3 LinRingFlowKernel and LinRingRowsKernel translation unit with TU-local lookahead init without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_narrow_tu.hip	engine/layers/decode_moe_narrow_tu.hip	layers	Standalone decode MoE rows, stage, and Q4/B64 kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_k3_lo_tu.hip	engine/layers/decode_moe_k3_lo_tu.hip	layers	Standalone narrow decode MoE KR=3 (R=1..5) kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_k3_hi_tu.hip	engine/layers/decode_moe_k3_hi_tu.hip	layers	Standalone narrow decode MoE KR=3 (R=6..8) kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_k4_tu.hip	engine/layers/decode_moe_k4_tu.hip	layers	Standalone narrow decode MoE KR=4 (R=1..8) kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_sg_tu.hip	engine/layers/decode_moe_sg_tu.hip	layers	Standalone stream-grid decode MoE kernel translation unit (MoeSgKernel, MoeSgCheckGrids, TU-local lookahead init) without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_sg_k8_tu.hip	engine/layers/decode_moe_sg_k8_tu.hip	layers	Standalone stream-grid decode MoE K8 shared-expert kernel translation unit ((4,8), (5,8), (6,8)) without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_sg_k7_tu.hip	engine/layers/decode_moe_sg_k7_tu.hip	layers	Standalone stream-grid decode MoE K7 shared-expert kernel translation unit ((3,7), (35,7), (4,7)) without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_wide_r12_tu.hip	engine/layers/decode_moe_wide_r12_tu.hip	layers	Standalone wide decode MoE (R=1..2) kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_wide_r34_a_tu.hip	engine/layers/decode_moe_wide_r34_a_tu.hip	layers	Standalone wide decode MoE (R=3..4, group A) kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_wide_r34_b_tu.hip	engine/layers/decode_moe_wide_r34_b_tu.hip	layers	Standalone wide decode MoE (R=3..4, group B) kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_wide_r5_a_tu.hip	engine/layers/decode_moe_wide_r5_a_tu.hip	layers	Standalone wide decode MoE (R=5, group A) kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_wide_r5_b_tu.hip	engine/layers/decode_moe_wide_r5_b_tu.hip	layers	Standalone wide decode MoE (R=5, group B) kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_wide_r6_a_tu.hip	engine/layers/decode_moe_wide_r6_a_tu.hip	layers	Standalone wide decode MoE (R=6, group A) kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_wide_r6_b_tu.hip	engine/layers/decode_moe_wide_r6_b_tu.hip	layers	Standalone wide decode MoE (R=6, group B) kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_wide_r7_a_tu.hip	engine/layers/decode_moe_wide_r7_a_tu.hip	layers	Standalone wide decode MoE (R=7, group A) kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_wide_r7_b_tu.hip	engine/layers/decode_moe_wide_r7_b_tu.hip	layers	Standalone wide decode MoE (R=7, group B) kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_wide_r8_a_tu.hip	engine/layers/decode_moe_wide_r8_a_tu.hip	layers	Standalone wide decode MoE (R=8, group A) kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/layers/decode_moe_wide_r8_b_tu.hip	engine/layers/decode_moe_wide_r8_b_tu.hip	layers	Standalone wide decode MoE (R=8, group B) kernel translation unit without -fgpu-rdc.	Architecture 3 Phase 1 modular complete TU.
+engine/exl3/loop_rotate.h	engine/exl3/loop_rotate.h	exl3	EXL3 Hadamard and input-scale pre-rotation for looped adapter LoRA A matrices reading EXL3 xh activations.	New file; tests/loop_adapter_test.cpp.
+engine/layers/loop_adapter.h	engine/layers/loop_adapter.h	layers	Host safetensors and JSON loader, triangular (T, p) gate pre-folding, and CPU reference kernels for looped recurrent-depth adapters.	New file; tests/loop_adapter_test.cpp.
+engine/layers/loop_adapter_device.h	engine/layers/loop_adapter_device.h	layers	Device gfx1151 wave32 kernels (decode and 64x32x32 tiled prefill) for looped workspace entry, mixers, LoRA deltas, and shared experts.	New file; tests/loop_adapter_gpu_test.hip.
+engine/runtime/loop_pass_pool.h	engine/runtime/loop_pass_pool.h	runtime	Pooled loop pass-bank allocator with active, idle-resident, and LRU victim reclamation (host only).	New file; tests/loop_pass_pool_test.cpp.
+engine/runtime/loop_request.h	engine/runtime/loop_request.h	runtime	Single-switch CRUCIBLE_LOOP_ADAPTER parser, engine addon capabilities, extra state layer IDs, and looped tenant derivation.	New file; tests/loop_adapter_test.cpp.
+engine/layers/qwen4_math.h	engine/layers/qwen4_math.h	layers	Pure host and device FP8 E4M3FN and BF16 math helpers and block-128 expert pointer descriptors for Qwen4-35B-A3B.	Qwen4-35B-A3B-FP8 engine support; tests/qwen4_math_test.cpp.
+engine/layers/qwen4_kernels.h	engine/layers/qwen4_kernels.h	layers	Native gfx1151 BF16 dense GEMV/WMMA, FP8 E4M3FN 128x128 block-scaled MoE, and FP8/BF16 PLE gather kernels for Qwen4-35B-A3B.	Qwen4-35B-A3B-FP8 engine support; tests/qwen4_loader_test.cpp.
+engine/runtime/qwen4_draft_quant.h	engine/runtime/qwen4_draft_quant.h	runtime	GPU-quantized low-bit BF16 draft head with exact BF16 top-block rescoring for Qwen4-35B-A3B.	Qwen4-35B-A3B-FP8 MTP draft head acceleration.
+engine/runtime/qwen4_dflash2.h	engine/runtime/qwen4_dflash2.h	runtime	DFlash2 parallel block-diffusion drafter with grouped dynamic conv and rank-256 bigram selector for Qwen4-35B-A3B.	Qwen4-35B-A3B DFlash2 speculative decoding.
+engine/runtime/qwen4_dflash2_quant.h	engine/runtime/qwen4_dflash2_quant.h	runtime	Block-64 symmetric INT8 (Q8_64) quantization, bank-conflict-free double-buffered decode GEMV/fused kernels, BF16 WMMA prefill GEMM, and Split-K sliding-window attention helpers for Qwen4 DFlash2.	Qwen4-35B-A3B DFlash2 speculative decoding acceleration.
+engine/layers/qwen4_dense_ops.h	engine/layers/qwen4_dense_ops.h	layers	Pure host and device QSA idx_heads-generic indexer scoring, GDN silu/sigmoid gate, and dense SwiGLU ops for Qwen4-27B dense.	Qwen4-27B dense support; tests/qwen4_dense_test.cpp.
+engine/layers/qwen4_dense_kernels.h	engine/layers/qwen4_dense_kernels.h	layers	Native gfx1151 GPU kernels and dispatchers for Qwen4-27B dense (QSA idx_heads=16/idx_dim=256 FP32+BF16 pool, GDN silu/sigmoid dispatch, EXL3/BF16/FP8 dense SwiGLU decode and prefill).	Qwen4-27B dense phase 2; tests/qwen4_dense_kernels_test.hip.
+engine/model/flashnext/qwen4_dense.h	engine/model/flashnext/qwen4_dense.h	model/flashnext	Runtime config parser, fail-closed checkpoint validator, and decoupled per-tensor EXL3/BF16/FP8 dispatch plan for Qwen4-27B dense.	Qwen4-27B dense support; tests/qwen4_dense_test.cpp.
+engine/model/inkling2/README.md	engine/model/inkling2/README.md	model/inkling2	Module charter of the Inkling 2 Mini family.	New file (feat/inkling2-phase1).
+engine/model/inkling2/geometry.h	engine/model/inkling2/geometry.h	model/inkling2	Inkling 2 Mini and Tiny geometry leaf and 48-application loop schedule.	Config leaf exception: standard library only; tests/inkling2/test_inkling2_pack_reader.cc.
+engine/model/inkling2/family.h	engine/model/inkling2/family.h	model/inkling2	Pre-HIP config.json family detector for inkling2_loop checkpoints.	New file (feat/inkling2-phase1); tests/inkling2/test_inkling2_pack_reader.cc.
+engine/model/inkling2/quant_embed.h	engine/model/inkling2/quant_embed.h	model/inkling2	Host ExLlamaV3 1D trellis embedding decoder and embed_norm for Inkling 2.	New file (feat/inkling2-phase1); tests/inkling2/test_inkling2_pack_reader.cc.
+engine/model/inkling2/tensors.h	engine/model/inkling2/tensors.h	model/inkling2	Inkling 2 tensor naming, strict-FP32 table, w13 de-interleave, query merge, NVFP4/MXFP8 decode.	New file (feat/inkling2-phase1); tests/inkling2/test_inkling2_pack_reader.cc.
+engine/model/inkling2/pack_reader.h	engine/model/inkling2/pack_reader.h	model/inkling2	Fail-closed Inkling 2 checkpoint validator and host F32 tensor loader.	New file (feat/inkling2-phase1); tests/inkling2/test_inkling2_pack_reader.cc.
+engine/model/inkling2/state.h	engine/model/inkling2/state.h	model/inkling2	Inkling 2 48-application KV cache, short-conv rings, and memory sizing helpers.	New file (feat/inkling2-phase1); tests/inkling2/test_inkling2_pack_reader.cc.
+engine/model/inkling2/prefix_cache.h	engine/model/inkling2/prefix_cache.h	model/inkling2	Bounded LRU cache of whole Inkling 2 turns and the packed host snapshot.	Tests: tests/inkling2/test_inkling2_prefix_cache.cc.
+engine/model/inkling2/gpu_prefix_snapshot.h	engine/model/inkling2/gpu_prefix_snapshot.h	model/inkling2	Packed device snapshot of target KV, short-conv rings, and the MTP or DFlash context.	Tests: tests/inkling2/test_inkling2_prefix_cache_gpu.hip.
+engine/model/inkling2/cpu_forward.h	engine/model/inkling2/cpu_forward.h	model/inkling2	Host FP32/BF16 reference forward pass for inkling2_loop.	New file (feat/inkling2-phase1); tests/inkling2/test_inkling2_oracle.py.
+engine/cli/main.cc	engine/cli/main.cc	cli	The main() of the CMake engine binaries: calls CrucibleCliMain (gen_cli.h under ENGINE_LIBRARY).	New file (Pillar 2 M0): the engine builds as libcrucible_engine.a.
+engine/ffi/README.md	engine/ffi/README.md	ffi	Charter of the engine C ABI module.	New file (Pillar 2 M0).
+engine/ffi/crucible_c_api.h	engine/ffi/crucible_c_api.h	ffi	The engine C ABI (opaque handles, status codes, events) for in-process hosts such as the Rust binary.	Engine C ABI header.
+engine/ffi/crucible_c_api.cc	engine/ffi/crucible_c_api.cc	ffi	The C layer of the ABI: argument checks, owner thread, reentrancy, active requests, exception mapping.	tests/crucible_c_api_test.cpp.
+engine/ffi/crucible_plugin_v1.h	engine/ffi/crucible_plugin_v1.h	ffi	Per-family engine dlopen plugin vtable header (crucible_plugin_v1).	Unified binary plugin ABI.
+engine/ffi/plugin_v1.cc	engine/ffi/plugin_v1.cc	ffi	Sole exported symbol (crucible_plugin_v1) compiled into each per-family engine shared library.	Compiled with -fvisibility=hidden.
+engine/ffi/plugin_v1.map	engine/ffi/plugin_v1.map	ffi	Linker version script exporting only crucible_plugin_v1 from per-family engine plugins.	Symbol visibility gate.
+engine/ffi/backend.h	engine/ffi/backend.h	ffi	The internal backend interface under the C layer (real engine or CPU fake).	New file (Pillar 2 M0).
+engine/ffi/plugin_batch_serve.h	engine/ffi/plugin_batch_serve.h	ffi	Batch-v1 serve loop, serve flags, slot table and event lines of the family plugins (host code).	New file; tests/plugin_batch_serve_test.cpp.
+engine/ffi/engine_ffi.hip	engine/ffi/engine_ffi.hip	ffi	The real backend: includes engine.hip and wraps BatchSession<Engine> as batched serve sets it up.	New file (Pillar 2 M0); GPU smoke against v0.42.10.
+engine/ffi/fake_backend.cc	engine/ffi/fake_backend.cc	ffi	The deterministic CPU fake backend for the C ABI and Rust tests.	New file (Pillar 2 M0).
+engine/ffi/fake_backend.h	engine/ffi/fake_backend.h	ffi	The token rule and options of the CPU fake backend.	New file (Pillar 2 M0).
+engine/ffi/serve_relay.cc	engine/ffi/serve_relay.cc	ffi	The serve line of the CPU fake library: relays the batch-v1 loop to a child process (FAKE_SERVE_COMMAND).	New file (Pillar 2 M2); tests/crucible_serve_line_test.cpp.
+engine/runtime/fatal.h	engine/runtime/fatal.h	runtime	Fatal engine errors (HIP_OK, a bad CRUCIBLE_* switch, a load error): exit in the CLI, FatalError inside a C ABI call. A leaf: standard library only.	New file (Pillar 2 M1); tests/crucible_c_api_test.cpp.
+engine/runtime/engine_start_switches.h	engine/runtime/engine_start_switches.h	runtime	The switch checks at the start of an engine load, shared by Engine::Engine and the C ABI's CPU fake.	New file (Pillar 2 M1); tests/crucible_c_api_test.cpp.
+engine/model/inkling2/arena_plan.h	engine/model/inkling2/arena_plan.h	model/inkling2	Pure-host 3-arena byte planner and EXL3 tile repack helper for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_arena_plan.cc.
+engine/model/inkling2/gpu_checkpoint.h	engine/model/inkling2/gpu_checkpoint.h	model/inkling2	Upload of block FP, EXL3, BF16 and draft weights.	tests/inkling2/test_inkling2_exl3_gpu.hip.
+engine/model/inkling2/gpu_packed_experts.h	engine/model/inkling2/gpu_packed_experts.h	model/inkling2	Wave32 expert projections with device routing.	tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/gpu_arena.h	engine/model/inkling2/gpu_arena.h	model/inkling2	3-arena HIP device weight allocator and uploader for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/gpu_state.h	engine/model/inkling2/gpu_state.h	model/inkling2	HIP device KV cache, short-conv rings, and activation workspace for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/gpu_kernels.h	engine/model/inkling2/gpu_kernels.h	model/inkling2	Fused gfx1151 wave32 embed, AttnRes, ShortConv, QRelClip, and GQA attention kernels for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/gpu_moe_kernels.h	engine/model/inkling2/gpu_moe_kernels.h	model/inkling2	Fused gfx1151 wave32 post-attn, MoE router/softcap, final-head, and EXL3 mul1 K=2..8 reuse kernels for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/gpu_tree.h	engine/model/inkling2/gpu_tree.h	model/inkling2	Branch-aware target verification and state compaction.	Tests: tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/gpu_forward.h	engine/model/inkling2/gpu_forward.h	model/inkling2	GPU forward pass orchestrator for inkling2_loop prefill and incremental decode.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/head_policy.h	engine/model/inkling2/head_policy.h	model/inkling2	Target projection modes and eligibility for Inkling 2 screening.	Tests: tests/inkling2/test_inkling2_graph_cache.cc.
+engine/model/inkling2/forward_graph_cache.h	engine/model/inkling2/forward_graph_cache.h	model/inkling2	Pure-host bounded LRU cache and address key for inkling2_loop forward HIP graphs.	Tests: tests/inkling2/test_inkling2_graph_cache.cc.
+engine/model/inkling2/gpu_slot_batch.h	engine/model/inkling2/gpu_slot_batch.h	model/inkling2	Batched decode over independent KV and convolution states.	Tests: tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/gpu_forward_graph.h	engine/model/inkling2/gpu_forward_graph.h	model/inkling2	HIP graph capture and replay of the inkling2_loop target forward for 1..8 tokens (AR and verify).	Tests: tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/gpu_kernels_tu.hip	engine/model/inkling2/gpu_kernels_tu.hip	model/inkling2	Standalone gfx1151 translation unit for inkling2_loop kernels (zero -fgpu-rdc).	New file (feat/inkling2-phase2); kernel_regs.py zero-spill gate.
+engine/model/inkling2/gpu_attention_flash.h	engine/model/inkling2/gpu_attention_flash.h	model/inkling2	Tiled long-context attention and causal split-KV decode.	Tests: tests/inkling2/test_inkling2_flash_attn.hip.
+engine/model/inkling2/gpu_attention_wave.h	engine/model/inkling2/gpu_attention_wave.h	model/inkling2	Pipelined 4-key wave32 GQA and contiguous SWA/staged attention spans for inkling2_loop.	New file (feat/inkling2-exl3-quant); tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/gpu_expert_groups.h	engine/model/inkling2/gpu_expert_groups.h	model/inkling2	Device-grouped MoE expert scheduling and bounds for inkling2_loop verification and prefill.	New file (feat/inkling2-exl3-quant); tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/gpu_message_gate.h	engine/model/inkling2/gpu_message_gate.h	model/inkling2	40-CU parallel AttnRes message gate and native BF16/FP16 router helpers for inkling2_loop.	New file (feat/inkling2-exl3-quant); tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/gpu_prefill_wmma.h	engine/model/inkling2/gpu_prefill_wmma.h	model/inkling2	Wave32 FP16 WMMA prefill attention and 32-row fused-WHT128 EXL3 kernels for inkling2_loop.	New file (perf/neon-ultra-v04412-inkling2); live parity verified.
+engine/model/inkling2/gpu_projections.h	engine/model/inkling2/gpu_projections.h	model/inkling2	5-way fused EXL3 projection batcher and parallel row-tile launchers for inkling2_loop.	New file (feat/inkling2-exl3-quant); tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/ffi/inkling2_backend.h	engine/ffi/inkling2_backend.h	ffi	Pure-host Inkling 2 Mini backend for the Crucible C ABI (crucible_plugin_v1).	New file (feat/inkling2-phase3); tests/inkling2/test_inkling2_plugin_abi.cc.
+engine/ffi/inkling2_backend.cc	engine/ffi/inkling2_backend.cc	ffi	Host plugin LoadEngineBackend and StartServeBackend entry points for libcrucible_inkling2_host.so.	New file (feat/inkling2-phase3); tests/inkling2/test_inkling2_plugin_abi.cc.
+engine/ffi/inkling2_ffi.hip	engine/ffi/inkling2_ffi.hip	ffi	Real gfx1151 HIP plugin backend for libcrucible_inkling2.so (independent of engine.hip).	New file (feat/inkling2-phase3); CMake target crucible_plugin_inkling2.
+engine/model/inkling2/mtp_geometry.h	engine/model/inkling2/mtp_geometry.h	model/inkling2	DSpark MTP drafter geometry, 1M UMA KV sizing, and config.json mtp_config parser.	New file (feat/inkling2-phase3); tests/inkling2/test_inkling2_mtp.cc.
+engine/model/inkling2/mtp_pack.h	engine/model/inkling2/mtp_pack.h	model/inkling2	Fail-closed 54-tensor DSpark MTP checkpoint validator and host FP32 loader.	New file (feat/inkling2-phase3); tests/inkling2/test_inkling2_mtp.cc.
+engine/model/inkling2/mtp_cpu_forward.h	engine/model/inkling2/mtp_cpu_forward.h	model/inkling2	Host FP32 reference oracle for DSpark MTP WarmMtpContext and ProposeMtpBlock.	New file (feat/inkling2-phase3); tests/inkling2/test_inkling2_mtp.cc.
+engine/model/inkling2/gpu_mtp_state.h	engine/model/inkling2/gpu_mtp_state.h	model/inkling2	Pure host+HIP-runtime DSpark MTP device weights, KV state, workspace, dense uploader, and rollback buffer.	New file (feat/inkling2-phase4); tests/inkling2/test_inkling2_mtp_gpu.hip.
+engine/model/inkling2/gpu_mtp_kernels.h	engine/model/inkling2/gpu_mtp_kernels.h	model/inkling2	Fused gfx1151 wave32 DSpark MTP kernels and WarmMtpContextGpu/ProposeMtpBlockGpu orchestrators.	New file (feat/inkling2-phase3b); tests/inkling2/test_inkling2_mtp_gpu.hip.
+engine/model/inkling2/spec_verify.h	engine/model/inkling2/spec_verify.h	model/inkling2	Pure-host DSpark MTP tap collector, exact state rollback, and exact keyed-match speculative verify.	New file (feat/inkling2-phase4); tests/inkling2/test_inkling2_spec_verify.cc.
+engine/model/glm5next/README.md	engine/model/glm5next/README.md	model/glm5next	Module charter of the GLM-5.3-Flash (glm5_next) multimodal family.	New file (feat/glm5next-phase1).
+engine/model/glm5next/geometry.h	engine/model/glm5next/geometry.h	model/glm5next	GLM-5.3-Flash text and vision geometry leaf and 3:1 hybrid schedule.	Config leaf exception: standard library only; tests/glm5next/test_glm5next_config_arena.cc.
+engine/model/glm5next/config.h	engine/model/glm5next/config.h	model/glm5next	Pre-HIP family check and fail-closed config.json parser for glm5_next.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_config_arena.cc.
+engine/model/glm5next/arena_plan.h	engine/model/glm5next/arena_plan.h	model/glm5next	Pure-host 128 GB UMA slot memory planner and 3-arena weight layout estimator for glm5_next.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_config_arena.cc.
+engine/model/glm5next/scratch_plan.h	engine/model/glm5next/scratch_plan.h	model/glm5next	Shared host and device offsets for the GLM workspace and MTP rollback images.	tests/glm5next/test_glm5next_config_arena.cc.
+engine/model/glm5next/cpu_ref.h	engine/model/glm5next/cpu_ref.h	model/glm5next	Pure-host FP32 CPU reference implementations for mHC, KDA, NoPE MLA, FP8 latent KV, DSA indexer, MoE, and MTP.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_math_ref.cc.
+engine/model/glm5next/vision_ref.h	engine/model/glm5next/vision_ref.h	model/glm5next	Pure-host FP32 CPU reference implementation for glm5_next_vision (24L ViT + 2x2 merge + SwiGLU projector).	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_vision_ref.cc.
+engine/model/glm5next/vision_cache.h	engine/model/glm5next/vision_cache.h	model/glm5next	Content-digest image prefix key, pinned-fd pixel validation, and boundary helpers for glm5_next multimodal caching.	New file (feat/glm5-image-prefix-cache); tests/glm5next/test_glm5next_vision_cache.cc.
+engine/model/glm5next/tensors.h	engine/model/glm5next/tensors.h	model/glm5next	Canonical 151,554-tensor naming inventory and strict-FP32 table for glm5_next checkpoints.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_pack_reader.cc.
+engine/model/glm5next/pack_reader.h	engine/model/glm5next/pack_reader.h	model/glm5next	Fail-closed EXL3 mul1 and dense BF16 checkpoint validator and host FP32 loader for glm5_next.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_pack_reader.cc.
+engine/model/glm5next/stream_loader.h	engine/model/glm5next/stream_loader.h	model/glm5next	Bounded-memory single-shard streaming checkpoint loader with POSIX_FADV_DONTNEED eviction (Issue #69).	New file (fix/neon-ultra-issue69-glm-load); tests/glm5next/test_glm5next_stream_loader.cc.
+engine/model/glm5next/gpu_mhc_kernels.h	engine/model/glm5next/gpu_mhc_kernels.h	model/glm5next	Wave32 gfx1151 HIP kernels for 4-stream mHC dynamic coefficients, Sinkhorn-Knopp, PreMix, and PostResUpdate.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_gpu_parity.hip.
+engine/model/glm5next/gpu_kda_kernels.h	engine/model/glm5next/gpu_kda_kernels.h	model/glm5next	Wave32 gfx1151 HIP kernels for KDA short conv1d, log-decay floor, decode recurrence, and prefill recurrence.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_gpu_parity.hip.
+engine/model/glm5next/gpu_mla_dsa_kernels.h	engine/model/glm5next/gpu_mla_dsa_kernels.h	model/glm5next	Wave32 gfx1151 HIP kernels for NoPE MLA absorbed decode, decompressed prefill, FP8 E4M3FN latent KV, and DSA indexer.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_gpu_parity.hip.
+engine/model/glm5next/projection_policy.h	engine/model/glm5next/projection_policy.h	model/glm5next	Host dispatch for dense FP16 and DSA indexer projections.	tests/glm5next/test_glm5next_math_ref.cc.
+engine/model/glm5next/gpu_moe_kernels.h	engine/model/glm5next/gpu_moe_kernels.h	model/glm5next	Wave32 gfx1151 HIP kernels for sigmoid noaux_tc MoE router, clamped SwiGLU, linear+bias, shared-expert combine, and MTP fusion.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_gpu_parity.hip.
+engine/model/glm5next/gpu_vision_kernels.h	engine/model/glm5next/gpu_vision_kernels.h	model/glm5next	Wave32 gfx1151 HIP kernels for glm5_next_vision 3D patch embed, QK norm + 2D RoPE, bidirectional attention, and 2x2 spatial merge.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_gpu_parity.hip.
+engine/model/glm5next/gpu_exl3_kernels.h	engine/model/glm5next/gpu_exl3_kernels.h	model/glm5next	Wave32 gfx1151 EXL3 mul1 linear dispatch reusing engine/exl3/ (K=2..8 and half-integer K2.5/K3.5 routed experts).	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_e2e_synthetic.hip.
+engine/model/glm5next/gpu_head_screen.h	engine/model/glm5next/gpu_head_screen.h	model/glm5next	Shared Q2 table, WMMA block maxima and sparse K6 target scores.	tests/glm5next/test_glm5next_gpu_parity.hip
+engine/model/glm5next/gpu_state.h	engine/model/glm5next/gpu_state.h	model/glm5next	HIP device per-slot KDA + FP8 MLA/DSA state, MTP KDA rollback buffer, and shared activation workspace for glm5_next.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_e2e_synthetic.hip.
+engine/model/glm5next/kv_pool_layout.h	engine/model/glm5next/kv_pool_layout.h	model/glm5next	Pure-host geometry, segment addressing, and byte layout for GLM-5.3-Flash unified dynamic paged KV pool.	New file (feat/unified-kv-glm5next); tests/glm5next/test_glm5next_unified_kv.cc.
+engine/model/glm5next/prefix_snapshot.h	engine/model/glm5next/prefix_snapshot.h	model/glm5next	Portable and incremental images of GLM prefill state.	Used by the GLM-5.3-Flash HIP serving backend.
+engine/model/glm5next/gpu_weights.h	engine/model/glm5next/gpu_weights.h	model/glm5next	3-arena HIP device weight allocator and validated safetensors loader (EXL3 mul1 + dense) for glm5_next.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_e2e_synthetic.hip.
+engine/model/glm5next/draft_chain.h	engine/model/glm5next/draft_chain.h	model/glm5next	Draft results and selective readback for batched and single GLM proposals.	Used by the GLM HIP model and plugin.
+engine/model/glm5next/gpu_kda_wy.h	engine/model/glm5next/gpu_kda_wy.h	model/glm5next	Full 32-row KDA recurrence with BF16 state.	tests/glm5next/test_glm5next_gpu_parity.hip
+engine/model/glm5next/gpu_prefill_pack.h	engine/model/glm5next/gpu_prefill_pack.h	model/glm5next	EXL3 activation transforms and routed prefill data layout.	tests/glm5next/test_glm5next_gpu_parity.hip
+engine/model/glm5next/gpu_prefill_projection.h	engine/model/glm5next/gpu_prefill_projection.h	model/glm5next	Full-tile FP16 WMMA prefill for MLA, router and index projections.	tests/glm5next/test_glm5next_gpu_parity.hip
+engine/model/glm5next/gpu_model.h	engine/model/glm5next/gpu_model.h	model/glm5next	Full GPU forward orchestrator for glm5_next text trunk, 1-layer MTP draft, and glm5_next_vision tower.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_e2e_synthetic.hip.
+engine/model/glm5next/glm5next_kernels_tu.hip	engine/model/glm5next/glm5next_kernels_tu.hip	model/glm5next	Standalone gfx1151 translation unit for glm5_next Wave32 kernels (zero -fgpu-rdc).	New file (feat/glm5next-phase1); kernel_regs.py zero-spill gate.
+engine/ffi/glm5next_drafting.h	engine/ffi/glm5next_drafting.h	ffi	Keyed draft selection, feedback and target-only verification.	Shared by single and batched GLM verification.
+engine/ffi/glm5next_paged_kv.h	engine/ffi/glm5next_paged_kv.h	ffi	GLM-5.3-Flash policy for the shared paged KV coordinator: KDA checkpoints and prefix matching.	New file (feat/unified-kv-glm5next); tests/glm5next/test_glm5next_unified_kv.cc.
+engine/ffi/deepseekv41_paged_kv.h	engine/ffi/deepseekv41_paged_kv.h	ffi	DeepSeek-V4.1 policy for the shared paged KV coordinator: turn checkpoints, DSpark windows and prefix matching.	New file (feat/unified-kv-deepseekv41); tests/deepseekv41/test_deepseekv41_unified_kv.cc.
+engine/ffi/deepseekv41_decode_ckpt.h	engine/ffi/deepseekv41_decode_ckpt.h	ffi	Pure-host periodic 512-token decode checkpoint policy helper for DeepSeek-V4.1.	New file (feat/dsv41-periodic-decode-ckpt); tests/deepseekv41/test_deepseekv41_unified_kv.cc.
+engine/ffi/deepseekv41_gpu_paged_storage.h	engine/ffi/deepseekv41_gpu_paged_storage.h	ffi	GPU storage adapter that binds the DeepSeek-V4.1 paged KV manager to the device segment slab and paged slot states.	New file (feat/unified-kv-deepseekv41); tests/deepseekv41/test_deepseekv41_unified_kv_gpu.hip.
+engine/ffi/glm5next_backend.h	engine/ffi/glm5next_backend.h	ffi	Pure-host GLM-5.3-Flash backend skeleton for the Crucible C ABI (crucible_plugin_v1).	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_plugin_abi.cc.
+engine/ffi/glm5next_backend.cc	engine/ffi/glm5next_backend.cc	ffi	Host plugin LoadEngineBackend and StartServeBackend entry points for libcrucible_glm5next_host.so.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_plugin_abi.cc.
+engine/ffi/glm5next_ffi.hip	engine/ffi/glm5next_ffi.hip	ffi	Real gfx1151 HIP plugin backend for libcrucible_glm5next.so (independent of engine.hip).	New file (feat/glm5next-phase1); CMake target crucible_plugin_glm5next.
+engine/exl3/host_exl3.h	engine/exl3/host_exl3.h	exl3	Pure-host EXL3 mul1 repack, exact decode, Hadamard transform, and matvec for K=1.5..8.	New file (feat/deepseek-v41-plugin); reused by deepseek_v41 pack_reader.
+engine/model/deepseekv41/geometry.h	engine/model/deepseekv41/geometry.h	model/deepseekv41	Leaf descriptor for deepseek_v41 (DeepseekV41ForCausalLM) text and vision geometry.	New file (feat/deepseek-v41-plugin); leaf header (stdlib only).
+engine/model/deepseekv41/config.h	engine/model/deepseekv41/config.h	model/deepseekv41	Fail-closed config.json parser and checkpoint family detector for deepseek_v41.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_config_arena.cc.
+engine/model/deepseekv41/arena_plan.h	engine/model/deepseekv41/arena_plan.h	model/deepseekv41	Checked 128 GiB UMA slot, workspace, and total memory planner for deepseek_v41.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_config_arena.cc.
+engine/model/deepseekv41/kv_pool_layout.h	engine/model/deepseekv41/kv_pool_layout.h	model/deepseekv41	Pure-host geometry, segment addressing, and byte layout for the DeepSeek-V4.1 unified dynamic paged KV pool.	New file (feat/unified-kv-deepseekv41); tests/deepseekv41/test_deepseekv41_unified_kv.cc.
+engine/model/deepseekv41/kv_paging.h	engine/model/deepseekv41/kv_paging.h	model/deepseekv41	Leaf page-table row addressing for the DeepSeek-V4.1 unified paged KV pool, shared by host code and HIP kernels.	New file (feat/unified-kv-deepseekv41); tests/deepseekv41/test_deepseekv41_paged_kernels_gpu.hip and test_deepseekv41_unified_kv_gpu.hip.
+engine/model/deepseekv41/native_kv.h	engine/model/deepseekv41/native_kv.h	model/deepseekv41	Shared host and device conversion for packed FP4 cache rows.	tests/deepseekv41/test_deepseekv41_config_arena.cc.
+engine/model/deepseekv41/engram_prefetch.h	engine/model/deepseekv41/engram_prefetch.h	model/deepseekv41	Batched asynchronous Engram reads and staging lifetime.	tests/deepseekv41/test_deepseekv41_math_engram.cc.
+engine/model/deepseekv41/fp8_checkpoint.h	engine/model/deepseekv41/fp8_checkpoint.h	model/deepseekv41	Bounded header reads for model shards with FP8 block scales.	tests/deepseekv41/test_deepseekv41_stream_loader.cc.
+engine/model/deepseekv41/engram_reader.h	engine/model/deepseekv41/engram_reader.h	model/deepseekv41	Streaming NVMe SSD Engram n-gram reader (F8_E4M3 + F8_E8M0), PCG64 hash multipliers, and FP8/FP4 helpers.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_math_engram.cc.
+engine/model/deepseekv41/device_layout.h	engine/model/deepseekv41/device_layout.h	model/deepseekv41	Shared device-copyable DeepSeek-V4.1 linear and expert weight descriptors.	New file (runtime routed-expert streaming); tests/deepseekv41/test_deepseekv41_plugin_abi.cc.
+engine/model/deepseekv41/expert_store.h	engine/model/deepseekv41/expert_store.h	model/deepseekv41	Opt-in O_DIRECT LRU routed-expert streaming cache over a validated NVMe sidecar.	New file (runtime routed-expert streaming); docs/DSV41_EXPERT_STREAMING.md.
+engine/model/deepseekv41/pack_reader.h	engine/model/deepseekv41/pack_reader.h	model/deepseekv41	Fail-closed safetensors index/shard loader for dense and EXL3 mul1 K=1.5..8 deepseek_v41 checkpoints.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_math_engram.cc.
+engine/model/deepseekv41/cpu_ref.h	engine/model/deepseekv41/cpu_ref.h	model/deepseekv41	Pure-host reference forward engine for deepseek_v41 prefill and autoregressive decode.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_reference_parity.py.
+engine/model/deepseekv41/vision_ref.h	engine/model/deepseekv41/vision_ref.h	model/deepseekv41	Pure-host vision tower, 3x3 aligner, image protocol validator, and image-aware cache key helpers for deepseek_v41.	New file (feat/dsv41-vision); tests/deepseekv41/vision_test.cpp.
+engine/model/deepseekv41/vision_gpu.h	engine/model/deepseekv41/vision_gpu.h	model/deepseekv41	Device vision weight loader, phase-aliased workspace, and host-side launcher declarations for deepseek_v41.	New file (feat/dsv41-vision); tests/deepseekv41/test_deepseekv41_vision_gpu.hip.
+engine/model/deepseekv41/deepseekv41_vision_kernels_tu.hip	engine/model/deepseekv41/deepseekv41_vision_kernels_tu.hip	model/deepseekv41	Standalone gfx1151 Wave32 vision kernel translation unit for deepseek_v41 (zero -fgpu-rdc).	New file (feat/dsv41-vision); CMake target crucible_deepseekv41_vision_kernels.
+engine/model/deepseekv41/dspark.h	engine/model/deepseekv41/dspark.h	model/deepseekv41	Pure-host DSpark 3-layer speculative drafter (mtp.0..2, markov_head, confidence_head) and rollback state.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_dspark.cc.
+engine/model/deepseekv41/prefix_snapshot.h	engine/model/deepseekv41/prefix_snapshot.h	model/deepseekv41	Compact portable prefix snapshot for deepseek_v41 host and device conversation caching.	New file (feat/dsv41-prefix-cache); tests/deepseekv41/test_deepseekv41_prefix_cache.cc.
+engine/model/deepseekv41/expert_stripe.h	engine/model/deepseekv41/expert_stripe.h	model/deepseekv41	Shared host and device offsets for eight-tile routed EXL3 packets and partial column groups.	New file; tests/deepseekv41/test_deepseekv41_stream_loader.cc
+engine/model/deepseekv41/stream_loader.h	engine/model/deepseekv41/stream_loader.h	model/deepseekv41	Bounded-staging (<= 64 MiB) single-shard streaming loader with POSIX_FADV_DONTNEED and fail-closed validator.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_stream_loader.cc.
+engine/model/deepseekv41/gpu_weights.h	engine/model/deepseekv41/gpu_weights.h	model/deepseekv41	3-arena UMA device weight allocator and streaming GPU loader for dense, EXL3 mul1 K=1.5..8, and DSpark weights.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
+engine/model/deepseekv41/pinned_host_buf.h	engine/model/deepseekv41/pinned_host_buf.h	model/deepseekv41	Pinned host staging buffer for the Engram prefetch, with a pageable fallback that consumes the sticky HIP error.	Split from gpu_state.h for the host test tests/deepseekv41/test_deepseekv41_expert_store.cc.
+engine/model/deepseekv41/gpu_state.h	engine/model/deepseekv41/gpu_state.h	model/deepseekv41	Per-slot GPU KV/compressor/indexer/DSpark state, zero-replay rollback buffers, workspace, and overlapped NVMe Engram prefetch worker.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
+engine/model/deepseekv41/gpu_kernels.h	engine/model/deepseekv41/gpu_kernels.h	model/deepseekv41	Wave32 gfx1151 HIP kernels for deepseek_v41 operators and EXL3 mul1 K=1.5..8.	New file (feat/deepseek-v41-plugin); kernel_regs.py zero-spill gate.
+engine/model/deepseekv41/fp8_linear.h	engine/model/deepseekv41/fp8_linear.h	model/deepseekv41	Block-scaled FP8 GEMV and WMMA projections.	tests/deepseekv41/test_deepseekv41_rexl3_v0452_gpu.hip
+engine/model/deepseekv41/prefill_wmma.h	engine/model/deepseekv41/prefill_wmma.h	model/deepseekv41	Packed dense and routed projections, HC tiles and fused output transforms.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
+engine/model/deepseekv41/moe_widths.h	engine/model/deepseekv41/moe_widths.h	model/deepseekv41	Routed expert width sets for fast decode and grouped prefill.	tests/deepseekv41/test_deepseekv41_prefill_policy.cc
+engine/model/deepseekv41/prefill_policy.h	engine/model/deepseekv41/prefill_policy.h	model/deepseekv41	Pure-host dispatch rules for packed K=5/K=6 dense prefill and the decode cache policy (aux=6).	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_prefill_policy.cc.
+engine/model/glm5next/gpu_moe_rows.h	engine/model/glm5next/gpu_moe_rows.h	model/glm5next	Routed experts of one decode pass with 5 to 32 rows: one weight read for up to eight rows that share an expert.	New file (perf/glm-deepseek-stage2); tests/glm5next/test_glm5next_decode_rows_gpu.hip.
+engine/model/glm5next/gpu_wide_rows.h	engine/model/glm5next/gpu_wide_rows.h	model/glm5next	K=6 projections of one decode pass with 17 to 32 rows: one weight read for two WMMA row tiles.	New file (perf/glm-deepseek-stage2); tests/glm5next/test_glm5next_decode_rows_gpu.hip.
+engine/model/glm5next/f16_tiles.h	engine/model/glm5next/f16_tiles.h	model/glm5next	Decode projections with F16 weights: LDS input tiles and early loads for 1 to 16 rows.	New file (perf/glm-deepseek-stage2); tests/glm5next/test_glm5next_f16_tiles_gpu.hip.
+engine/model/deepseekv41/hc_decode.h	engine/model/deepseekv41/hc_decode.h	model/deepseekv41	Hyper-connection input mix and RMS norm of decode rows with early loads.	New file (perf/glm-deepseek-stage2); tests/deepseekv41/test_deepseekv41_prefill_dense_gpu.hip.
+engine/model/deepseekv41/decode_fused.h	engine/model/deepseekv41/decode_fused.h	model/deepseekv41	EXL3 K=5 and K=6 projections of 1 to 6 rows with their input and output transforms in one launch.	New file (perf/glm-deepseek-stage2); tests/deepseekv41/test_deepseekv41_decode_fused_gpu.hip.
+engine/model/deepseekv41/prefill_f16.h	engine/model/deepseekv41/prefill_f16.h	model/deepseekv41	Dense FP16 prefill projection with shared LDS stages.	New file (perf/glm-deepseek-stage2); tests/deepseekv41/test_deepseekv41_prefill_dense_gpu.hip.
+engine/model/deepseekv41/verify_rows.h	engine/model/deepseekv41/verify_rows.h	model/deepseekv41	EXL3 expert projections that decode each weight tile once for up to six rows.	New file (perf/glm-deepseek-stage2); tests/deepseekv41/test_deepseekv41_verify_rows_gpu.hip.
+engine/model/deepseekv41/wide_decode.h	engine/model/deepseekv41/wide_decode.h	model/deepseekv41	WMMA decode projections that read each weight tile once for up to 32 rows.	New file (perf/dsv41-wide-decode); tests/deepseekv41/test_deepseekv41_wide_decode_gpu.hip.
+engine/model/deepseekv41/hc_fused_math.h	engine/model/deepseekv41/hc_fused_math.h	model/deepseekv41	Shared host/device BF16-rounded arithmetic and slot helpers for the fused HC prefill pass.	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_hc_fused_host.cc.
+engine/model/deepseekv41/hc_fused.h	engine/model/deepseekv41/hc_fused.h	model/deepseekv41	Bitwise-identical fused Hyper-Connection PostRes + Mix + PreNorm prefill kernel.	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_prefill_v0452_gpu.hip.
+engine/model/deepseekv41/indexer_iu4.h	engine/model/deepseekv41/indexer_iu4.h	model/deepseekv41	Orthonormal Wht128 INT4 WMMA Lightning Indexer (32 keys/wave) with per-tile FP32 fallback.	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_indexer_iu4_host.cc.
+engine/model/deepseekv41/router_wmma.h	engine/model/deepseekv41/router_wmma.h	model/deepseekv41	Split-FP16 WMMA prefill router logits kernel with adaptive per-row scaling.	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_router_wmma_host.cc.
+engine/model/deepseekv41/split_attention.h	engine/model/deepseekv41/split_attention.h	model/deepseekv41	Split-key sparse decode attention with ordered online normalization.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
+engine/model/deepseekv41/tiled_index.h	engine/model/deepseekv41/tiled_index.h	model/deepseekv41	FP32 sparse index scores for groups of eight keys.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
+engine/model/deepseekv41/head_screen.h	engine/model/deepseekv41/head_screen.h	model/deepseekv41	Front-ordered group-64 Q2 screen and K=6 EXL3 block rescore.	tests/deepseekv41/test_deepseekv41_head_screen.hip.
+engine/model/deepseekv41/decode_graph.h	engine/model/deepseekv41/decode_graph.h	model/deepseekv41	Segmented decode and DSpark graph cache.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
+engine/model/deepseekv41/gpu_model.h	engine/model/deepseekv41/gpu_model.h	model/deepseekv41	Full 40-layer GPU forward, chunked prefill, overlapped Engram, channel-staggered MoE, grouped WMMA, and DSpark orchestrator.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_e2e_synthetic.hip.
+engine/model/deepseekv41/deepseekv41_kernels_tu.hip	engine/model/deepseekv41/deepseekv41_kernels_tu.hip	model/deepseekv41	Standalone gfx1151 translation unit for deepseek_v41 Wave32 kernels (zero -fgpu-rdc).	New file (feat/deepseek-v41-plugin); CMake target crucible_plugin_deepseekv41.
+engine/ffi/deepseekv41_backend.h	engine/ffi/deepseekv41_backend.h	ffi	Pure-host DeepSeek-V4.1-Flash backend and batch-v1 serve loop for crucible_plugin_v1.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_plugin_abi.cc.
+engine/ffi/deepseekv41_backend.cc	engine/ffi/deepseekv41_backend.cc	ffi	Host plugin LoadEngineBackend and StartServeBackend entry points for libcrucible_deepseekv41_host.so.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_plugin_abi.cc.
+engine/ffi/deepseekv41_ffi.hip	engine/ffi/deepseekv41_ffi.hip	ffi	Standalone gfx1151 HIP plugin backend for libcrucible_deepseekv41.so (independent of engine.hip).	New file (feat/deepseek-v41-plugin); CMake target crucible_plugin_deepseekv41.
+engine/layers/lm_head_lora.h	engine/layers/lm_head_lora.h	layers	Host loader, fail-closed validator, and CPU reference for startup lm_head-only PEFT LoRA adapters.	New file (feat/issue50-lm-head-lora); tests/lm_head_lora_test.cpp.
+engine/layers/lm_head_lora_device.h	engine/layers/lm_head_lora_device.h	layers	Device gfx1151 wave32 kernels for startup lm_head-only PEFT LoRA logit delta addition.	New file (feat/issue50-lm-head-lora); tests/lm_head_lora_gpu_test.hip.
+engine/model/inkling2/dflash_geometry.h	engine/model/inkling2/dflash_geometry.h	model/inkling2	Inkling 2 Mini DFlash 2 drafter geometry, config.json parser, feature tap map, and host+device BF16 helpers.	Tests: tests/inkling2/test_inkling2_dflash.cc.
+engine/model/inkling2/dflash_pack.h	engine/model/inkling2/dflash_pack.h	model/inkling2	Fail-closed single-file safetensors reader, 81-tensor manifest validator, and BF16 loader for the DFlash 2 drafter.	Tests: tests/inkling2/test_inkling2_dflash.cc.
+engine/model/inkling2/dflash_cpu_forward.h	engine/model/inkling2/dflash_cpu_forward.h	model/inkling2	Host FP32 DFlash 2 drafter oracle: context ring, bidirectional block draft, top-K, selector lattice, walks, verify law.	Tests: tests/inkling2/test_inkling2_dflash.cc.
+engine/model/inkling2/gpu_dflash_kernels.h	engine/model/inkling2/gpu_dflash_kernels.h	model/inkling2	gfx1151 wave32 DFlash 2 drafter kernels (linear, norms, grouped conv, attention, top-K, lattice, walk).	Tests: tests/inkling2/test_inkling2_dflash_gpu.hip.
+engine/runtime/phase_routing.h	engine/runtime/phase_routing.h	runtime	Expert job windows and prefill limits for thinking routes.	Tests: tests/stage_plan_test.cpp, tests/tool_phase_test.cpp.
+engine/serve/pd_handoff.h	engine/serve/pd_handoff.h	serve	Prompt snapshot metadata and KV block layout.	tests/pd_native_test.cpp
+engine/serve/pd_native.h	engine/serve/pd_native.h	serve	Native prefill export, bounded staging and single-use decoder claims.	tests/pd_native_test.cpp
+engine/serve/pd_options.h	engine/serve/pd_options.h	serve	Remote prefill engine options.	tests/batched_serve_settings_test.cpp
+engine/serve/pd_usb4.h	engine/serve/pd_usb4.h	serve	Optional USB4 host byte streams for remote prefill.	tests/pd_usb4_test.cpp, tests/pd_lease_test.cpp
+engine/serve/pd_wire.h	engine/serve/pd_wire.h	serve	Authenticated two-path transport for full and incremental snapshots.	tests/pd_wire_test.cpp, tests/pd_lease_test.cpp
+engine/serve/phase_protocol.h	engine/serve/phase_protocol.h	serve	Shared phase parser, sampling inheritance and routing cache identity.	Tests: tests/tool_phase_test.cpp, tests/phase_sampling_test.cpp.
+engine/layers/moe_routing_config.h	engine/layers/moe_routing_config.h	layers	Runtime MoE top-k override (CRUCIBLE_MOE_TOP_K) and per-token alpha_norm (CRUCIBLE_MOE_ALPHA_NORM, arXiv:2612.13386 Eq. 4) parser and CPU math reference.	Tests: tests/moe_alpha_norm_test.cpp, tests/moe_alpha_norm_gpu_test.hip.
+engine/layers/hc_wmma_hilo.h	engine/layers/hc_wmma_hilo.h	layers	Fused 2-launch high+low FP16 WMMA INT8 hyper-connection read for Qwen4 R=1..16 (full FP32 precision, zero extra WMMA ops at R<=8).	Tests: tests/qwen4_2x_kernels_gpu_test.hip.
+engine/layers/gdn_verify_split.h	engine/layers/gdn_verify_split.h	layers	Parallel 128-block column+key-split GDN verify kernel for Qwen4 R=1..16 (4 blocks/head, 16 key rows/wave, 4 blocks/CU at R<=8).	Tests: tests/qwen4_2x_kernels_gpu_test.hip.
+engine/exl3/head_screen_policy.h	engine/exl3/head_screen_policy.h	exl3	Pure host/device policy, UMA headroom guard, layout math, and CPU reference for 2-bit EXL3 lm_head screening (CRUCIBLE_HEAD_SCREEN).	Tests: tests/head_screen_test.cpp, tests/head_screen_gpu_test.hip.
+engine/exl3/head_screen.h	engine/exl3/head_screen.h	exl3	Wave32 gfx1151 front-ordered 2-bit coarse lm_head screen, top-B 128-token block selector, and sparse exact EXL3 rescore kernels.	Tests: tests/head_screen_gpu_test.hip.
+engine/exl3/head_screen_tu.hip	engine/exl3/head_screen_tu.hip	exl3	Standalone gfx1151 translation unit for 2-bit lm_head screening kernels (zero -fgpu-rdc).	Tests: tests/head_screen_gpu_test.hip; kernel_regs.py zero-spill gate.
+engine/model/flashnext/prefill_wide.h	engine/model/flashnext/prefill_wide.h	model/flashnext	Startup walk of wide K7/K8 group fuseability for ChoosePrefillRows.	New file (issue #102): ratchet R1 keeps layer walks out of engine/runtime/.
+engine/runtime/qsa_kv_slab.h	engine/runtime/qsa_kv_slab.h	runtime	HIP dynamic paged QSA KV segment slab, active-page relocation kernel, and spill serialization kernel.	Phase 3A Qwen4 unified KV pool.
+engine/runtime/paged_snapshot_io.h	engine/runtime/paged_snapshot_io.h	runtime	64-token paged KV scatter/gather helpers bridging ConversationStateIO and QsaUnifiedKvController for native PD.	Tests: tests/pd_native_test.cpp.
+engine/runtime/meminfo.h	engine/runtime/meminfo.h	runtime	Start-time /proc/meminfo and DRM headroom readers shared by runtime admission and DeepSeek-V4.1 head screen. A leaf: standard library only.	Tests: tests/batch_admission_test.cpp.
+engine/model/nemochonk/schema.h	engine/model/nemochonk/schema.h	model/nemochonk	Checkpoint tensor names, types and dimensions.	Tests: tests/nemochonk/.
+engine/model/nemochonk/ablation.h	engine/model/nemochonk/ablation.h	model/nemochonk	Opt-in runtime abliteration sidecar parsing, pinning and reference projection.	Tests: tests/nemochonk/.
+engine/model/nemochonk/router_bias.h	engine/model/nemochonk/router_bias.h	model/nemochonk	Opt-in thinking-phase MoE router bias sidecar parsing, validation and load-time combination.	Tests: tests/nemochonk/test_router_bias.cc.
+engine/model/nemochonk/route_dump.h	engine/model/nemochonk/route_dump.h	model/nemochonk	Self-describing binary diagnostic route dump writer and reader for NemoChonk.	Tests: tests/nemochonk/test_router_bias.cc.
+engine/model/nemochonk/draft_loader.h	engine/model/nemochonk/draft_loader.h	model/nemochonk	Optional BF16 MTP draft overlay loader and SHA-256 validator.	Tests: tests/nemochonk/test_loader.cc.
+engine/model/nemochonk/dflash2_geometry.h	engine/model/nemochonk/dflash2_geometry.h	model/nemochonk	NemoChonk DFlash2 drafter geometry, config.json parser, tap schedule, and memory sizing helpers.	Tests: tests/nemochonk/test_dflash2.cc.
+engine/model/nemochonk/dflash2_pack.h	engine/model/nemochonk/dflash2_pack.h	model/nemochonk	Fail-closed DFlash2 drafter safetensors loader for BF16, FP8, and EXL3 weights.	Tests: tests/nemochonk/test_dflash2.cc.
+engine/model/nemochonk/dflash2_cpu_forward.h	engine/model/nemochonk/dflash2_cpu_forward.h	model/nemochonk	Host FP32 DFlash2 drafter reference: context ring, bidirectional block draft, top-K, selector, and tree walk.	Tests: tests/nemochonk/test_dflash2.cc.
+engine/model/nemochonk/dflash2_gpu.h	engine/model/nemochonk/dflash2_gpu.h	model/nemochonk	GPU DFlash2 runtime state, ring snapshots, slot copy, HIP graph capture, and host-device dispatch.	Tests: tests/nemochonk/test_dflash2_gpu.hip.
+engine/model/nemochonk/dflash2_kernels.hip	engine/model/nemochonk/dflash2_kernels.hip	model/nemochonk	Standalone gfx1151 wave32 HIP kernels for NemoChonk DFlash2 (Q4/Q8 G64, BF16, EXL3 WMMA, fused screen+topK, selector, tree).	Tests: tests/nemochonk/test_dflash2_gpu.hip.
+engine/model/nemochonk/loader.h	engine/model/nemochonk/loader.h	model/nemochonk	Bounded safetensors reader and parameter validation.	Tests: tests/nemochonk/.
+engine/model/nemochonk/weights.h	engine/model/nemochonk/weights.h	model/nemochonk	Weight storage, expert pointer tables and admission.	Tests: tests/nemochonk/.
+engine/model/nemochonk/ops.h	engine/model/nemochonk/ops.h	model/nemochonk	Wide residual, normalization, router and activation operations.	Tests: tests/nemochonk/.
+engine/model/nemochonk/model.h	engine/model/nemochonk/model.h	model/nemochonk	Forward and speculative state interface.	Tests: tests/nemochonk/.
+engine/model/nemochonk/kernels/wave7.h	engine/model/nemochonk/kernels/wave7.h	model/nemochonk/kernels	Compile-time switches shared by native loaders and kernels.	Tests: tests/nemochonk/test_session.cc.
+engine/model/nemochonk/forward.h	engine/model/nemochonk/forward.h	model/nemochonk	Shared text and MTP forward schedule.	Tests: tests/nemochonk/.
+engine/model/nemochonk/native_prefill_forward.h	engine/model/nemochonk/native_prefill_forward.h	model/nemochonk	Opt-in native BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.	Tests: tests/nemochonk/test_native_prefill.hip.
+engine/model/nemochonk/batch_forward.h	engine/model/nemochonk/batch_forward.h	model/nemochonk	Batched draft, verification and commit across slots.	Tests: tests/nemochonk/.
+engine/model/nemochonk/batch_pass.h	engine/model/nemochonk/batch_pass.h	model/nemochonk	Row maps for packed decode and draft selection.	Tests: tests/nemochonk/.
+engine/model/nemochonk/c4.h	engine/model/nemochonk/c4.h	model/nemochonk	Confidence gates and row credits for four native streams.	Tests: tests/nemochonk/test_c4.cc.
+engine/model/nemochonk/batch_attention.h	engine/model/nemochonk/batch_attention.h	model/nemochonk	Per-row causal attention over independent KV caches.	Tests: tests/nemochonk/.
+engine/model/nemochonk/tree.h	engine/model/nemochonk/tree.h	model/nemochonk	Draft ranking, tree layout and sibling selection.	Tests: tests/nemochonk/test_tree.hip.
+engine/model/nemochonk/decode_forward.h	engine/model/nemochonk/decode_forward.h	model/nemochonk	Fused decode schedule for GDP, MoE and draft rows.	Tests: tests/nemochonk/test_ops.hip.
+engine/model/nemochonk/decode_rows.h	engine/model/nemochonk/decode_rows.h	model/nemochonk	Attention masks, input packing and draft normalization.	Tests: tests/nemochonk/test_ops.hip.
+engine/model/nemochonk/fused_decode.h	engine/model/nemochonk/fused_decode.h	model/nemochonk	Joint projection grids and residual updates.	Tests: tests/nemochonk/test_ops.hip.
+engine/model/nemochonk/native_fused.h	engine/model/nemochonk/native_fused.h	model/nemochonk	Fused decode kernels of the native mode: GDP update, shared FFN with the expert output, and dense FFN.	Tests: tests/nemochonk/test_native_fused.hip.
+engine/model/nemochonk/kernels/expert_scales.h	engine/model/nemochonk/kernels/expert_scales.h	model/nemochonk/kernels	Lossless UE8M0 code packing and escape handling.	Tests: tests/nemochonk/test_loader.cc.
+engine/model/nemochonk/kernels/head_screen.h	engine/model/nemochonk/kernels/head_screen.h	model/nemochonk/kernels	Certified candidate bounds and exact rescoring.	Tests: tests/nemochonk/kernel_g64.hip.
+engine/model/nemochonk/kernels/batch_decode.h	engine/model/nemochonk/kernels/batch_decode.h	model/nemochonk/kernels	Grouped expert decode for up to 32 rows.	Tests: tests/nemochonk/kernel_batch_decode.hip.
+engine/model/nemochonk/kernels/routed_grouped_decode.h	engine/model/nemochonk/kernels/routed_grouped_decode.h	model/nemochonk/kernels	Grouped expert decode with per-row route widths and normalization.	Tests: tests/nemochonk/test_routed_grouped_moe.cc and tests/nemochonk/kernel_routed_grouped_moe.hip.
+engine/model/nemochonk/kernels/sparse_decode.h	engine/model/nemochonk/kernels/sparse_decode.h	model/nemochonk/kernels	Expert W2 decode that skips exact zero activations, and its load-time reorder.	Tests: tests/nemochonk/kernel_sparse_w2.hip.
+engine/model/nemochonk/kernels/sparse_prompt.h	engine/model/nemochonk/kernels/sparse_prompt.h	model/nemochonk/kernels	Expert W2 prefill for few routes that skips exact zero activations.	Tests: tests/nemochonk/kernel_sparse_w2.hip.
+engine/model/nemochonk/kernels/short_prompt.h	engine/model/nemochonk/kernels/short_prompt.h	model/nemochonk/kernels	Expert W1 and dense prefill for few rows with weight reads in flight.	Tests: tests/nemochonk/kernel_batch_decode.hip and tests/nemochonk/kernel_g64.hip.
+engine/model/nemochonk/kernels/w2_layout.h	engine/model/nemochonk/kernels/w2_layout.h	model/nemochonk/kernels	Column-major expert W2 layout in the accumulation order of the dense kernel.	Tests: tests/nemochonk/kernel_sparse_w2.hip.
+engine/model/nemochonk/kernels/native_prefill.h	engine/model/nemochonk/kernels/native_prefill.h	model/nemochonk/kernels	Native lossless BF16 Huffman and MXFP8 TileProduct prefill kernels.	Tests: tests/nemochonk/test_native_prefill.hip.
+engine/model/nemochonk/kernels/native_wide.h	engine/model/nemochonk/kernels/native_wide.h	model/nemochonk/kernels	Native prefill BF16 wide residual and panel fusion kernels.	Tests: tests/nemochonk/test_native_wide.hip.
+engine/model/nemochonk/kernels/native_scan.h	engine/model/nemochonk/kernels/native_scan.h	model/nemochonk/kernels	Native prefill GDP scan kernel with direct BF16 K=1536 panel output.	Tests: tests/nemochonk/test_native_scan.hip.
+engine/model/nemochonk/kernels/native_scan_ring.h	engine/model/nemochonk/kernels/native_scan_ring.h	model/nemochonk/kernels	Balanced native prefill GDP scan: four workgroups for each head with the keys in a ring; bitwise equal to native_scan.h except for SiLU inputs in (-88.73, -87.33), which give 0.	Tests: tests/nemochonk/test_native_scan.hip.
+engine/model/nemochonk/kernels/native_attend.h	engine/model/nemochonk/kernels/native_attend.h	model/nemochonk/kernels	Native prefill DSA attend kernels with compact partials, direct BF16 K=4096 MX panel merge and power-of-two Q scaling.	Tests: tests/nemochonk/test_native_attend.hip.
+engine/model/nemochonk/kernels/native_select.h	engine/model/nemochonk/kernels/native_select.h	model/nemochonk/kernels	Native prefill DSA row selection: causal index scores and a register-resident top-k select.	Tests: tests/nemochonk/test_native_select.hip.
+engine/model/nemochonk/kernels/native_gather.h	engine/model/nemochonk/kernels/native_gather.h	model/nemochonk/kernels	Native prefill DSA gather with loads ahead of their use; its panel is bitwise equal to the native_attend.h gather.	Tests: tests/nemochonk/test_native_gather.hip.
+engine/model/nemochonk/kernels/native_decode.h	engine/model/nemochonk/kernels/native_decode.h	model/nemochonk/kernels	Decode projections on the lossless strands and Huffman rows of the checkpoint weights for 1 to 16 rows.	Tests: tests/nemochonk/test_native_decode.hip.
+engine/model/nemochonk/kernels/native_experts.h	engine/model/nemochonk/kernels/native_experts.h	model/nemochonk/kernels	Native prefill expert kernels (BF16 stored-order W2 and fused MixNorm panel).	Tests: tests/nemochonk/test_native_experts.hip.
+engine/model/nemochonk/kernels/native_expert_pair.h	engine/model/nemochonk/kernels/native_expert_pair.h	model/nemochonk/kernels	First expert projection of a long pass with a pair-table decode and bank-aware operands.	Tests: tests/nemochonk/test_native_experts.hip.
+engine/model/nemochonk/kernels/native_tile.h	engine/model/nemochonk/kernels/native_tile.h	model/nemochonk/kernels	Bank-aware 256-row BF16 tile product for every native prompt projection.	Tests: tests/nemochonk/test_native_tile.hip.
+engine/model/nemochonk/fused_mixture.h	engine/model/nemochonk/fused_mixture.h	model/nemochonk	Fused expert routing, input preparation and mixture RMS normalization.	Tests: tests/nemochonk/test_ops.hip.
+engine/model/nemochonk/gpu_forward.h	engine/model/nemochonk/gpu_forward.h	model/nemochonk	GPU workspace, Huffman/MXFP8/MXFP4 dispatch, argmax, and DSA cache adapter.	Tests: tests/nemochonk/.
+engine/model/nemochonk/linear.h	engine/model/nemochonk/linear.h	model/nemochonk	CPU projection reference and HIP interface.	Tests: tests/nemochonk/.
+engine/model/nemochonk/linear.hip	engine/model/nemochonk/linear.hip	model/nemochonk	Wave32 dense and routed projections.	Tests: tests/nemochonk/.
+engine/model/nemochonk/gdp.h	engine/model/nemochonk/gdp.h	model/nemochonk	GDP recurrence reference and state layout.	Tests: tests/nemochonk/.
+engine/model/nemochonk/gdp.hip	engine/model/nemochonk/gdp.hip	model/nemochonk	GDP recurrence and convolution kernels.	Tests: tests/nemochonk/.
+engine/model/nemochonk/dsa.h	engine/model/nemochonk/dsa.h	model/nemochonk	Sparse MQA reference and cache layout.	Tests: tests/nemochonk/.
+engine/model/nemochonk/dsa.hip	engine/model/nemochonk/dsa.hip	model/nemochonk	FP8 index and sparse MQA kernels.	Tests: tests/nemochonk/.
+engine/model/nemochonk/vision.h	engine/model/nemochonk/vision.h	model/nemochonk	Pixtral vision encoder weight plan and CPU reference.	Tests: tests/nemochonk/test_vision_parity.py.
+engine/model/nemochonk/vision_cache.h	engine/model/nemochonk/vision_cache.h	model/nemochonk	Image validation, staging and digest-verified prefix cache helpers.	Tests: tests/nemochonk/test_session.cc, tests/nemochonk/test_serve.cc.
+engine/model/nemochonk/vision_gpu.h	engine/model/nemochonk/vision_gpu.h	model/nemochonk	Zero-spill Wave32 HIP vision encoder, workspace and override scatter.	Tests: tests/nemochonk/test_vision.hip.
+engine/ffi/nemochonk_backend.h	engine/ffi/nemochonk_backend.h	ffi	Sampling, verification and session lifecycle.	Tests: tests/nemochonk/.
+engine/ffi/nemochonk_sampling.h	engine/ffi/nemochonk_sampling.h	ffi	Race of a target row and the draw from its packet.	Tests: tests/nemochonk/test_sampling.cc.
+engine/ffi/nemochonk_cache.h	engine/ffi/nemochonk_cache.h	ffi	Tenant-scoped live slot and host snapshots.	Tests: tests/nemochonk/.
+engine/ffi/nemochonk_backend.cc	engine/ffi/nemochonk_backend.cc	ffi	Model loader and engine binding.	Tests: tests/nemochonk/.
+engine/ffi/nemochonk_serve.cc	engine/ffi/nemochonk_serve.cc	ffi	Single-stream batch-v1 protocol.	Tests: tests/nemochonk/.
+engine/model/nemochonk/kernels/README.md	engine/model/nemochonk/kernels/README.md	model/nemochonk/kernels	Module charter for NemoChonk Wave32 HIP kernels.	
+engine/model/nemochonk/kernels/decode.h	engine/model/nemochonk/kernels/decode.h	model/nemochonk/kernels	Wave32 R=1..4 dense and MXFP4 routed decode kernels.	Tests: tests/nemochonk/kernel_linear.hip.
+engine/model/nemochonk/kernels/draft_q4.h	engine/model/nemochonk/kernels/draft_q4.h	model/nemochonk/kernels	4-bit projections of the DFlash2 drafter: blocks of 64 by 64 weights.	Tests: tests/nemochonk/test_dflash2_gpu.hip.
+engine/model/nemochonk/kernels/dsa.h	engine/model/nemochonk/kernels/dsa.h	model/nemochonk/kernels	FP8 Lightning indexer and split-K sparse MQA kernels.	Tests: tests/nemochonk/kernel_dsa.hip.
+engine/model/nemochonk/kernels/dsa_index.h	engine/model/nemochonk/kernels/dsa_index.h	model/nemochonk/kernels	Exact scalar and paired paged decode index scoring.	Tests: tests/nemochonk/test_ops.hip.
+engine/model/nemochonk/kernels/dsa_select.h	engine/model/nemochonk/kernels/dsa_select.h	model/nemochonk/kernels	Streaming windowed prefill and multi-workgroup decode exact top-k selection for NemoChonk DSA.	Tests: tests/nemochonk/kernel_dsa.hip.
+engine/model/nemochonk/kernels/formats.h	engine/model/nemochonk/kernels/formats.h	model/nemochonk/kernels	MXFP4 E2M1, MXFP8 E4M3, and UE8M0 conversion helpers.	Tests: tests/nemochonk/kernel_formats.cc.
+engine/model/nemochonk/kernels/g32.h	engine/model/nemochonk/kernels/g32.h	model/nemochonk/kernels	Mixed projection packing, Wave32 verification and tiled BF16 WMMA.	Tests: tests/nemochonk/kernel_g64.hip.
+engine/model/nemochonk/kernels/g64.h	engine/model/nemochonk/kernels/g64.h	model/nemochonk/kernels	Symmetric Q8 and Q4 pack, Wave32 decode and BF16 WMMA projection.	Tests: tests/nemochonk/kernel_g64.hip.
+engine/model/nemochonk/kernels/gdp.h	engine/model/nemochonk/kernels/gdp.h	model/nemochonk/kernels	Fused 3-Householder GDP recurrence and prefill kernels.	Tests: tests/nemochonk/kernel_gdp.hip.
+engine/model/nemochonk/kernels/huffman.h	engine/model/nemochonk/kernels/huffman.h	model/nemochonk/kernels	Host Wave32 BF16 Huffman encoder and table builder.	Tests: tests/nemochonk/kernel_huffman_test.cc.
+engine/model/nemochonk/kernels/strand.h	engine/model/nemochonk/kernels/strand.h	model/nemochonk/kernels	Lossless strands of native weights for decode passes: host encoder and device view.	Tests: tests/nemochonk/kernel_strand_test.cc.
+engine/model/nemochonk/kernels/strand_expand.h	engine/model/nemochonk/kernels/strand_expand.h	model/nemochonk/kernels	Restore native GDP strands into row or WMMA panel order.	Tests: tests/nemochonk/test_native_decode.hip.
+engine/model/nemochonk/kernels/huffman_device.h	engine/model/nemochonk/kernels/huffman_device.h	model/nemochonk/kernels	Device Wave32 BF16 Huffman-in-LDS GEMV and row expander.	Tests: bench/nemochonk_kernels/huffman.hip.
+engine/model/nemochonk/kernels/huffman_wave.h	engine/model/nemochonk/kernels/huffman_wave.h	model/nemochonk/kernels	Wave32 BF16 Huffman bitstream lane layout helpers.	Tests: tests/nemochonk/kernel_huffman_test.cc.
+engine/model/nemochonk/kernels/mxfp8.h	engine/model/nemochonk/kernels/mxfp8.h	model/nemochonk/kernels	Packed MXFP8 trunk weight packer and R=1..4/prefill GEMM.	Tests: tests/nemochonk/kernel_mx8.hip.
+engine/model/nemochonk/kernels/native_activation.h	engine/model/nemochonk/kernels/native_activation.h	model/nemochonk/kernels	Activation, group rounding and one-byte store of the first expert projection, and its decode.	Tests: tests/nemochonk/test_native_experts.hip.
+engine/model/nemochonk/kernels/native_expert_sparse.h	engine/model/nemochonk/kernels/native_expert_sparse.h	model/nemochonk/kernels	Second expert projection of a long pass from the live input pairs, and the expert pass.	Tests: tests/nemochonk/test_native_experts.hip.
+engine/model/nemochonk/kernels/native_route.h	engine/model/nemochonk/kernels/native_route.h	model/nemochonk/kernels	Expert routes, mixture weights and BF16 expert inputs of a long pass with one wave for each row.	Tests: tests/nemochonk/test_native_experts.hip.
+engine/model/nemochonk/kernels/panel.h	engine/model/nemochonk/kernels/panel.h	model/nemochonk/kernels	128-column two-stage WMMA prefill panels for NemoChonk.	Tests: tests/nemochonk/kernel_linear.hip.
+engine/model/nemochonk/kernels/panel_layout.h	engine/model/nemochonk/kernels/panel_layout.h	model/nemochonk/kernels	Padded panel stride helpers for masked unaligned NemoChonk WMMA prefill.	Tests: tests/nemochonk/test_linear.cc.
+engine/model/nemochonk/kernels/prefill.h	engine/model/nemochonk/kernels/prefill.h	model/nemochonk/kernels	Grouped MXFP4 routed expert prefill planning and GEMM.	Tests: tests/nemochonk/kernel_linear.hip.
+engine/model/nemochonk/kernels/route_tiles.h	engine/model/nemochonk/kernels/route_tiles.h	model/nemochonk/kernels	Tiles of the routes of an expert, and the plan of a long prompt pass.	Tests: tests/nemochonk/test_prompt_pass.cc.
+engine/model/nemochonk/kernels/tiled.h	engine/model/nemochonk/kernels/tiled.h	model/nemochonk/kernels	Unified tiled decode and prefill projection entry points.	Tests: tests/nemochonk/kernel_linear.hip.
+engine/model/nemochonk/kernels/tree_layout.h	engine/model/nemochonk/kernels/tree_layout.h	model/nemochonk/kernels	Parent and depth mapping for speculative verification.	Tests: tests/nemochonk/test_tree.hip.
+engine/exl3/lin_fused.h	engine/exl3/lin_fused.h	exl3	Fused FrontTile mul1 decode and WMMA prefill.	Tests: tests/exl3_fronttile_k5_gpu_test.hip.
+engine/model/nemochonk/trunk_pack.h	engine/model/nemochonk/trunk_pack.h	model/nemochonk	Canonical Nano full-k54 sidecar layout and validation.	Tests: tests/nemochonk/test_trunk.cc.
+engine/model/nemochonk/final_rows.h	engine/model/nemochonk/final_rows.h	model/nemochonk	The rows of a prompt pass that the last layers do not compute.	Tests: tests/nemochonk/test_prompt_pass.cc.
+engine/model/nemochonk/pass_wait.h	engine/model/nemochonk/pass_wait.h	model/nemochonk	A host wait for a long prompt pass that sleeps between tests of the device.	Tests: tests/nemochonk/test_prompt_pass.cc, tests/nemochonk/test_native_tile.hip.
+engine/model/nemochonk/trunk_device.h	engine/model/nemochonk/trunk_device.h	model/nemochonk	Nano projection plan, device storage and output mapping.	Tests: tests/nemochonk/test_kld.hip.
+engine/model/nemochonk/trunk_panel.h	engine/model/nemochonk/trunk_panel.h	model/nemochonk	Exact FP16 WMMA prompt panels for full-k54 trunk sidecars.	Tests: tests/nemochonk/kernel_g64.hip.
+engine/model/muse_glimmer/README.md	engine/model/muse_glimmer/README.md	model/muse_glimmer	Module charter for Meta Muse-Glimmer-1.5-30B target and DFlash 2 drafter.	Tests: tests/muse_glimmer/.
+engine/model/muse_glimmer/geometry.h	engine/model/muse_glimmer/geometry.h	model/muse_glimmer	Leaf compile-time geometry descriptors for Muse-Glimmer-1.5-30B and synthetic Tiny.	Tests: tests/muse_glimmer/test_muse_glimmer_cpu.cc.
+engine/model/muse_glimmer/family.h	engine/model/muse_glimmer/family.h	model/muse_glimmer	Pre-HIP Muse-Glimmer config.json family check and geometry parser.	Tests: tests/muse_glimmer/test_muse_glimmer_cpu.cc.
+engine/model/muse_glimmer/pack_reader.h	engine/model/muse_glimmer/pack_reader.h	model/muse_glimmer	Fail-closed dense and EXL3 mul1 target pack validator and host loader.	Tests: tests/muse_glimmer/test_muse_glimmer_cpu.cc.
+engine/model/muse_glimmer/state.h	engine/model/muse_glimmer/state.h	model/muse_glimmer	Pure-host 39-SWA/13-Global KV cache and byte sizing helpers.	Tests: tests/muse_glimmer/test_muse_glimmer_cpu.cc.
+engine/model/muse_glimmer/cpu_forward.h	engine/model/muse_glimmer/cpu_forward.h	model/muse_glimmer	Exact host CPU reference forward pass for Muse-Glimmer target and rooted verification trees.	Tests: tests/muse_glimmer/test_muse_glimmer_cpu.cc.
+engine/model/muse_glimmer/dflash_geometry.h	engine/model/muse_glimmer/dflash_geometry.h	model/muse_glimmer	Muse-Glimmer DFlash 2 drafter geometry, config parser, and shared BF16 helpers.	Tests: tests/muse_glimmer/test_muse_glimmer_cpu.cc.
+engine/model/muse_glimmer/dflash_pack.h	engine/model/muse_glimmer/dflash_pack.h	model/muse_glimmer	Single-file EXL3 mul1 and dense BF16 DFlash 2 safetensors validator and loader.	Tests: tests/muse_glimmer/test_muse_glimmer_cpu.cc.
+engine/model/muse_glimmer/dflash_cpu_forward.h	engine/model/muse_glimmer/dflash_cpu_forward.h	model/muse_glimmer	Exact host CPU oracle for Muse-Glimmer DFlash 2 drafter and candidate selector.	Tests: tests/muse_glimmer/test_muse_glimmer_cpu.cc.
+engine/model/muse_glimmer/gpu_arena.h	engine/model/muse_glimmer/gpu_arena.h	model/muse_glimmer	HIP device arena allocator and target/DFlash2 weight uploader for EXL3 and dense packs.	Tests: tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip.
+engine/model/muse_glimmer/gpu_state.h	engine/model/muse_glimmer/gpu_state.h	model/muse_glimmer	HIP device KV state, tenant-scoped prefix cache, verify staging, and workspaces.	Tests: tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip.
+engine/model/muse_glimmer/forward_graph_cache.h	engine/model/muse_glimmer/forward_graph_cache.h	model/muse_glimmer	Pure-host bounded LRU cache for HIP forward and DFlash 2 graphs.	Tests: tests/muse_glimmer/test_muse_glimmer_cpu.cc.
+engine/model/muse_glimmer/gpu_exl3.h	engine/model/muse_glimmer/gpu_exl3.h	model/muse_glimmer	Wave32 gfx1151 EXL3 mul1 (K=2..8, 2.5, 3.5) GEMV/WMMA and dense BF16/FP32 linear kernels.	Tests: tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip.
+engine/model/muse_glimmer/gpu_exl3_panel.h	engine/model/muse_glimmer/gpu_exl3_panel.h	model/muse_glimmer	Expand-once FP16 256x128 WMMA prefill and fused SwiGLU panel kernels for EXL3 mul1.	Tests: tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip.
+engine/model/muse_glimmer/gpu_kernels.h	engine/model/muse_glimmer/gpu_kernels.h	model/muse_glimmer	Zero-spill Wave32 gfx1151 target and DFlash 2 kernels (attention, norms, conv, top-K, walk).	Tests: tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip.
+engine/model/muse_glimmer/gpu_forward.h	engine/model/muse_glimmer/gpu_forward.h	model/muse_glimmer	GPU target forward, single/batched linear and 31-node tree verify, and DFlash 2 orchestrators.	Tests: tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip.
+engine/model/muse_glimmer/muse_glimmer_kernels_tu.hip	engine/model/muse_glimmer/muse_glimmer_kernels_tu.hip	model/muse_glimmer	Standalone gfx1151 translation unit for Muse-Glimmer target and DFlash 2 kernels.	CMake target crucible_plugin_muse_glimmer.
+engine/ffi/muse_glimmer_backend.h	engine/ffi/muse_glimmer_backend.h	ffi	Pure-host Muse-Glimmer backend and batch-v1 serve protocol loop.	Tests: tests/muse_glimmer/test_muse_glimmer_plugin_abi.cc.
+engine/ffi/muse_glimmer_backend.cc	engine/ffi/muse_glimmer_backend.cc	ffi	Host plugin LoadEngineBackend and StartServeBackend entry points for libcrucible_muse_glimmer_host.so.	Tests: tests/muse_glimmer/test_muse_glimmer_plugin_abi.cc.
+engine/ffi/muse_glimmer_ffi.hip	engine/ffi/muse_glimmer_ffi.hip	ffi	Real gfx1151 HIP plugin backend for libcrucible_muse_glimmer.so (linear + batched tree DFlash 2).	CMake target crucible_plugin_muse_glimmer.
+engine/gfx1151/limits.h	engine/gfx1151/limits.h	gfx1151	Model-neutral row, stream and launch limits and the EXL3 Hadamard norm.	New file; tests/test_layering.py.
+engine/exl3/lin_view.h	engine/exl3/lin_view.h	exl3	Device pointer view of one loaded linear weight (Lin).	New file, from model/flashnext/model.h.
+engine/layers/weight_views.h	engine/layers/weight_views.h	layers	Device pointer view of one hyper-connection site (Hc); it includes the linear view.	New file, from model/flashnext/model.h.
+engine/layers/qsa_numerics.h	engine/layers/qsa_numerics.h	layers	QSA storage formats that the environment selects (Flash-Next and Qwen4).	New file, from numerics.h; tests/cache_storage_test.cpp.
+engine/serve/serve_limits.h	engine/serve/serve_limits.h	serve	Serve startup limits and number parser without the Flash-Next protocol.	New file, from serve_settings.h; tests/serve_policy_test.cpp.
+engine/serve/plugin_batch_protocol.h	engine/serve/plugin_batch_protocol.h	serve	Batch-v1 request, envelope and reply-line codec of the family plugins (host code).	New file; tests/plugin_batch_serve_test.cpp.
+engine/layers/qwen4_moe_dyn.h	engine/layers/qwen4_moe_dyn.h	layers	Dynamic-top-k FP8 and BF16-Huffman MoE routing and shared-down combine launchers for Qwen4.	Qwen4-35B-A3B -prime decode fast path; tests/moe_alpha_norm_gpu_test.hip.
+engine/runtime/qwen4_dflash2_window.h	engine/runtime/qwen4_dflash2_window.h	runtime	DFlash2 draft window state, prompt-skip arithmetic, and LRU graph cache.	Qwen4-35B-A3B DFlash2 speculative decoding; tests/qwen4_dflash2_test.cpp.
+engine/serve/prefill_batch_plan.h	engine/serve/prefill_batch_plan.h	serve	Paged prefill checkpoint cut helper and deterministic PrefillBatch bucketing plan.	Batched prefill scheduling; tests/batch_session_test.cpp.

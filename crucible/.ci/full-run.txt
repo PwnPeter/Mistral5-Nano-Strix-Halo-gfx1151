@@ -1,0 +1,21 @@
+# Global full-run triggers: inputs that cross C++, Rust, and Python boundaries
+# without a direct import edge. Any PR touching one of these paths runs the full CI suite.
+# Domain-narrowable paths (install.sh, docs/, rust/*.rs, tests/*.cpp, Python CLI) are
+# classified by .ci/plan_pr.py after these global triggers pass.
+
+# Build files, version constants, shared C++/HIP engine sources, and vendored code
+/Makefile
+/CMakeLists.txt
+/VERSION
+/engine/**
+/third_party/**
+
+# Cross-language tools invoked by Makefile/C++/Rust and shared test data/fixtures
+/tools/vendor_patch.py
+/tools/state_digest.py
+/tools/build_batch_gates.py
+/tools/release_engine.py
+/tests/data/**
+/tests/fixtures/**
+/tests/formal/**
+/tests/fake_*.py

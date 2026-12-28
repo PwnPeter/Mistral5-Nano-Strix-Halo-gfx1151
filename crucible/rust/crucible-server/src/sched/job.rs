@@ -1,0 +1,326 @@
+//! server/backend.py: Job. One engine request: its payload, its bounded client event queue, its cancel flag, and the
+//! scheduler's turn record (metrics.new_turn).
+use super::lines;
+use super::payload::{Payload, Prompt};
+use super::sync::{lock, BoundedQueue, Event};
+use crate::error::Res;
+use crucible_chat::{Dict, Value};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+/// The pixel files of one image request (server/pixel_files.py PixelFiles). remove() is idempotent.
+pub trait PixelFiles: Send + Sync {
+    fn paths(&self) -> Vec<String>;
+    fn remove(&self);
+    /// The same files for one more job. They stay until each owner removed them. None: write new files.
+    fn share(&self) -> Option<Box<dyn PixelFiles>> {
+        None
+    }
+}
+
+/// server/backend.py: Job
+pub struct SchedJob {
+    pub payload: Payload,
+    pub events: BoundedQueue<Value>,
+    pub cancelled: Event,
+    pub turn: Mutex<Dict>,
+    /// A think-cap continuation names the job whose end state it resumes (job.after).
+    pub after: Option<Arc<SchedJob>>,
+    /// That job names it (job.successor). Weak: the continuation holds its first job, not the other way round. A
+    /// successor that nobody holds any more can never open, so it reads as cancelled (see successor_cancelled).
+    successor: Mutex<Option<Weak<SchedJob>>>,
+    pub pixels: Option<Box<dyn PixelFiles>>,
+    think_cap: Mutex<Option<i64>>,
+    /// The engine holds this request at its think cap. The worker sets it before the client sees the last token.
+    held: AtomicBool,
+    pub bounded_at: Option<i64>,
+    pub markers: [i64; 3],
+    pub tool_seqs: Option<(Vec<i64>, Vec<i64>)>,
+    /// The first choice of the same n > 1 request (fork.rs). Weak: the leader holds its siblings until the worker
+    /// takes them.
+    pub(super) fork_of: Option<Weak<SchedJob>>,
+    siblings: Mutex<Vec<Arc<SchedJob>>>,
+    /// The place of the request in the order in which the worker took the requests. A group has one place.
+    pub(super) arrival: AtomicU64,
+    /// True when the loaded engine runs fresh prompt prefill with native experts (`think_moe_start` ready).
+    pub native_think_prefill: bool,
+    pub tool_match: Mutex<usize>,
+    session_key: AtomicU64,
+    /// Nonzero only for a warm estimate that can be corrected once at open.
+    pub(super) pd_threshold: AtomicUsize,
+    pub(super) pd_lease: Mutex<Option<Box<super::pd::Lease>>>,
+    /// Effective wire `cache_control` sent on the latest open (captures PD `"refresh"` overrides across resume).
+    wire_cache_control: Mutex<Option<String>>,
+}
+
+/// Options of a new job (the dataclass fields that a caller sets).
+pub struct JobParts {
+    pub payload: Dict,
+    pub capacity: usize,
+    pub turn: Dict,
+    pub after: Option<Arc<SchedJob>>,
+    pub pixels: Option<Box<dyn PixelFiles>>,
+    pub think_cap: Option<i64>,
+    pub bounded_at: Option<i64>,
+    pub markers: [i64; 3],
+    pub tool_seqs: Option<(Vec<i64>, Vec<i64>)>,
+    pub native_think_prefill: bool,
+    pub(super) fork_of: Option<Weak<SchedJob>>,
+}
+
+impl JobParts {
+    pub fn new(payload: Dict, now: f64) -> JobParts {
+        JobParts {
+            payload,
+            capacity: 32,
+            turn: lines::new_turn_at(Value::Null, now),
+            after: None,
+            pixels: None,
+            think_cap: None,
+            bounded_at: None,
+            markers: lines::MARKERS,
+            tool_seqs: None,
+            native_think_prefill: false,
+            fork_of: None,
+        }
+    }
+}
+
+impl SchedJob {
+    pub fn from_parts(parts: JobParts) -> Arc<SchedJob> {
+        Self::with_prompt(parts, None)
+    }
+
+    pub(super) fn with_prompt(parts: JobParts, prompt: Option<Prompt>) -> Arc<SchedJob> {
+        let tool_match = lines::int_of(parts.payload.get("tool_match_len")).unwrap_or(0) as usize;
+        let job = Arc::new(SchedJob {
+            payload: Payload { fields: parts.payload, prompt },
+            events: BoundedQueue::new(parts.capacity),
+            cancelled: Event::new(),
+            turn: Mutex::new(parts.turn),
+            after: parts.after,
+            successor: Mutex::new(None),
+            pixels: parts.pixels,
+            think_cap: Mutex::new(parts.think_cap),
+            held: AtomicBool::new(false),
+            bounded_at: parts.bounded_at,
+            markers: parts.markers,
+            tool_seqs: parts.tool_seqs,
+            fork_of: parts.fork_of,
+            siblings: Mutex::new(vec![]),
+            arrival: AtomicU64::new(0),
+            native_think_prefill: parts.native_think_prefill,
+            tool_match: Mutex::new(tool_match),
+            session_key: AtomicU64::new(0),
+            pd_threshold: AtomicUsize::new(0),
+            pd_lease: Mutex::new(None),
+            wire_cache_control: Mutex::new(None),
+        });
+        if let Some(first) = &job.after {
+            *lock(&first.successor) = Some(Arc::downgrade(&job));
+        }
+        job
+    }
+
+    /// Job(payload) with the defaults (a test job).
+    pub fn new(payload: Dict) -> Arc<SchedJob> {
+        Self::from_parts(JobParts::new(payload, crate::pyval::monotonic()))
+    }
+
+    /// id(job): the key of the owned_jobs, kept, staging and compile_waits maps.
+    pub fn key(self: &Arc<Self>) -> usize {
+        Arc::as_ptr(self) as usize
+    }
+
+    /// job.successor
+    pub fn successor(&self) -> Option<Arc<SchedJob>> {
+        lock(&self.successor).as_ref().and_then(Weak::upgrade)
+    }
+
+    /// job.successor is not None (also a successor that nobody holds any more).
+    pub fn has_successor(&self) -> bool {
+        lock(&self.successor).is_some()
+    }
+
+    /// first.successor = job (a test links a job that it never submits).
+    pub fn set_successor(&self, job: &Arc<SchedJob>) {
+        *lock(&self.successor) = Some(Arc::downgrade(job));
+    }
+
+    pub(super) fn set_siblings(&self, siblings: Vec<Arc<SchedJob>>) {
+        *lock(&self.siblings) = siblings;
+    }
+
+    pub(super) fn siblings(&self) -> Vec<Arc<SchedJob>> {
+        lock(&self.siblings).clone()
+    }
+
+    pub(super) fn take_siblings(&self) -> Vec<Arc<SchedJob>> {
+        std::mem::take(&mut *lock(&self.siblings))
+    }
+
+    /// The queue tokens that this job reserves. The leader of an n > 1 request reserves the one shared prompt.
+    pub(super) fn reserved_tokens(&self) -> i64 {
+        if self.fork_of.is_some() {
+            0
+        } else {
+            self.ids_len()
+        }
+    }
+
+    pub fn think_cap_value(&self) -> Option<i64> {
+        *lock(&self.think_cap)
+    }
+
+    pub fn set_think_cap(&self, cap: Option<i64>) {
+        *lock(&self.think_cap) = cap;
+    }
+
+    pub(super) fn is_held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_held(&self, held: bool) {
+        self.held.store(held, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.is_set()
+    }
+
+    pub fn cancel_job(&self) {
+        self.cancelled.set();
+    }
+
+    /// job.turn.get(key) (a copy)
+    pub fn turn_get(&self, key: &str) -> Option<Value> {
+        lock(&self.turn).get(key).cloned()
+    }
+
+    pub fn turn_set(&self, key: &str, value: Value) {
+        lock(&self.turn).insert(key.to_string(), value);
+    }
+
+    pub fn with_turn<R>(&self, f: impl FnOnce(&mut Dict) -> R) -> R {
+        f(&mut lock(&self.turn))
+    }
+
+    // ---- payload reads (the worker's own payload, so a missing key reads as the Python default of the test jobs)
+
+    pub fn ids_len(&self) -> i64 {
+        if let Some(prompt) = &self.payload.prompt {
+            return prompt.len();
+        }
+        match self.payload.fields.get("ids") {
+            Some(Value::List(ids)) => ids.len() as i64,
+            _ => 0,
+        }
+    }
+
+    pub fn max_tokens(&self) -> i64 {
+        lines::int_of(self.payload.fields.get("max_tokens")).unwrap_or(0)
+    }
+
+    pub fn spec(&self) -> i64 {
+        lines::int_of(self.payload.fields.get("spec")).unwrap_or(0)
+    }
+
+    /// Routing that alters the prompt KV prefix. Sampling alone does not.
+    /// Matches `NemoSession::PromptRouteFor`: when `think_moe_start >= prompt_len` (without a
+    /// malformed end before it) or when the engine uses native prompt prefill on fresh turns
+    /// (`native_think_prefill && start < 0 && end <= 0`), prompt prefill runs with native experts
+    /// and shares KV prefixes, slot affinity, and prefill batches with stock turns.
+    pub(super) fn thinking_routes(&self) -> Option<[i64; 6]> {
+        let field = |key: &str| lines::int_of(self.payload.fields.get(key));
+        let k = match field("think_moe_top_k") {
+            Some(k) => k,
+            None if field("think_moe_start").is_some() || field("think_moe_end").is_some() => 0,
+            None => return None,
+        };
+        let start = field("think_moe_start").unwrap_or(-1);
+        let end = field("think_moe_end").unwrap_or(-1);
+        let prompt_len = self.ids_len();
+        let native_start = start >= prompt_len && (end < 0 || end == start);
+        let native_fresh = self.native_think_prefill && start < 0 && end <= 0;
+        if prompt_len > 0 && (native_start || native_fresh) {
+            return None;
+        }
+        Some([
+            k,
+            field("think_moe_alpha_norm").unwrap_or(0),
+            field("in_thinking").unwrap_or(0),
+            field("think_end_id").unwrap_or(-1),
+            end,
+            start,
+        ])
+    }
+
+    pub fn loop_passes(&self) -> i64 {
+        lines::int_of(self.payload.fields.get(crate::looped::ENGINE_FIELD)).unwrap_or(0)
+    }
+
+    pub fn loop_banks_needed(&self) -> i64 {
+        crate::looped::passes_to_banks(self.loop_passes())
+    }
+
+    pub fn set_session_key(&self, key: u64) {
+        self.session_key.store(key, Ordering::Relaxed);
+    }
+
+    pub fn get_session_key(&self) -> Option<u64> {
+        match self.session_key.load(Ordering::Relaxed) {
+            0 => None,
+            k => Some(k),
+        }
+    }
+
+    pub fn set_wire_cache_control(&self, mode: Option<&str>) {
+        *lock(&self.wire_cache_control) = mode.map(str::to_string);
+    }
+
+    pub fn wire_cache_control(&self) -> Option<String> {
+        lock(&self.wire_cache_control)
+            .clone()
+            .or_else(|| self.payload.fields.get("cache_control").and_then(Value::as_str).map(str::to_string))
+    }
+
+    /// token in payload["stop_ids"]
+    pub fn is_stop(&self, token: i64) -> bool {
+        match self.payload.fields.get("stop_ids") {
+            Some(Value::List(ids)) => ids.iter().any(|v| lines::int_of(Some(v)) == Some(token)),
+            _ => false,
+        }
+    }
+}
+
+impl crate::traits::Job for SchedJob {
+    fn next_event(&self, timeout: f64) -> Res<Option<Value>> {
+        Ok(self.events.get_timeout(timeout))
+    }
+    fn cancel(&self) {
+        self.cancelled.set();
+    }
+    fn turn(&self) -> Value {
+        Value::Dict(lock(&self.turn).clone())
+    }
+    fn set_turn(&self, key: &str, value: Value) {
+        self.turn_set(key, value);
+    }
+    fn think_cap(&self) -> Value {
+        self.think_cap_value().map(Value::Int).unwrap_or(Value::Null)
+    }
+    fn clear_think_cap(&self) {
+        self.set_think_cap(None);
+    }
+    fn bounded_at(&self) -> Value {
+        self.bounded_at.map(Value::Int).unwrap_or(Value::Null)
+    }
+    fn session_key(&self) -> Option<u64> {
+        self.get_session_key()
+    }
+}
+
+/// A test payload: dict(ids=..., max_tokens=..., stop_ids=..., spec=...).
+pub fn payload(ids: &[i64], max_tokens: i64) -> Dict {
+    crate::dict! {"ids" => crate::pyval::ints(ids), "max_tokens" => max_tokens}
+}

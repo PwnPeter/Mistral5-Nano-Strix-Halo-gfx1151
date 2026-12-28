@@ -1,0 +1,15 @@
+#!/bin/bash
+# CC and CXX of upstream's Rust build script (rust/crucible-ffi/build.rs) on macOS.
+# Drops the GNU-only flags, and adds the Linux names of compat.h to each C++ source.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+tool=clang++ args=()
+for a in "$@"; do
+  case $a in
+    -fno-working-directory | -Werror | -Wl,--version-script=* | -Wl,--start-group | -Wl,--end-group) ;;
+    *.c) tool=clang; args+=("$a") ;;
+    -std=c++*) args+=("$a" -w -include "$here/compat.h" -isystem "$here/macos"
+      -DCOMPAT_HELPER="\"$OUT_DIR/constraint/crucible-grammar-helper\"" -DCOMPAT_MEMINFO="\"$here/proc/meminfo\"") ;;
+    *) args+=("$a") ;;
+  esac
+done
+exec "$tool" "${args[@]}"

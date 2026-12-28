@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "../model/nemochonk/model.h"
+#include "../model/nemochonk/schema.h"
+#include "../runtime/sampling_penalty.h"
+#include <bit>
+
+namespace crucible::nemochonk {
+// Request-local history, reset on Open together with the telemetry. A miss costs
+// two credits. A useful second token earns two. A single accepted token holds
+// depth two, recovers from depth one and cools a three-token chain.
+struct SpecStats {
+  int probes=0, hits=0, proposed=0, accepted=0;
+  std::array<int,dflash::kBlockRows> widths{};
+  int credit=0;
+  // A short binary window responds to phase changes without giving a
+  // single lucky draft a second row. Cold lanes probe every fourth turn.
+  struct Recent {
+    float accepted=.75f;
+    unsigned bits=0;
+    int seen=0, donated=0;
+    int Rate() const {
+      return seen<5 || donated>=3 ? 50 : 100*std::popcount(bits)/seen;
+    }
+    void Observe(int count,int kept) {
+      if (count==1) {
+        // A probe that failed the lead gate still used its opportunity.
+        donated=wave9::lead && donated>=3 ? 0 : donated+1;
+        return;
+      }
+      donated=0;
+      const float share=float(std::clamp(kept-1,0,count-1))/float(count-1);
+      accepted+=.125f*(share-accepted);
+      for (int j=1;j<count;++j) {
+        bits=((bits<<1) | unsigned(j<kept)) & 1023u;
+        seen=std::min(seen+1,10);
+      }
+    }
+  };
+  Recent c4[2]{};  // Separate thinking from answer generation.
+
+  void Plan(DecodeRow& row, int active, int capacity, bool enabled) const {
+    if (BudgetC4(active,capacity,enabled)) {
+      if (row.lookup.size()>1) row.lookup=row.lookup.first(1);
+      if (row.lookup.empty() && row.depth>0) {
+        const auto& phase=c4[row.thinking];
+        row.c4_rate=phase.Rate();
+        if constexpr (wave9::lead) {
+          row.c4_ema=phase.accepted;
+          if (row.c4_rate<35) row.depth=0;
+          else if (phase.donated>=3) row.depth=1;
+        } else row.depth=std::min(row.depth,wave8::redistribute && row.c4_rate>=80 ? 2 : 1);
+        row.adaptive=true;
+        row.budgeted=true;
+      }
+      return;
+    }
+    if (!enabled || capacity!=16 || active<2 || active>4 || !row.mtp || !row.lookup.empty() || row.depth<=0) return;
+    row.adaptive=true;
+    const int depth=credit>=3 ? 3 : credit<=-3 ? 1 : 2;
+    row.depth=std::min(row.depth,depth);
+  }
+
+  void Record(const DecodeRow& row,int count,int kept,int matches,bool report) {
+    // kept includes the mandatory root. A stop or a phase transition can
+    // terminate a chain early. No rejected row contributes credit.
+    if (row.budgeted) c4[row.thinking].Observe(count,kept);
+    if (row.adaptive && !row.budgeted && count>1) {
+      const int delta=kept==1 ? -2 : kept>=3 ? 2 : count==2 ? 1 : count==4 ? -1 : 0;
+      credit=std::clamp(credit+delta,-5,5);
+    }
+    if (!report) return;
+    ++widths.at(count-1);
+    if (!row.lookup.empty()) {
+      ++hits;
+      proposed+=int(row.lookup.size());
+      accepted+=matches;
+    }
+  }
+};
+
+// DRY is evaluated after verification, as each accepted token enters the history.
+// Use the same keyed race for the drafter even when the guard is armed.
+inline Race TargetRace(const sampling::Options& o, bool grammar, bool logprobs) {
+  Race race{};
+  if (!grammar && o.temperature>0 && o.top_k==0 && o.top_p==1 && o.min_p>0 && !o.BasePenalized())
+    race={o.temperature,o.temperature*(std::log(o.min_p)-1e-6),o.seed};
+  race.screen=!logprobs && ((!o.temperature && !o.BasePenalized() && !(grammar && o.DryActive()))
+                            || race.temperature>0);
+  return race;
+}
+
+// Lowering the maximum can bring new tokens above the min-p cutoff. In that case
+// request full logits from the saved hidden row. A competitor can only lose mass.
+inline std::optional<int> PacketDraw(const Packet& p, const sampling::Options& o,
+                                     const sampling::PenaltyHistory& history, uint64_t position) {
+  if (o.temperature<=0 || o.min_p<=0 || o.top_k!=0 || o.top_p!=1 ||
+      p.count<=0 || p.count>Packet::capacity || o.BasePenalized() ||
+      (o.DryActive() && !history.Active())) return std::nullopt;
+  std::vector<sampling::Candidate> candidates;
+  candidates.reserve(p.count);
+  const bool dry=history.DryMaxPenalty(o)>0;
+  float peak=-INFINITY, adjusted=-INFINITY;
+  for (int i=0;i<p.count;++i) {
+    const auto [id,value]=p.items[i];
+    if (unsigned(id)>=kVocab || !std::isfinite(value)) return std::nullopt;
+    const float score=dry && history.Listed(id) ? history.Penalize(value,id,o) : value;
+    peak=std::max(peak,value);
+    adjusted=std::max(adjusted,score);
+    candidates.push_back({id,score});
+  }
+  if (adjusted<peak) return std::nullopt;
+  return sampling::FromCandidates(std::move(candidates),o).KeyedSample(o.seed,position);
+}
+}  // namespace crucible::nemochonk

@@ -1,0 +1,31 @@
+#!/bin/bash
+# HIPCC of the CMake build in the isa stage. It checks the source of a rule with the ROCm 10.2 headers, host and device
+# side, and leaves an empty output. The emulator cannot do this check: there, each function is host code. It links nothing,
+# but a link fails without the object that defines the launchers which dflash2_gpu.h declares.
+here=$(cd "$(dirname "$0")" && pwd)
+args=() output= sources=() objects=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -o) output=$2; shift ;;
+    *.o) objects+=("$1") ;;
+    -c | *.a) ;;
+    --rocm-path=*) rocm=${1#*=}; args+=("$1") ;;
+    *.hip | *.cc) sources+=("$1"); args+=("$1") ;;
+    *) args+=("$1") ;;
+  esac
+  shift
+done
+if [ ${#sources[@]} -gt 0 ]; then
+  "$LLVM/bin/clang++" -fsyntax-only -w -mcode-object-version=6 --hip-path="$rocm" --hip-version=10.2.0 \
+    --rocm-device-lib-path="$rocm/lib/llvm/amdgcn/bitcode" -D__HIP_PLATFORM_AMD__ -isystem "$rocm/include" -isystem "$here/../compat/macos" \
+    -include "$here/../compat/compat.h" -include "$here/prelude.h" "${args[@]}" || exit 1
+  for source in "${sources[@]}"; do echo "TEST OK $(basename "$source") compiles with the ROCm 10.2 headers"; done
+elif ! printf '%s\n' "${objects[@]}" | grep -q 'dflash2_kernels\.hip\.o$'; then
+  for object in "${objects[@]}"; do
+    if grep -qs 'dflash2_gpu\.h' "$object.d"; then
+      echo "$output: undefined symbols, because $object needs dflash2_kernels.hip.o" >&2
+      exit 1
+    fi
+  done
+fi
+touch "$output"

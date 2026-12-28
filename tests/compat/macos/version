@@ -1,0 +1,2 @@
+// File names ignore case on macOS, so -I<repository> makes #include <version> read the VERSION file of Crucible.
+#include <../v1/version>
