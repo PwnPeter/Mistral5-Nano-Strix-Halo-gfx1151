@@ -12,11 +12,17 @@ Built on top of [**jaedync/crucible-strix-halo**](https://github.com/jaedync/cru
 
 ## Hardware & Qualification Constraints
 
+> **Important Benchmark Envelope Disclosure (Power & Clocks):**
+> Every benchmark in this repository was measured on a compact **mini-PC chassis** running stock BIOS power/thermal limits with **no software GPU clock cap**:
+> - **`power_dpm_force_performance_level = auto`**, stock mini-PC PPT thermal envelope (`mclk 1,000 MHz`, `fclk 2,000 MHz`), unprivileged rootless Podman.
+> - Sustained throughput reflects real compact-chassis thermal conditions rather than a high-TDP desktop cooling bench.
+
 Every benchmark below was measured live on real AMD Strix Halo silicon under strict constraints:
 
 | Parameter | Value |
 |---|---|
 | **Hardware** | AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, 40 CUs, `124 GiB` LPDDR5X-8000 UMA, `256 GB/s` bus) |
+| **Power & Clock Envelope** | Stock mini-PC BIOS PPT envelope, `power_dpm_force_performance_level=auto` (no software clock cap; `mclk 1,000 MHz`, `fclk 2,000 MHz`) |
 | **Runtime** | ROCm `10.2`, rootless Podman, `--network=none`, read-only weights mount |
 | **Weight Fidelity** | **100% NATIVE official target weights** (`BF16` dense + `MXFP8` + routed `MXFP4` experts — zero lossy Q4/Q5/Q6/Q8/EXL3 replacement trunk!) |
 | **Serving Profile** | **`4 × 262,144`-token context** (`--ctx 262144 --streams 4`), **Pixtral vision active** (`--vision`), `--thinking-loop-guard on`, `--end-of-turn-guard on` |
