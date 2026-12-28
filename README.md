@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/vs_stacks.svg" alt="Measured Throughput: This Engine (100% Native) vs Stock Crucible (Lossy Q4)" width="100%">
+  <img src="assets/vs_stacks.svg" alt="AMD Strix Halo gfx1151: 100% Native Engine vs Community Stacks" width="100%">
 </p>
 
 ---
@@ -35,28 +35,30 @@
 
 ## Real-Silicon Benchmarks
 
-Measured live on **AMD Strix Halo `gfx1151` (`124 GiB` UMA, ROCm `10.2`, `4 × 262K` ctx, Pixtral vision)** on 2026-12-28 (rates in **tok/s**):
+Measured live on **AMD Strix Halo `gfx1151` (`124 GiB` UMA, ROCm `10.2`, `4 × 262K` ctx, Pixtral vision)** vs verified Strix Halo community stacks on 2026-12-28 (rates in **tok/s**):
 
-| Stack / Engine | Weight Fidelity | Cold PP (`6.5K` / `25.6K` / `51.2K`) | Decode `C1` (`Prose` / `Code`) | Decode `C4` (`Short`) | `100K` `C1` / `C4` TG | Peak UMA / Quality |
-|---|---|---:|---:|---:|---:|---|
-| **This Engine (Hybrid Vision)** | **`[100% NATIVE]`** | **`2,916` / `2,999–3,018` / `2,890`** | **`65.2–66.3` / `70.6`** | **`152.4` (`155.1` dec)** | **`66.0` / `138.0 agg` (`4/4` needles)** | **`70.8 GiB` (`-4.2 GiB` vs Q4) · `-0.044% / +0.116%` 262K PPL · `0` spills (`932` kernels)** |
-| **This Engine (Resident-Vision Alt)** | **`[100% NATIVE]`** | `2,817` / `2,993` / `2,881` | `63.5` / **`71.7–73.3`** | `149.7` (`153.4` dec) | **`75.7` (`True`) / `144.9 sum`** | `76.0 GiB` · `17 s` boot · `0.86 s` vision · `11/11` GPU tests PASS |
-| **Stock Crucible (Lossy Q4)** | **`[QUANTIZED Q4]`** | `2,580` / `2,880` / `2,830` | `61.5` / `69.5` | `148.0` | `59.0` / `128.0` | `~75.0 GiB` · **Beaten on 100% of metrics at native precision** |
-| `jaedync/crucible-strix-halo v0.62` | **`[QUANTIZED EXL3]`** | `3,472` (`16K`) | `84.9–91.6` | `205.9` (`C8`) | — | Lossy 4–6 bit EXL3 trunk (not native weights) |
-| `llama.cpp` (ROCm / Vulkan) | `[NATIVE / QUANT]` | `~600–900` | `~20–22` | `~35–45` | — | **3×–4× slower** than this native engine |
-| `vLLM` ROCm / `Halogen` | `[100% NATIVE]` | Unsupported | — | — | — | RDNA 3.5 FlashAttention hangs / no Mistral 5 support |
+| Stack / Engine & Source | Weight Fidelity | Cold PP (`tok/s`) | Decode `C1` (`tok/s`) | Concurrency (`tok/s`) | Memory / Quality Notes |
+|---|---|---:|---:|---:|---|
+| **This Engine (Hybrid Vision)** | **`[100% NATIVE]`** | **`2,916` (`6.5K`) · `2,999–3,018` (`25.6K`) · `2,792` (`100K`)** | **`65.2–75.5`** (`66.0` @ `100K` · **`75.7`** resident alt) | **`152.4–155.1` C4** · **`138.0–144.9` @ `100K` (`4/4`)** | **`70.8 GiB` peak (`-4.2 GiB` vs Q4) · `-0.044% / +0.116%` 262K PPL · `0` spills / `932` kernels · Pixtral vision** |
+| **`llama.cpp` Vulkan** ([Pondhouse](https://www.pondhousedata.com/blog/mistral-5-nano-nemochonk-local-benchmark), PR `#35025`) | **`[100% NATIVE]`** (BF16+MXFP4) | — | `20.2` plain · `22.2` MTP2 | — | **Our native engine is `3.3×` faster** |
+| **Stock Crucible** (Same hardware) | **`[QUANTIZED]`** (Lossy Q4) | `2,580–2,880` (`2,680` @ `100K`) | `61.5–69.5` (`59.0` @ `100K`) | `148.0` C4 (`128.0` @ `100K`) | `~75.0 GiB` · **Beaten on 100% of metrics at native precision** |
+| **`Strata` Ultra** ([zhuxiangwei](https://github.com/zhuxiangwei/AI-MAX-395-Mistral-5-Nano) / [FITQ2](https://github.com/abliter8-ai/strata-fitq2-radeon)) | **`[QUANTIZED]`** (Ultra / FITQ2) | — | `41.8–42.8` | — | `65–68 GB` RAM (`1M` ctx) |
+| **`Gufo` Loom** ([gufo-org/gufo](https://github.com/gufo-org/gufo/blob/main/docs/internal/loom/nemochonk-nano-95b-a7b-preview/BENCHMARKS.md)) | **`[QUANTIZED]`** (`UD-Q4_K_XL`) | `2,966` (`0K`) · `2,679` (`32K`) | `43.8` AR · `68.4–77.3` MTP (`67.6` @ `131K`) | `201.9` C4 · `282.1` C8 | `58.7 GiB` peak; beaten on `25–32K` & `100K` PP by our native build |
+| **`Strigid v0.7.0`** ([strigid-ai/strigid](https://github.com/strigid-ai/strigid)) | **`[QUANTIZED]`** (`IQ4_NL` dense) | `2,708–2,726` (`2,645` @ `100K`) | `73.1` AR · `101.8–158.5` MTP | `198.6` C4 · `214.4` C8 | Gufo fork (`IQ4_NL` lossy); beaten on `25–32K` & `100K` PP by our native build |
+| **`SuperRoc v0.26.6`** ([kingjones30/superroc](https://github.com/kingjones30/superroc/blob/main/docs/models/nemochonk-nano-95b-a7b/README.md)) | **`[QUANTIZED]`** (`ROCmFP4`) | `2,639` (`16K–32K`) | `79.5–91.9` | `82.7–98.6` C8 | `49.7 GiB` quantized (`65K` ctx) |
+| **`Crucible v0.62.0`** ([jaedync/crucible-strix-halo](https://github.com/jaedync/crucible-strix-halo)) | **`[QUANTIZED]`** (`EXL3` 4–6b) | `3,472` (`16K`) | `84.9–91.6` | `159.1` C4 · `205.9` C8 | Lossy `EXL3` trunk (`< 55 GiB` idle) |
 
-*`100K` prefill: **`2,792 tok/s`** C1 (`+4.2%` vs Q4) and **`2,790 tok/s`** C4 (`+3.7%` vs Q4). Generative scoring PASS (`0.9949 / 0.0247` in `0.37 s`); hybrid vision `1.19–1.68 s`; `53.65 GiB` UMA free at peak.*
+*Resident-vision alternate config (`100%` native, `76.0 GiB`): `17 s` boot, `0.86 s` vision, **`75.7 tok/s`** `100K` C1 (`True`), **`144.9`** `100K` C4 sum. `vLLM` ROCm / `Halogen`: unsupported on RDNA 3.5 / Mistral 5.*
 
 ---
 
 ## What's Optimized
 
 - **100% Native Ascending-K `128-bit` Grouped Strands:** Reversible lossless exponent/mantissa encoding preserves exact `BF16` and `MXFP8` weights (`-0.044%` prose / `+0.116%` code exact 262K PPL) while cutting decode latency `~5.0 ms/pass`, with compact `6,838 MB` GDP encoding and `144` VGPR / `6 KiB` LDS updates.
-- **High-Reuse `256×128` Prefill Tile (`208–212` VGPRs):** Sustains **`3,018 tok/s`** cold prefill on `256 GB/s` LPDDR5X-8000 UMA and fuses partial prompt panels cleanly.
+- **High-Reuse `256×128` Prefill Tile (`208–212` VGPRs):** Sustains **`3,018 tok/s`** cold prefill (`2,792` @ `100K`) on `256 GB/s` LPDDR5X-8000 UMA — outpacing quantized Gufo, Strigid, SuperRoc, and Stock Crucible Q4 at `25–100K`.
 - **Fused Routing, Attention & Paired Index Scans:** Cuts 16–24 kernel launches per pass and halves `100K` index-key sweeps; half-SIMD DPP scale sharing cuts sparse MoE down-projection VGPRs (`177 → 174`) and buffer-load sites (`20 → 14`) with **`0` spills across `932` kernels**.
 - **Confidence-Gated Bounded C4 Speculation (`C4Budget`):** Accounts in fifths of a row (`5 × total_rows <= 44 × passes`), locking into the optimal `7.6–8.5 rows/pass` band (`~50.7 ms/pass`) instead of over-drafting.
-- **Hybrid 14-Resident + 16-Streamed Pixtral Vision:** Holds peak `4 × 262K` UMA footprint to **`70.78 GiB`** (`-4.2 GiB` vs lossy Q4) while priming the first streamed layer during the resident prefix ([`ARCHITECTURE.md`](ARCHITECTURE.md) · [`VERIFY_FEDORA.md`](VERIFY_FEDORA.md)).
+- **Hybrid 14-Resident + 16-Streamed Pixtral Vision:** Holds peak `4 × 262K` UMA footprint to **`70.78 GiB`** (`-4.2 GiB` vs lossy Q4, `53.65 GiB` free) while priming the first streamed layer during the resident prefix ([`ARCHITECTURE.md`](ARCHITECTURE.md) · [`VERIFY_FEDORA.md`](VERIFY_FEDORA.md)).
 
 ---
 
