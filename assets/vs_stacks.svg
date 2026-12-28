@@ -1,170 +1,204 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 692" width="960" height="692" role="img" aria-label="Measured Throughput on AMD Strix Halo gfx1151: 100% Native Engine vs Community Stacks">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 726" width="960" height="726" role="img" aria-labelledby="t d" xml:space="preserve" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="t">Measured Throughput on AMD Strix Halo gfx1151: 100% Native Engine vs Community Stacks</title>
+  <desc id="d">Cold prompt prefill (tok/s): This Engine (25.6K) 2,999 (3,018 peak); Crucible v0.62 (16K) 3,472 (EXL3); Stock Crucible Q4 (25.6K) 2,880 (2,680 @ 100K); Strigid v0.7 IQ4 (32K) 2,726 (2,645 @ 100K); Gufo Loom Q4 (32K) 2,679 (2,966 @ 0K); SuperRoc v0.26 (32K) 2,639 (ROCmFP4). Single-stream C1 decode (tok/s): This Engine (100K C1) 66.0 (75.7 alt); llama.cpp Vulkan (#35025) 20.2 (22.2 MTP2); Strata Ultra (1M ctx) 41.8–42.8; Stock Crucible (Lossy Q4) 61.5–69.5 (59.0 @ 100K); Gufo Loom (UD-Q4_K_XL) 68.4–77.3 (43.8 AR); SuperRoc v0.26 (ROCmFP4) 79.5–91.9; Crucible v0.62 (EXL3 4–6b) 84.9–91.6; Strigid v0.7 (IQ4_NL MTP) 101.8–158.5 (73.1 AR).</desc>
+
   <defs>
-    <linearGradient id="hdrAccent" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#ED1C24"/>
-      <stop offset="40%" stop-color="#FF7000"/>
-      <stop offset="72%" stop-color="#F7D046"/>
-      <stop offset="100%" stop-color="#10b981"/>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ED1C24"/>
+      <stop offset="0.36" stop-color="#FF8205"/>
+      <stop offset="0.68" stop-color="#FFD800"/>
+      <stop offset="1" stop-color="#10b981"/>
     </linearGradient>
-    <linearGradient id="barNative" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#10b981"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
+    <linearGradient id="hero" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#059669"/>
+      <stop offset="1" stop-color="#34d399"/>
     </linearGradient>
   </defs>
 
-  <!-- Outer Card -->
-  <rect x="1" y="1" width="958" height="690" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
-  <rect x="28" y="1" width="904" height="3" rx="1.5" fill="url(#hdrAccent)"/>
+  <!-- Card: dark slate, legible on GitHub Light and Dark -->
+  <rect x="0.75" y="0.75" width="958.5" height="724.5" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="28" y="0" width="904" height="4" rx="2" fill="url(#accent)"/>
 
-  <!-- Title & Subtitle -->
-  <text x="28" y="37" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#f0f6fc">AMD Strix Halo (gfx1151, 128 GiB UMA): 100% Native vs Community Stacks</text>
-  <text x="28" y="57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">Mistral 5 Nano 95B A7B · Strictly separated by weight fidelity ([100% NATIVE] vs [QUANTIZED]) · Higher is better (tok/s)</text>
+  <!-- AMD: official arrow mark, white on AMD Crimson -->
+  <g transform="translate(28 18)">
+    <rect width="36" height="36" rx="8" fill="#ED1C24"/>
+    <path transform="translate(4.2 4.2) scale(1.15)" fill="#ffffff" d="M2.16 2 L7.61 7.45 L16.54 7.45 L16.54 16.38 L21.99 21.83 L21.99 2 Z M7.60 8.54 L2.00 14.14 L2.00 22.00 L9.84 22.00 L15.45 16.39 L7.60 16.39 Z"/>
+  </g>
+  <!-- Mistral AI: official 5-band pixel-M mark -->
+  <g transform="translate(72 18)">
+    <rect x="0.5" y="0.5" width="35" height="35" rx="7.5" fill="#1a1109" stroke="#FF8205" stroke-opacity="0.55"/>
+    <g transform="translate(4 4.033) scale(1.16667)" shape-rendering="crispEdges">
+      <path d="M3.428 3.4h3.429v3.428H3.428V3.4zm13.714 0h3.43v3.428h-3.43V3.4z" fill="#FFD800"/>
+      <path d="M3.428 6.828h6.857v3.429H3.429V6.828zm10.286 0h6.857v3.429h-6.857V6.828z" fill="#FFAF00"/>
+      <path d="M3.428 10.258h17.144v3.428H3.428v-3.428z" fill="#FF8205"/>
+      <path d="M3.428 13.686h3.429v3.428H3.428v-3.428zm6.858 0h3.429v3.428h-3.429v-3.428zm6.856 0h3.43v3.428h-3.43v-3.428z" fill="#FA500F"/>
+      <path d="M0 17.114h10.286v3.429H0v-3.429zm13.714 0H24v3.429H13.714v-3.429z" fill="#E10500"/>
+    </g>
+  </g>
 
-  <!-- Legend Row -->
-  <rect x="28" y="72" width="14" height="10" rx="2.5" fill="url(#barNative)"/>
-  <text x="48" y="81" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="600" fill="#e6edf3">This Engine [100% NATIVE]</text>
+  <!-- Header -->
+  <text x="124" y="34" font-size="18" font-weight="700" fill="#f0f6fc">100% Native vs Community Stacks on AMD Strix Halo</text>
+  <text x="124" y="51.5" font-size="12" fill="#8b949e">Mistral 5 Nano 95B A7B · gfx1151, 128 GiB UMA · separated by weight fidelity</text>
 
-  <rect x="234" y="72" width="14" height="10" rx="2.5" fill="#38bdf8" fill-opacity="0.26" stroke="#38bdf8" stroke-opacity="0.75" stroke-width="1"/>
-  <text x="254" y="81" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="500" fill="#93c5fd">Peak / Alt Config Range</text>
+  <!-- Legend -->
+  <rect x="28" y="66" width="16" height="11" rx="2.5" fill="url(#hero)"/>
+  <text x="51" y="76" font-size="12" font-weight="600" fill="#f0f6fc">This Engine <tspan fill="#34d399">[100% NATIVE]</tspan></text>
+  <rect x="246" y="66" width="16" height="11" rx="2.5" fill="#0d9488"/>
+  <text x="269" y="76" font-size="12" font-weight="500" fill="#c9d1d9">Other <tspan font-weight="600" fill="#2dd4bf">[100% NATIVE]</tspan></text>
+  <rect x="432" y="66" width="16" height="11" rx="2.5" fill="#a16207"/>
+  <text x="455" y="76" font-size="12" font-weight="500" fill="#c9d1d9">Lossy <tspan font-weight="600" fill="#fcd34d">[QUANTIZED]</tspan></text>
+  <rect x="606.5" y="66.5" width="15" height="10" rx="2" fill="#8b949e" fill-opacity="0.24" stroke="#8b949e" stroke-opacity="0.7"/>
+  <text x="629" y="76" font-size="12" font-weight="500" fill="#c9d1d9">Lighter segment = peak / alt-config range</text>
 
-  <rect x="424" y="72" width="14" height="10" rx="2.5" fill="#0d9488" fill-opacity="0.6"/>
-  <text x="444" y="81" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="500" fill="#5eead4">Other [100% NATIVE]</text>
+  <!-- COLD PROMPT PREFILL ON STRIX HALO GFX1151 · scale: 440px = 3,600 tok/s -->
+  <rect x="28.75" y="90.75" width="902.5" height="226.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="44" y="89" width="34" height="3.5" rx="1.75" fill="#ED1C24"/>
+  <text x="44" y="111" font-size="11.5" font-weight="700" letter-spacing="0.7" fill="#f0f6fc">COLD PROMPT PREFILL ON STRIX HALO GFX1151</text>
+  <text x="682" y="111" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">TOK/S</text>
+  <text x="882" y="111" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">WEIGHTS</text>
+  <rect x="29.5" y="122" width="901" height="28" fill="#10b981" fill-opacity="0.1"/>
+  <line x1="222.5" y1="122" x2="222.5" y2="295" stroke="#6e7681"/>
+  <line x1="332.5" y1="122" x2="332.5" y2="295" stroke="#30363d" stroke-dasharray="3 3"/>
+  <line x1="442.5" y1="122" x2="442.5" y2="295" stroke="#30363d" stroke-dasharray="3 3"/>
+  <line x1="552.5" y1="122" x2="552.5" y2="295" stroke="#30363d" stroke-dasharray="3 3"/>
+  <line x1="662.5" y1="122" x2="662.5" y2="295" stroke="#30363d" stroke-dasharray="3 3"/>
 
-  <rect x="598" y="72" width="14" height="10" rx="2.5" fill="#b45309" fill-opacity="0.65"/>
-  <text x="618" y="81" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="500" fill="#fcd34d">Lossy [QUANTIZED] Community Stacks</text>
+  <text x="211" y="140.2" text-anchor="end" font-size="12" font-weight="700" fill="#f0f6fc">This Engine (25.6K)</text>
+  <path d="M222 128h365.867a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-365.867z" fill="#34d399" fill-opacity="0.24" stroke="#34d399" stroke-opacity="0.6"/>
+  <path d="M222 128h363.544a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-363.544z" fill="url(#hero)"/>
+  <text x="682" y="140.2" font-size="12" font-weight="700" fill="#f0f6fc">2,999 (3,018 peak)</text>
+  <rect x="844.5" y="126.5" width="75" height="19" rx="9.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.6"/>
+  <text x="882" y="139.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#34d399">NATIVE</text>
 
-  <!-- SECTION 1: Prompt Prefill (scale 0..3600 across x=224..694, width=470) -->
-  <line x1="28" y1="96" x2="932" y2="96" stroke="#21262d" stroke-width="1"/>
-  <text x="28" y="113" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.3" font-weight="700" letter-spacing="0.75" fill="#38bdf8">COLD PROMPT PREFILL ON STRIX HALO GFX1151 (TOK/S · SCALE 0 – 3,600)</text>
-  <text x="706" y="113" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.3" font-weight="700" letter-spacing="0.6" fill="#8b949e">MEASURED</text>
-  <text x="892" y="113" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.3" font-weight="700" letter-spacing="0.6" fill="#8b949e">WEIGHTS</text>
+  <text x="211" y="168.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Crucible v0.62 (16K)</text>
+  <path d="M222 156h421.356a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-421.356z" fill="#a16207"/>
+  <text x="682" y="168.2" font-size="12" font-weight="500" fill="#c9d1d9">3,472 (EXL3)</text>
+  <rect x="844.5" y="154.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <text x="882" y="167.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <line x1="224" y1="120" x2="224" y2="302" stroke="#30363d" stroke-width="1"/>
-  <line x1="341.5" y1="120" x2="341.5" y2="302" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="459" y1="120" x2="459" y2="302" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="576.5" y1="120" x2="576.5" y2="302" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="694" y1="120" x2="694" y2="302" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
+  <text x="211" y="196.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Stock Crucible Q4 (25.6K)</text>
+  <path d="M222 184h349a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-349z" fill="#a16207"/>
+  <text x="682" y="196.2" font-size="12" font-weight="500" fill="#c9d1d9">2,880 (2,680 @ 100K)</text>
+  <rect x="844.5" y="182.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <text x="882" y="195.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <!-- PP Row 1: This Engine (25.6K) -->
-  <text x="212" y="139" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="700" fill="#f0f6fc">This Engine (25.6K)</text>
-  <rect x="224" y="126" width="394.0" height="16" rx="3.5" fill="#38bdf8" fill-opacity="0.24" stroke="#38bdf8" stroke-opacity="0.75" stroke-width="1"/>
-  <rect x="224" y="126" width="391.6" height="16" rx="3.5" fill="url(#barNative)"/>
-  <text x="706" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#f0f6fc">2,999 (pk 3,018)</text>
-  <rect x="852" y="124" width="80" height="20" rx="10" fill="#0f2922" stroke="#10b981" stroke-opacity="0.55" stroke-width="1"/>
-  <text x="892" y="138" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#34d399">NATIVE</text>
+  <text x="211" y="224.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Strigid v0.7 IQ4 (32K)</text>
+  <path d="M222 212h330.178a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-330.178z" fill="#a16207"/>
+  <text x="682" y="224.2" font-size="12" font-weight="500" fill="#c9d1d9">2,726 (2,645 @ 100K)</text>
+  <rect x="844.5" y="210.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <text x="882" y="223.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <!-- PP Row 2: Crucible v0.62 EXL3 (16K) -->
-  <text x="212" y="169" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">Crucible v0.62 (16K)</text>
-  <rect x="224" y="156" width="453.3" height="16" rx="3.5" fill="#b45309" fill-opacity="0.65"/>
-  <text x="706" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#e6edf3">3,472 (EXL3)</text>
-  <rect x="852" y="154" width="80" height="20" rx="10" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5" stroke-width="1"/>
-  <text x="892" y="168" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
+  <text x="211" y="252.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Gufo Loom Q4 (32K)</text>
+  <path d="M222 240h359.511a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-359.511z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
+  <path d="M222 240h324.433a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-324.433z" fill="#a16207"/>
+  <text x="682" y="252.2" font-size="12" font-weight="500" fill="#c9d1d9">2,679 (2,966 @ 0K)</text>
+  <rect x="844.5" y="238.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <text x="882" y="251.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <!-- PP Row 3: Stock Crucible Q4 (25.6K) -->
-  <text x="212" y="199" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">Stock Crucible Q4 (25.6K)</text>
-  <rect x="224" y="186" width="376.0" height="16" rx="3.5" fill="#484f58"/>
-  <text x="706" y="198" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#c9d1d9">2,880 (2,680 100K)</text>
-  <rect x="852" y="184" width="80" height="20" rx="10" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5" stroke-width="1"/>
-  <text x="892" y="198" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
+  <text x="211" y="280.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">SuperRoc v0.26 (32K)</text>
+  <path d="M222 268h319.544a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-319.544z" fill="#a16207"/>
+  <text x="682" y="280.2" font-size="12" font-weight="500" fill="#c9d1d9">2,639 (ROCmFP4)</text>
+  <rect x="844.5" y="266.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <text x="882" y="279.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <!-- PP Row 4: Strigid v0.7 IQ4 (32K) -->
-  <text x="212" y="229" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">Strigid v0.7 IQ4 (32K)</text>
-  <rect x="224" y="216" width="355.9" height="16" rx="3.5" fill="#b45309" fill-opacity="0.58"/>
-  <text x="706" y="228" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#c9d1d9">2,726 (2,645 100K)</text>
-  <rect x="852" y="214" width="80" height="20" rx="10" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5" stroke-width="1"/>
-  <text x="892" y="228" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
+  <!-- X-axis ticks -->
+  <text x="202" y="308" text-anchor="end" font-size="11" fill="#8b949e">tok/s, higher is better</text>
+  <text x="222" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">0</text>
+  <text x="332" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">900</text>
+  <text x="442" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">1,800</text>
+  <text x="552" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">2,700</text>
+  <text x="662" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">3,600</text>
 
-  <!-- PP Row 5: Gufo Loom Q4 (32K / d=0 2966) -->
-  <text x="212" y="259" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">Gufo Loom Q4 (32K)</text>
-  <rect x="224" y="246" width="387.2" height="16" rx="3.5" fill="#b45309" fill-opacity="0.22" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1"/>
-  <rect x="224" y="246" width="349.8" height="16" rx="3.5" fill="#b45309" fill-opacity="0.58"/>
-  <text x="706" y="258" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#c9d1d9">2,679 (2,966 0K)</text>
-  <rect x="852" y="244" width="80" height="20" rx="10" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5" stroke-width="1"/>
-  <text x="892" y="258" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
+  <!-- SINGLE-STREAM C1 DECODE ON STRIX HALO GFX1151 · scale: 440px = 160 tok/s -->
+  <rect x="28.75" y="328.75" width="902.5" height="282.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="44" y="327" width="34" height="3.5" rx="1.75" fill="#FF8205"/>
+  <text x="44" y="349" font-size="11.5" font-weight="700" letter-spacing="0.7" fill="#f0f6fc">SINGLE-STREAM C1 DECODE ON STRIX HALO GFX1151</text>
+  <text x="682" y="349" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">TOK/S</text>
+  <text x="882" y="349" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">WEIGHTS</text>
+  <rect x="29.5" y="360" width="901" height="28" fill="#10b981" fill-opacity="0.1"/>
+  <line x1="222.5" y1="360" x2="222.5" y2="589" stroke="#6e7681"/>
+  <line x1="332.5" y1="360" x2="332.5" y2="589" stroke="#30363d" stroke-dasharray="3 3"/>
+  <line x1="442.5" y1="360" x2="442.5" y2="589" stroke="#30363d" stroke-dasharray="3 3"/>
+  <line x1="552.5" y1="360" x2="552.5" y2="589" stroke="#30363d" stroke-dasharray="3 3"/>
+  <line x1="662.5" y1="360" x2="662.5" y2="589" stroke="#30363d" stroke-dasharray="3 3"/>
 
-  <!-- PP Row 6: SuperRoc v0.26 (32K) -->
-  <text x="212" y="289" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">SuperRoc v0.26 (32K)</text>
-  <rect x="224" y="276" width="344.5" height="16" rx="3.5" fill="#b45309" fill-opacity="0.52"/>
-  <text x="706" y="288" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#c9d1d9">2,639 (ROCmFP4)</text>
-  <rect x="852" y="274" width="80" height="20" rx="10" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5" stroke-width="1"/>
-  <text x="892" y="288" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
+  <text x="211" y="378.2" text-anchor="end" font-size="12" font-weight="700" fill="#f0f6fc">This Engine (100K C1)</text>
+  <path d="M222 366h205.175a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-205.175z" fill="#34d399" fill-opacity="0.24" stroke="#34d399" stroke-opacity="0.6"/>
+  <path d="M222 366h178.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-178.5z" fill="url(#hero)"/>
+  <text x="682" y="378.2" font-size="12" font-weight="700" fill="#f0f6fc">66.0 (75.7 alt)</text>
+  <rect x="844.5" y="364.5" width="75" height="19" rx="9.5" fill="#10b981" stroke="#34d399" stroke-opacity="1"/>
+  <text x="882" y="377.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#04130d">NATIVE #1</text>
 
-  <!-- SECTION 2: Single-Stream C1 Decode (scale 0..165 across x=224..694, width=470) -->
-  <line x1="28" y1="312" x2="932" y2="312" stroke="#21262d" stroke-width="1"/>
-  <text x="28" y="329" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.3" font-weight="700" letter-spacing="0.75" fill="#F7D046">SINGLE-STREAM C1 DECODE ON STRIX HALO GFX1151 (TOK/S · SCALE 0 – 165)</text>
+  <text x="211" y="406.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">llama.cpp Vulkan (#35025)</text>
+  <path d="M222 394h58.05a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-58.05z" fill="#2dd4bf" fill-opacity="0.24" stroke="#2dd4bf" stroke-opacity="0.6"/>
+  <path d="M222 394h52.55a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-52.55z" fill="#0d9488"/>
+  <text x="682" y="406.2" font-size="12" font-weight="500" fill="#c9d1d9">20.2 (22.2 MTP2)</text>
+  <rect x="844.5" y="392.5" width="75" height="19" rx="9.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.6"/>
+  <text x="882" y="405.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#34d399">NATIVE</text>
 
-  <line x1="224" y1="336" x2="224" y2="578" stroke="#30363d" stroke-width="1"/>
-  <line x1="341.5" y1="336" x2="341.5" y2="578" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="459" y1="336" x2="459" y2="578" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="576.5" y1="336" x2="576.5" y2="578" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="694" y1="336" x2="694" y2="578" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
+  <text x="211" y="434.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Strata Ultra (1M ctx)</text>
+  <path d="M222 422h114.7a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-114.7z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
+  <path d="M222 422h111.95a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-111.95z" fill="#a16207"/>
+  <text x="682" y="434.2" font-size="12" font-weight="500" fill="#c9d1d9">41.8–42.8</text>
+  <rect x="844.5" y="420.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <text x="882" y="433.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <!-- C1 Row 1: This Engine (100K C1 / short 65-75.5) -->
-  <text x="212" y="355" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="700" fill="#f0f6fc">This Engine (100K C1)</text>
-  <rect x="224" y="342" width="215.6" height="16" rx="3.5" fill="#38bdf8" fill-opacity="0.24" stroke="#38bdf8" stroke-opacity="0.75" stroke-width="1"/>
-  <rect x="224" y="342" width="188.1" height="16" rx="3.5" fill="url(#barNative)"/>
-  <text x="706" y="354" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#f0f6fc">66.0 (75.7 alt)</text>
-  <rect x="852" y="340" width="80" height="20" rx="10" fill="#0f2922" stroke="#10b981" stroke-opacity="0.55" stroke-width="1"/>
-  <text x="892" y="354" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#34d399">NATIVE #1</text>
+  <text x="211" y="462.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Stock Crucible (Lossy Q4)</text>
+  <path d="M222 450h188.125a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-188.125z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
+  <path d="M222 450h166.125a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-166.125z" fill="#a16207"/>
+  <text x="682" y="462.2" font-size="12" font-weight="500" fill="#c9d1d9">61.5–69.5 (59.0 @ 100K)</text>
+  <rect x="844.5" y="448.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <text x="882" y="461.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <!-- C1 Row 2: llama.cpp Vulkan PR #35025 (NATIVE) -->
-  <text x="212" y="385" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">llama.cpp Vulkan (#35025)</text>
-  <rect x="224" y="372" width="63.1" height="16" rx="3.5" fill="#0d9488" fill-opacity="0.3" stroke="#14b8a6" stroke-opacity="0.65" stroke-width="1"/>
-  <rect x="224" y="372" width="57.5" height="16" rx="3.5" fill="#0d9488" fill-opacity="0.7"/>
-  <text x="706" y="384" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#c9d1d9">20.2 (22.2 MTP2)</text>
-  <rect x="852" y="370" width="80" height="20" rx="10" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="892" y="384" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#5eead4">NATIVE</text>
+  <text x="211" y="490.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Gufo Loom (UD-Q4_K_XL)</text>
+  <path d="M222 478h209.575a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-209.575z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
+  <path d="M222 478h185.1a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-185.1z" fill="#a16207"/>
+  <text x="682" y="490.2" font-size="12" font-weight="500" fill="#c9d1d9">68.4–77.3 (43.8 AR)</text>
+  <rect x="844.5" y="476.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <text x="882" y="489.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <!-- C1 Row 3: Strata Ultra (QUANT) -->
-  <text x="212" y="415" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">Strata Ultra (1M ctx)</text>
-  <rect x="224" y="402" width="121.9" height="16" rx="3.5" fill="#b45309" fill-opacity="0.52"/>
-  <text x="706" y="414" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#c9d1d9">41.8–42.8 tok/s</text>
-  <rect x="852" y="400" width="80" height="20" rx="10" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5" stroke-width="1"/>
-  <text x="892" y="414" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
+  <text x="211" y="518.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">SuperRoc v0.26 (ROCmFP4)</text>
+  <path d="M222 506h249.725a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-249.725z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
+  <path d="M222 506h215.625a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-215.625z" fill="#a16207"/>
+  <text x="682" y="518.2" font-size="12" font-weight="500" fill="#c9d1d9">79.5–91.9</text>
+  <rect x="844.5" y="504.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <text x="882" y="517.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <!-- C1 Row 4: Stock Crucible Lossy Q4 -->
-  <text x="212" y="445" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">Stock Crucible (Lossy Q4)</text>
-  <rect x="224" y="432" width="175.2" height="16" rx="3.5" fill="#484f58"/>
-  <text x="706" y="444" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#c9d1d9">61.5 (59.0 100K)</text>
-  <rect x="852" y="430" width="80" height="20" rx="10" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5" stroke-width="1"/>
-  <text x="892" y="444" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
+  <text x="211" y="546.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Crucible v0.62 (EXL3 4–6b)</text>
+  <path d="M222 534h248.9a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-248.9z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
+  <path d="M222 534h230.475a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-230.475z" fill="#a16207"/>
+  <text x="682" y="546.2" font-size="12" font-weight="500" fill="#c9d1d9">84.9–91.6</text>
+  <rect x="844.5" y="532.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <text x="882" y="545.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <!-- C1 Row 5: Gufo Loom UD-Q4_K_XL -->
-  <text x="212" y="475" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">Gufo Loom (UD-Q4_K_XL)</text>
-  <rect x="224" y="462" width="220.2" height="16" rx="3.5" fill="#b45309" fill-opacity="0.22" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1"/>
-  <rect x="224" y="462" width="194.8" height="16" rx="3.5" fill="#b45309" fill-opacity="0.58"/>
-  <text x="706" y="474" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#c9d1d9">68.4–77.3 (43.8 ar)</text>
-  <rect x="852" y="460" width="80" height="20" rx="10" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5" stroke-width="1"/>
-  <text x="892" y="474" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
+  <text x="211" y="574.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Strigid v0.7 (IQ4_NL MTP)</text>
+  <path d="M222 562h432.875a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-432.875z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
+  <path d="M222 562h276.95a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-276.95z" fill="#a16207"/>
+  <text x="682" y="574.2" font-size="12" font-weight="500" fill="#c9d1d9">101.8–158.5 (73.1 AR)</text>
+  <rect x="844.5" y="560.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <text x="882" y="573.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <!-- C1 Row 6: SuperRoc v0.26 ROCmFP4 -->
-  <text x="212" y="505" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">SuperRoc v0.26 (ROCmFP4)</text>
-  <rect x="224" y="492" width="261.8" height="16" rx="3.5" fill="#b45309" fill-opacity="0.22" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1"/>
-  <rect x="224" y="492" width="226.5" height="16" rx="3.5" fill="#b45309" fill-opacity="0.58"/>
-  <text x="706" y="504" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#c9d1d9">79.5–91.9 tok/s</text>
-  <rect x="852" y="490" width="80" height="20" rx="10" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5" stroke-width="1"/>
-  <text x="892" y="504" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
+  <!-- X-axis ticks -->
+  <text x="202" y="602" text-anchor="end" font-size="11" fill="#8b949e">tok/s, higher is better</text>
+  <text x="222" y="602" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">0</text>
+  <text x="332" y="602" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">40</text>
+  <text x="442" y="602" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">80</text>
+  <text x="552" y="602" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">120</text>
+  <text x="662" y="602" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">160</text>
 
-  <!-- C1 Row 7: Crucible v0.62 EXL3 -->
-  <text x="212" y="535" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">Crucible v0.62 (EXL3 4–6b)</text>
-  <rect x="224" y="522" width="260.9" height="16" rx="3.5" fill="#b45309" fill-opacity="0.22" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1"/>
-  <rect x="224" y="522" width="241.8" height="16" rx="3.5" fill="#b45309" fill-opacity="0.58"/>
-  <text x="706" y="534" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#c9d1d9">84.9–91.6 tok/s</text>
-  <rect x="852" y="520" width="80" height="20" rx="10" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5" stroke-width="1"/>
-  <text x="892" y="534" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
-
-  <!-- C1 Row 8: Strigid v0.7 IQ4_NL -->
-  <text x="212" y="565" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">Strigid v0.7 (IQ4_NL MTP)</text>
-  <rect x="224" y="552" width="451.5" height="16" rx="3.5" fill="#b45309" fill-opacity="0.22" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1"/>
-  <rect x="224" y="552" width="290.0" height="16" rx="3.5" fill="#b45309" fill-opacity="0.58"/>
-  <text x="706" y="564" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#c9d1d9">101.8–158.5 (73 ar)</text>
-  <rect x="852" y="550" width="80" height="20" rx="10" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5" stroke-width="1"/>
-  <text x="892" y="564" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
-
-  <!-- Footer Notes Box -->
-  <rect x="28" y="590" width="904" height="84" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-  <text x="42" y="608" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" letter-spacing="0.7" fill="#38bdf8">KEY TAKEAWAYS · 100% NATIVE PRECISION VS QUANTIZED COMMUNITY ENGINES (2026-12-28)</text>
-  <text x="42" y="627" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#c9d1d9">• #1 Native Engine: 3.3× faster than llama.cpp Vulkan native (20.2–22.2) and beats Stock Crucible Q4 on 100% of metrics with -4.2 GiB RAM.</text>
-  <text x="42" y="645" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#c9d1d9">• Native Prefill Lead: 2,999–3,018 (25.6K) and 2,792 (100K) outperform quantized Gufo (2,679), Strigid (2,726 / 2,645), and SuperRoc (2,639).</text>
-  <text x="42" y="663" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#c9d1d9">• Multi-Stream C4: This Engine [NATIVE] = 152.4 short / 138–145 @ 100K (4/4 needles, Pixtral vision, 70.8 GiB) vs Stock Q4 148 / 128.</text>
+  <!-- Key takeaways -->
+  <rect x="28.75" y="622.75" width="902.5" height="84.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="44" y="621" width="34" height="3.5" rx="1.75" fill="#10b981"/>
+  <text x="44" y="642" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">KEY TAKEAWAYS (2026-12-28)</text>
+  <text x="44" y="662" font-size="12.5" font-weight="700" fill="#34d399">#1 Native Engine</text>
+  <text x="44" y="679" font-size="11.5" fill="#c9d1d9">3.3× faster than llama.cpp Vulkan (20.2–22.2)</text>
+  <text x="44" y="695" font-size="11.5" fill="#c9d1d9">Beats Stock Q4 on every metric, -4.2 GiB RAM</text>
+  <line x1="326.5" y1="652" x2="326.5" y2="697" stroke="#30363d"/>
+  <text x="342" y="662" font-size="12.5" font-weight="700" fill="#34d399">Native Prefill Lead</text>
+  <text x="342" y="679" font-size="11.5" fill="#c9d1d9">2,999–3,018 @ 25.6K, 2,792 @ 100K</text>
+  <text x="342" y="695" font-size="11.5" fill="#c9d1d9">Tops Strigid, Gufo, SuperRoc; trails only EXL3</text>
+  <line x1="624.5" y1="652" x2="624.5" y2="697" stroke="#30363d"/>
+  <text x="640" y="662" font-size="12.5" font-weight="700" fill="#34d399">Multi-Stream C4</text>
+  <text x="640" y="679" font-size="11.5" fill="#c9d1d9">152.4–155.1 short, 138.0–144.9 @ 100K (4/4)</text>
+  <text x="640" y="695" font-size="11.5" fill="#c9d1d9">vs Stock Crucible Q4 at 148.0 and 128.0</text>
 </svg>

@@ -1,18 +1,18 @@
 <h1 align="center">Mistral 5 Nano 95B on AMD Strix Halo (<code>gfx1151</code>) — 100% Native Weights</h1>
 
 <p align="center">
-  <img src="assets/brand_badges.svg" alt="AMD Strix Halo gfx1151 · Mistral 5 Nano 95B · 100% Native 128 GiB UMA" width="676">
+  <img src="assets/brand_badges.svg" alt="AMD Strix Halo gfx1151 · Mistral 5 Nano 95B · 100% Native 128 GiB UMA" width="716">
 </p>
 
 <p align="center">
-  <code>gfx1151</code>-optimized C++/HIP &amp; Rust inference engine for <strong><code>mistralai/NemoChonk-Nano-95B-A7B-Preview</code></strong> on <strong>AMD Strix Halo (128 GiB UMA, ROCm 10.2)</strong> — running <strong>100% native weights</strong> with Pixtral vision active and <code>4 × 262K</code> context, beating stock lossy Q4 on every metric with <strong>-4.2 GiB less RAM</strong>.
+  <code>gfx1151</code>-optimized C++/HIP &amp; Rust inference engine for <strong><code>mistralai/NemoChonk-Nano-95B-A7B-Preview</code></strong> on <strong>AMD Strix Halo (128 GiB UMA, ROCm 10.2)</strong> — running <strong>100% native weights</strong> with Pixtral vision active and <code>4 × 262K</code> context, beating stock lossy Q4 on every metric with <strong>4.2 GiB less RAM</strong>.
 </p>
 
 <p align="center">
   <a href="#real-silicon-benchmarks">Benchmarks</a> ·
   <a href="#whats-optimized">What's Optimized</a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#upstream--license">License</a>
+  <a href="#license--attribution">License &amp; Attribution</a>
 </p>
 
 <p align="center">
@@ -35,20 +35,37 @@
 
 ## Real-Silicon Benchmarks
 
-Measured live on **AMD Strix Halo `gfx1151` (`124 GiB` UMA, ROCm `10.2`, `4 × 262K` ctx, Pixtral vision)** vs verified Strix Halo community stacks on 2026-12-28 (rates in **tok/s**):
+### Same-Hardware Head-to-Head (AMD Strix Halo gfx1151, 4 × 262K ctx, Pixtral vision)
 
-| Stack / Engine & Source | Weight Fidelity | Cold PP (`tok/s`) | Decode `C1` (`tok/s`) | Concurrency (`tok/s`) | Memory / Quality Notes |
-|---|---|---:|---:|---:|---|
-| **This Engine (Hybrid Vision)** | **`[100% NATIVE]`** | **`2,916` (`6.5K`) · `2,999–3,018` (`25.6K`) · `2,792` (`100K`)** | **`65.2–75.5`** (`66.0` @ `100K` · **`75.7`** resident alt) | **`152.4–155.1` C4** · **`138.0–144.9` @ `100K` (`4/4`)** | **`70.8 GiB` peak (`-4.2 GiB` vs Q4) · `-0.044% / +0.116%` 262K PPL · `0` spills / `932` kernels · Pixtral vision** |
-| **`llama.cpp` Vulkan** ([Pondhouse](https://www.pondhousedata.com/blog/mistral-5-nano-nemochonk-local-benchmark), PR `#35025`) | **`[100% NATIVE]`** (BF16+MXFP4) | — | `20.2` plain · `22.2` MTP2 | — | **Our native engine is `3.3×` faster** |
-| **Stock Crucible** (Same hardware) | **`[QUANTIZED]`** (Lossy Q4) | `2,580–2,880` (`2,680` @ `100K`) | `61.5–69.5` (`59.0` @ `100K`) | `148.0` C4 (`128.0` @ `100K`) | `~75.0 GiB` · **Beaten on 100% of metrics at native precision** |
-| **`Strata` Ultra** ([zhuxiangwei](https://github.com/zhuxiangwei/AI-MAX-395-Mistral-5-Nano) / [FITQ2](https://github.com/abliter8-ai/strata-fitq2-radeon)) | **`[QUANTIZED]`** (Ultra / FITQ2) | — | `41.8–42.8` | — | `65–68 GB` RAM (`1M` ctx) |
-| **`Gufo` Loom** ([gufo-org/gufo](https://github.com/gufo-org/gufo/blob/main/docs/internal/loom/nemochonk-nano-95b-a7b-preview/BENCHMARKS.md)) | **`[QUANTIZED]`** (`UD-Q4_K_XL`) | `2,966` (`0K`) · `2,679` (`32K`) | `43.8` AR · `68.4–77.3` MTP (`67.6` @ `131K`) | `201.9` C4 · `282.1` C8 | `58.7 GiB` peak; beaten on `25–32K` & `100K` PP by our native build |
-| **`Strigid v0.7.0`** ([strigid-ai/strigid](https://github.com/strigid-ai/strigid)) | **`[QUANTIZED]`** (`IQ4_NL` dense) | `2,708–2,726` (`2,645` @ `100K`) | `73.1` AR · `101.8–158.5` MTP | `198.6` C4 · `214.4` C8 | Gufo fork (`IQ4_NL` lossy); beaten on `25–32K` & `100K` PP by our native build |
-| **`SuperRoc v0.26.6`** ([kingjones30/superroc](https://github.com/kingjones30/superroc/blob/main/docs/models/nemochonk-nano-95b-a7b/README.md)) | **`[QUANTIZED]`** (`ROCmFP4`) | `2,639` (`16K–32K`) | `79.5–91.9` | `82.7–98.6` C8 | `49.7 GiB` quantized (`65K` ctx) |
-| **`Crucible v0.62.0`** ([jaedync/crucible-strix-halo](https://github.com/jaedync/crucible-strix-halo)) | **`[QUANTIZED]`** (`EXL3` 4–6b) | `3,472` (`16K`) | `84.9–91.6` | `159.1` C4 · `205.9` C8 | Lossy `EXL3` trunk (`< 55 GiB` idle) |
+| Metric | Stock Crucible (Lossy Q4) | This Engine (100% Native) | Delta |
+| :--- | ---: | ---: | ---: |
+| Cold Prefill (25.6K) | 2,880 tok/s | **2,999–3,018 tok/s** | **+4.1–4.8%** |
+| Cold Prefill (100K) | 2,680 tok/s | **2,792 tok/s** | **+4.2%** |
+| Decode C1 (Short) | 61.5–69.5 tok/s | **65.2–75.5 tok/s** | **+6.0–8.6%** |
+| Decode C1 (100K) | 59.0 tok/s | **66.0 tok/s** *(75.7 alt)* | **+11.9–28.3%** |
+| Decode C4 (Short) | 148.0 tok/s | **152.4–155.1 tok/s** | **+3.0–4.8%** |
+| Decode C4 (100K, 4/4) | 128.0 tok/s | **138.0–144.9 tok/s** | **+7.8–13.2%** |
+| Peak UMA Memory | ~75.0 GiB | **70.8 GiB** *(76.0 alt)* | **-4.2 GiB** |
+| Fidelity & Kernels | Lossy Q4 | **100% Native · 0 spills / 932** | **Exact 262K PPL** |
 
-*Resident-vision alternate config (`100%` native, `76.0 GiB`): `17 s` boot, `0.86 s` vision, **`75.7 tok/s`** `100K` C1 (`True`), **`144.9`** `100K` C4 sum. `vLLM` ROCm / `Halogen`: unsupported on RDNA 3.5 / Mistral 5.*
+*6.5K cold prefill: **2,916 tok/s** (stock range 2,580–2,880). Exact 262K PPL delta: **-0.044%** prose / **+0.116%** code.*<br>
+*alt = resident-vision config (76.0 GiB): 17 s boot, 0.86 s vision, **75.7 tok/s** 100K C1, **144.9 tok/s** 100K C4 sum.*
+
+### AMD Strix Halo Community Stacks (`Native` vs `Quantized`)
+
+| Stack | Precision | Cold PP | C1 Decode | Notes & Source |
+| :--- | :--- | ---: | ---: | :--- |
+| **This Engine** | **Native** BF16+MXFP8/4 | **2,999–3,018** | **65.2–75.7** | 155.1 C4 · 70.8 GiB · Vision |
+| llama.cpp Vulkan | **Native** BF16+MXFP4 | — | 20.2–22.2 | [Pondhouse](https://www.pondhousedata.com/blog/mistral-5-nano-nemochonk-local-benchmark) · **3.3× slower** |
+| Stock Crucible | Quant Lossy Q4 | 2,580–2,880 | 61.5–69.5 | Same rig · 148.0 C4 |
+| Strata Ultra | Quant Ultra/[FITQ2](https://github.com/abliter8-ai/strata-fitq2-radeon) | — | 41.8–42.8 | [zhuxiangwei](https://github.com/zhuxiangwei/AI-MAX-395-Mistral-5-Nano) · 65–68 GB |
+| Gufo Loom | Quant UD-Q4_K_XL | 2,679 (32K) | 43.8–77.3 | [docs](https://github.com/gufo-org/gufo/blob/main/docs/internal/loom/nemochonk-nano-95b-a7b-preview/BENCHMARKS.md) · 201.9 C4 · 282.1 C8 |
+| Strigid v0.7.0 | Quant IQ4_NL | 2,726 (32K) | 73.1–158.5 | [repo](https://github.com/strigid-ai/strigid) · 198.6 C4 · 214.4 C8 |
+| SuperRoc v0.26.6 | Quant ROCmFP4 | 2,639 (32K) | 79.5–91.9 | [docs](https://github.com/kingjones30/superroc/blob/main/docs/models/nemochonk-nano-95b-a7b/README.md) · 98.6 C8 · 49.7 GiB |
+| Crucible v0.62.0 | Quant EXL3 4–6b | 3,472 (16K) | 84.9–91.6 | [repo](https://github.com/jaedync/crucible-strix-halo) · 159.1 C4 · 205.9 C8 |
+
+*All rates in tok/s (verified 2026-12-28). Gufo Loom reaches 2,966 tok/s at 0K and 67.6 tok/s at 131K. `vLLM` ROCm / `Halogen`: unsupported on RDNA 3.5 / Mistral 5.*<br>
+*Also: Gufo Loom 58.7 GiB peak; Strigid 2,645 prefill at 100K; SuperRoc at 65K ctx; llama.cpp Vulkan is PR #35025.*
 
 ---
 
@@ -83,8 +100,8 @@ See [`VERIFY_FEDORA.md`](VERIFY_FEDORA.md) for strict `--network=none` isolation
 
 ---
 
-## Upstream & License
+## License & Attribution
 
-- **Engine:** Built upon [**jaedync/crucible-strix-halo**](https://github.com/jaedync/crucible-strix-halo) (`Crucible v0.58.0`, Copyright 2026 jaedync). Third-party attributions are in [`NOTICE`](NOTICE) and [`crucible/docs/THIRD_PARTY.md`](crucible/docs/THIRD_PARTY.md).
+- **Engine Upstream:** Built upon [**jaedync/crucible-strix-halo**](https://github.com/jaedync/crucible-strix-halo) (`Crucible v0.58.0`, Copyright 2026 jaedync). Third-party attributions are in [`NOTICE`](NOTICE) and [`crucible/docs/THIRD_PARTY.md`](crucible/docs/THIRD_PARTY.md).
 - **Model Weights:** Not included — download official weights from [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
-- **License:** **Apache License 2.0** ([`LICENSE`](LICENSE)).
+- **License & Mandatory Attribution:** **Apache License 2.0** ([`LICENSE`](LICENSE) · [`NOTICE`](NOTICE)) — **attribution required**: anyone using, modifying, or redistributing this work must retain `LICENSE` and `NOTICE` crediting **PwnPeter** and upstream (`jaedync/crucible-strix-halo`) under Apache-2.0 Section 4(c)–(d).

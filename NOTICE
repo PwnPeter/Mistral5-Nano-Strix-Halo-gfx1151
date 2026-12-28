@@ -1,3 +1,22 @@
+Mistral 5 Nano 95B on AMD Strix Halo (gfx1151) — 100% Native Weights
+Copyright (c) 2026 PwnPeter
+
+All custom gfx1151 HIP/C++ and Rust kernel optimizations, native grouped-strand
+encoding, hybrid Pixtral vision streaming, container packaging, benchmarks,
+visual assets, and documentation in this repository are Copyright (c) 2026 PwnPeter.
+
+Under the Apache License, Version 2.0 (Sections 4(c) and 4(d)), any
+redistribution or derivative work MUST retain this NOTICE file and preserve
+the attribution to PwnPeter and the upstream Crucible project listed below.
+
+Trademarks: The AMD and Mistral AI names and logos shown in assets/ belong to
+their respective owners. They identify the supported hardware and model only
+and do not imply sponsorship or endorsement.
+
+================================================================================
+Upstream Notice
+================================================================================
+
 Crucible
 Copyright 2026 jaedync
 
