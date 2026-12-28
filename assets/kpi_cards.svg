@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 282" width="960" height="282" role="img" aria-label="Mistral 5 Nano 95B on AMD Strix Halo gfx1151 Key Performance Highlights">
+  <defs>
+    <linearGradient id="topAccent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ED1C24"/>
+      <stop offset="40%" stop-color="#FF7000"/>
+      <stop offset="72%" stop-color="#F7D046"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="cardBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#161b22"/>
+      <stop offset="100%" stop-color="#11161d"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Dark-Slate Card (sharp on both GitHub Light and Dark themes) -->
+  <rect x="1" y="1" width="958" height="280" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="28" y="1" width="904" height="3" rx="1.5" fill="url(#topAccent)"/>
+
+  <!-- Hardware + Model Vector Emblems (AMD #ED1C24 + Mistral Pixel-M #FF7000/#F7D046) -->
+  <g transform="translate(28, 22) scale(1.3333)">
+    <rect x="0" y="0" width="24" height="24" rx="6" fill="#240b0e" stroke="#ED1C24" stroke-width="1.2"/>
+    <polygon points="5.5,5 19,5 19,18.5 15,14.5 15,9 9.5,9" fill="#ED1C24"/>
+    <polygon points="5.5,11.5 10.5,11.5 10.5,14 13,14 13,18.5 5.5,18.5" fill="#f0f6fc"/>
+  </g>
+  <g transform="translate(68, 22) scale(1.3333)">
+    <rect x="0" y="0" width="24" height="24" rx="6" fill="#221409" stroke="#FF7000" stroke-width="1.2"/>
+    <rect x="4.5" y="4.8" width="3" height="2.6" rx="0.4" fill="#F7D046"/>
+    <rect x="16.5" y="4.8" width="3" height="2.6" rx="0.4" fill="#F7D046"/>
+    <rect x="4.5" y="7.7" width="6" height="2.6" rx="0.4" fill="#FFAF00"/>
+    <rect x="13.5" y="7.7" width="6" height="2.6" rx="0.4" fill="#FFAF00"/>
+    <rect x="4.5" y="10.6" width="15" height="2.6" rx="0.4" fill="#FF7000"/>
+    <rect x="4.5" y="13.5" width="3" height="2.6" rx="0.4" fill="#FA4E0F"/>
+    <rect x="10.5" y="13.5" width="3" height="2.6" rx="0.4" fill="#FA4E0F"/>
+    <rect x="16.5" y="13.5" width="3" height="2.6" rx="0.4" fill="#FA4E0F"/>
+    <rect x="4.5" y="16.4" width="3" height="2.6" rx="0.4" fill="#E11D00"/>
+    <rect x="16.5" y="16.4" width="3" height="2.6" rx="0.4" fill="#E11D00"/>
+  </g>
+  <line x1="110" y1="23" x2="110" y2="54" stroke="#30363d" stroke-width="1.2"/>
+
+  <!-- Header -->
+  <text x="122" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="1.0" fill="#ff6b6b">AMD · STRIX HALO GFX1151  <tspan fill="#6e7681">/</tspan>  <tspan fill="#F7D046">MISTRAL 5 NANO 95B</tspan></text>
+  <text x="122" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17.5" font-weight="700" fill="#f0f6fc">Real-Silicon 100%-Native Inference Highlights</text>
+
+  <!-- Verified Pill -->
+  <rect x="740" y="24" width="192" height="28" rx="14" fill="#0f2922" stroke="#10b981" stroke-opacity="0.55" stroke-width="1"/>
+  <circle cx="757" cy="38" r="4" fill="#34d399"/>
+  <text x="768" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#a7f3d0">Verified · 11/11 GPU Tests</text>
+
+  <!-- Hardware Pill -->
+  <rect x="28" y="70" width="904" height="30" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="480" y="89" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="500" fill="#c9d1d9">AMD Strix Halo gfx1151  ·  128 GiB UMA  ·  100% Native Weights  ·  Pixtral Vision Active  ·  0 Spills / 932 Kernels</text>
+
+  <!-- Card 1: 100K C1 Decode -->
+  <rect x="28" y="116" width="214" height="142" rx="10" fill="url(#cardBg)" stroke="#30363d" stroke-width="1"/>
+  <rect x="42" y="117" width="186" height="3" rx="1.5" fill="#10b981"/>
+  <text x="44" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">100K C1 DECODE</text>
+  <text x="44" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#f0f6fc">75.7<tspan font-size="13.5" font-weight="500" fill="#8b949e"> tok/s</tspan></text>
+  <rect x="44" y="195" width="144" height="22" rx="11" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="116" y="210" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#34d399">+28.3% vs Lossy Q4</text>
+  <text x="44" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">66.0 low-RAM · 75.7 alt cfg</text>
+
+  <!-- Card 2: Cold Prefill 25.6K -->
+  <rect x="258" y="116" width="214" height="142" rx="10" fill="url(#cardBg)" stroke="#30363d" stroke-width="1"/>
+  <rect x="272" y="117" width="186" height="3" rx="1.5" fill="#FF7000"/>
+  <text x="274" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">COLD PREFILL 25.6K</text>
+  <text x="274" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#f0f6fc">3,018<tspan font-size="13.5" font-weight="500" fill="#8b949e"> tok/s</tspan></text>
+  <rect x="274" y="195" width="138" height="22" rx="11" fill="#2a1608" stroke="#FF7000" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="343" y="210" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#F7D046">+4.8% vs Lossy Q4</text>
+  <text x="274" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">2,999 med · 2,916 @ 6.5K</text>
+
+  <!-- Card 3: 100K C4 Aggregate -->
+  <rect x="488" y="116" width="214" height="142" rx="10" fill="url(#cardBg)" stroke="#30363d" stroke-width="1"/>
+  <rect x="502" y="117" width="186" height="3" rx="1.5" fill="#38bdf8"/>
+  <text x="504" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">100K C4 AGGREGATE</text>
+  <text x="504" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#f0f6fc">138–145<tspan font-size="13" font-weight="500" fill="#8b949e"> tok/s</tspan></text>
+  <rect x="504" y="195" width="138" height="22" rx="11" fill="#0c2636" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="573" y="210" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#7dd3fc">4/4 needles · +7.8%</text>
+  <text x="504" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">138.0 agg · 144.9 sum</text>
+
+  <!-- Card 4: Peak UMA Memory -->
+  <rect x="718" y="116" width="214" height="142" rx="10" fill="url(#cardBg)" stroke="#30363d" stroke-width="1"/>
+  <rect x="732" y="117" width="186" height="3" rx="1.5" fill="#ED1C24"/>
+  <text x="734" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">PEAK UMA MEMORY</text>
+  <text x="734" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#f0f6fc">70.8<tspan font-size="13.5" font-weight="500" fill="#8b949e"> GiB</tspan></text>
+  <rect x="734" y="195" width="134" height="22" rx="11" fill="#291014" stroke="#ED1C24" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="801" y="210" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#fda4af">-4.2 GiB vs Q4</text>
+  <text x="734" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">53.7 GiB free on 124 GiB</text>
+</svg>

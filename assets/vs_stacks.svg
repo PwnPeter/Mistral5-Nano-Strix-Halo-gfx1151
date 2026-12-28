@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540" role="img" aria-label="Measured Throughput: 100% Native Engine vs Stock Lossy Q4 Crucible on AMD Strix Halo gfx1151">
+  <defs>
+    <linearGradient id="hdrAccent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ED1C24"/>
+      <stop offset="40%" stop-color="#FF7000"/>
+      <stop offset="72%" stop-color="#F7D046"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="barPrimary" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Card -->
+  <rect x="1" y="1" width="958" height="538" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="28" y="1" width="904" height="3" rx="1.5" fill="url(#hdrAccent)"/>
+
+  <!-- Title & Subtitle -->
+  <text x="28" y="37" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#f0f6fc">Measured Throughput: This Engine (100% Native) vs Stock Crucible (Lossy Q4)</text>
+  <text x="28" y="57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">Identical AMD Strix Halo gfx1151 (124 GiB UMA, ROCm 10.2, 4×262K ctx, Pixtral vision active) · Higher is better (tok/s)</text>
+
+  <!-- Legend Row -->
+  <rect x="28" y="72" width="14" height="10" rx="2.5" fill="url(#barPrimary)"/>
+  <text x="48" y="81" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#e6edf3">This Engine (100% Native, 70.8 GiB Peak)</text>
+
+  <rect x="310" y="72" width="14" height="10" rx="2.5" fill="#38bdf8" fill-opacity="0.28" stroke="#38bdf8" stroke-opacity="0.75" stroke-width="1"/>
+  <text x="330" y="81" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#93c5fd">Peak / Resident-Vision Alt (100% Native)</text>
+
+  <rect x="596" y="72" width="14" height="10" rx="2.5" fill="#484f58"/>
+  <text x="616" y="81" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#8b949e">Stock Crucible (Lossy Q4, ~75 GiB)</text>
+
+  <!-- Section 1: Prompt Prefill (scale 0..3300 across x=202..712, width=510) -->
+  <line x1="28" y1="96" x2="932" y2="96" stroke="#21262d" stroke-width="1"/>
+  <text x="28" y="114" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#38bdf8">PROMPT PREFILL (TOK/S) · SCALE 0 – 3,300</text>
+  <text x="724" y="114" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#8b949e">MEASURED</text>
+  <text x="894" y="114" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#8b949e">GAIN</text>
+
+  <!-- Prefill Gridlines -->
+  <line x1="202" y1="122" x2="202" y2="210" stroke="#30363d" stroke-width="1"/>
+  <line x1="329.5" y1="122" x2="329.5" y2="210" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="457" y1="122" x2="457" y2="210" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="584.5" y1="122" x2="584.5" y2="210" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="712" y1="122" x2="712" y2="210" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
+
+  <!-- Row 1: Cold PP 6.5K (2916.3 vs 2580) -->
+  <text x="188" y="147" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Cold PP 6.5K</text>
+  <rect x="202" y="128" width="450.7" height="15" rx="3.5" fill="url(#barPrimary)"/>
+  <rect x="202" y="147" width="398.7" height="12" rx="3" fill="#484f58"/>
+  <text x="724" y="140" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#f0f6fc">2,916 native</text>
+  <text x="724" y="157" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">2,580 Q4</text>
+  <rect x="856" y="132" width="76" height="22" rx="11" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="894" y="147" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#34d399">+13.0%</text>
+
+  <!-- Row 2: Cold PP 25.6K (2999.4 med / 3017.8 peak vs 2880) -->
+  <text x="188" y="191" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Cold PP 25.6K</text>
+  <rect x="202" y="172" width="466.4" height="15" rx="3.5" fill="#38bdf8" fill-opacity="0.24" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1"/>
+  <rect x="202" y="172" width="463.5" height="15" rx="3.5" fill="url(#barPrimary)"/>
+  <rect x="202" y="191" width="445.1" height="12" rx="3" fill="#484f58"/>
+  <text x="724" y="184" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#f0f6fc">2,999 (pk 3,018)</text>
+  <text x="724" y="201" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">2,880 Q4</text>
+  <rect x="856" y="176" width="76" height="22" rx="11" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="894" y="191" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#34d399">+4.8% pk</text>
+
+  <!-- Section 2: Decode (scale 0..165 across x=202..712, width=510) -->
+  <line x1="28" y1="222" x2="932" y2="222" stroke="#21262d" stroke-width="1"/>
+  <text x="28" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#a78bfa">TOKEN GENERATION / DECODE (TOK/S) · SCALE 0 – 165</text>
+
+  <!-- Decode Gridlines -->
+  <line x1="202" y1="250" x2="202" y2="426" stroke="#30363d" stroke-width="1"/>
+  <line x1="329.5" y1="250" x2="329.5" y2="426" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="457" y1="250" x2="457" y2="426" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="584.5" y1="250" x2="584.5" y2="426" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="712" y1="250" x2="712" y2="426" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
+
+  <!-- Row 3: Short C1 Prose (65.21 / pk 66.28 vs 61.5) -->
+  <text x="188" y="275" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Short C1 Prose</text>
+  <rect x="202" y="256" width="204.9" height="15" rx="3.5" fill="#38bdf8" fill-opacity="0.24" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1"/>
+  <rect x="202" y="256" width="201.6" height="15" rx="3.5" fill="url(#barPrimary)"/>
+  <rect x="202" y="275" width="190.1" height="12" rx="3" fill="#484f58"/>
+  <text x="724" y="268" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#f0f6fc">65.2 (pk 66.3)</text>
+  <text x="724" y="285" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">61.5 Q4</text>
+  <rect x="856" y="260" width="76" height="22" rx="11" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="894" y="275" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#34d399">+6.0%</text>
+
+  <!-- Row 4: Short C4 Code (152.39 agg / 155.05 dec vs 148.0) -->
+  <text x="188" y="319" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Short C4 Code</text>
+  <rect x="202" y="300" width="479.2" height="15" rx="3.5" fill="#38bdf8" fill-opacity="0.24" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1"/>
+  <rect x="202" y="300" width="471.0" height="15" rx="3.5" fill="url(#barPrimary)"/>
+  <rect x="202" y="319" width="457.5" height="12" rx="3" fill="#484f58"/>
+  <text x="724" y="312" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#f0f6fc">152.4 (155.1 dec)</text>
+  <text x="724" y="329" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">148.0 Q4</text>
+  <rect x="856" y="304" width="76" height="22" rx="11" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="894" y="319" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#34d399">+3.0%</text>
+
+  <!-- Row 5: 100K C1 TG (66.04 hybrid / 75.69 alt vs 59.0) -->
+  <text x="188" y="363" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">100K C1 Decode</text>
+  <rect x="202" y="344" width="234.0" height="15" rx="3.5" fill="#38bdf8" fill-opacity="0.24" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1"/>
+  <rect x="202" y="344" width="204.1" height="15" rx="3.5" fill="url(#barPrimary)"/>
+  <rect x="202" y="363" width="182.4" height="12" rx="3" fill="#484f58"/>
+  <text x="724" y="356" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#f0f6fc">66.0 (75.7 alt)</text>
+  <text x="724" y="373" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">59.0 Q4</text>
+  <rect x="856" y="348" width="76" height="22" rx="11" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="894" y="363" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#34d399">+12–28%</text>
+
+  <!-- Row 6: 100K C4 TG (138.03 agg / 144.93 sum vs 128.0) -->
+  <text x="188" y="407" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">100K C4 Decode</text>
+  <rect x="202" y="388" width="448.0" height="15" rx="3.5" fill="#38bdf8" fill-opacity="0.24" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1"/>
+  <rect x="202" y="388" width="426.6" height="15" rx="3.5" fill="url(#barPrimary)"/>
+  <rect x="202" y="407" width="395.6" height="12" rx="3" fill="#484f58"/>
+  <text x="724" y="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#f0f6fc">138.0 (144.9 sum)</text>
+  <text x="724" y="417" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">128.0 Q4</text>
+  <rect x="856" y="392" width="76" height="22" rx="11" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="894" y="407" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#34d399">+7.8%</text>
+
+  <!-- Competitive Context Footer Box -->
+  <rect x="28" y="440" width="904" height="82" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="42" y="458" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" letter-spacing="0.7" fill="#38bdf8">VERIFIED COMPETITIVE NOTES ON STRIX HALO GFX1151 (2026-12-28) · 100% NATIVE VS QUANTIZED STACKS</text>
+  <text x="42" y="476" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#c9d1d9">• Same-hardware gfx1151: Beats Stock Crucible (Lossy Q4) on 100% of metrics at native precision, while using -4.2 GiB less UMA RAM.</text>
+  <text x="42" y="493" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#c9d1d9">• Other gfx1151 engines: llama.cpp (ROCm/Vulkan) is ~600–900 PP / ~20–22 C1 / ~35–45 C4 (3×–4× slower); vLLM ROCm / Halogen unsupported.</text>
+  <text x="42" y="510" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#c9d1d9">• Quantized upstream ref: Crucible v0.62.0 EXL3 (lossy 4–6b trunk, NOT native) reports 3,472 16K PP &amp; 84.9–91.6 C1 — lossy weight tier.</text>
+</svg>
