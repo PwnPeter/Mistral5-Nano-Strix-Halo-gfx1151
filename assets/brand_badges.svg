@@ -1,36 +1,28 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 716 48" width="716" height="48" role="img" aria-labelledby="t d" xml:space="preserve" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <title id="t">AMD Strix Halo gfx1151 · Mistral 5 Nano 95B · 100% Native 128 GiB UMA</title>
-  <desc id="d">AMD · Strix Halo gfx1151 | Mistral 5 · Nano 95B | 100% Native · 128 GiB UMA</desc>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="620" height="40" viewBox="0 0 620 40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>AMD Strix Halo gfx1151 · Mistral 5 Nano 95B · 100% Native · Vision</title>
+  <rect x="0.5" y="0.5" width="619" height="39" rx="20" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 
-  <!-- Badge 1: AMD · Strix Halo gfx1151 -->
-  <rect x="0.75" y="2.75" width="230.5" height="41.5" rx="12" fill="#0d1117" stroke="#ED1C24" stroke-opacity="0.8" stroke-width="1.5"/>
-  <!-- AMD: official arrow mark, white on AMD Crimson -->
-  <g transform="translate(7 8)">
-    <rect width="31" height="31" rx="7" fill="#ED1C24"/>
-    <path transform="translate(2.9 2.9) scale(1.05)" fill="#ffffff" d="M2.16 2 L7.61 7.45 L16.54 7.45 L16.54 16.38 L21.99 21.83 L21.99 2 Z M7.60 8.54 L2.00 14.14 L2.00 22.00 L9.84 22.00 L15.45 16.39 L7.60 16.39 Z"/>
+  <!-- Hardware -->
+  <g transform="translate(28 11) scale(0.75)">
+    <path fill="#ED1C24" d="M2.16 2 L7.61 7.45 L16.54 7.45 L16.54 16.38 L21.99 21.83 L21.99 2 Z M7.60 8.54 L2.00 14.14 L2.00 22.00 L9.84 22.00 L15.45 16.39 L7.60 16.39 Z"/>
   </g>
-  <text x="50" y="28.2" font-size="13.5" font-weight="500" fill="#c9d1d9"><tspan font-weight="700" fill="#ffffff">AMD</tspan><tspan fill="#6e7681"> · </tspan>Strix Halo gfx1151</text>
+  <text x="54" y="24.5" font-size="13" font-weight="500" fill="#f0f6fc">AMD Strix Halo gfx1151</text>
 
-  <!-- Badge 2: Mistral 5 · Nano 95B -->
-  <rect x="242.75" y="2.75" width="204.5" height="41.5" rx="12" fill="#0d1117" stroke="#FF8205" stroke-opacity="0.8" stroke-width="1.5"/>
-  <!-- Mistral AI: official 5-band pixel-M mark -->
-  <g transform="translate(249 8)">
-    <rect x="0.5" y="0.5" width="30" height="30" rx="6.5" fill="#1a1109" stroke="#FF8205" stroke-opacity="0.55"/>
-    <g transform="translate(5 5.025) scale(0.87500)" shape-rendering="crispEdges">
-      <path d="M3.428 3.4h3.429v3.428H3.428V3.4zm13.714 0h3.43v3.428h-3.43V3.4z" fill="#FFD800"/>
-      <path d="M3.428 6.828h6.857v3.429H3.429V6.828zm10.286 0h6.857v3.429h-6.857V6.828z" fill="#FFAF00"/>
-      <path d="M3.428 10.258h17.144v3.428H3.428v-3.428z" fill="#FF8205"/>
-      <path d="M3.428 13.686h3.429v3.428H3.428v-3.428zm6.858 0h3.429v3.428h-3.429v-3.428zm6.856 0h3.43v3.428h-3.43v-3.428z" fill="#FA500F"/>
-      <path d="M0 17.114h10.286v3.429H0v-3.429zm13.714 0H24v3.429H13.714v-3.429z" fill="#E10500"/>
-    </g>
-  </g>
-  <text x="292" y="28.2" font-size="13.5" font-weight="500" fill="#c9d1d9"><tspan font-weight="700" fill="#ffffff">Mistral 5</tspan><tspan fill="#6e7681"> · </tspan>Nano 95B</text>
+  <line x1="226.5" y1="12" x2="226.5" y2="28" stroke="#30363d" stroke-width="1"/>
 
-  <!-- Badge 3: 100% Native · 128 GiB UMA -->
-  <rect x="458.75" y="2.75" width="256.5" height="41.5" rx="12" fill="#0d1117" stroke="#10b981" stroke-opacity="0.8" stroke-width="1.5"/>
-  <g transform="translate(465 8)">
-    <rect x="0.5" y="0.5" width="30" height="30" rx="6.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.55"/>
-    <path d="M9.3 16.1l4.3 4.3 8.2-9.2" fill="none" stroke="#34d399" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Model -->
+  <g transform="translate(255 11) scale(0.75)" shape-rendering="crispEdges">
+    <path d="M3.428 3.4h3.429v3.428H3.428V3.4zm13.714 0h3.43v3.428h-3.43V3.4z" fill="#FFD800"/>
+    <path d="M3.428 6.828h6.857v3.429H3.429V6.828zm10.286 0h6.857v3.429h-6.857V6.828z" fill="#FFAF00"/>
+    <path d="M3.428 10.258h17.144v3.428H3.428v-3.428z" fill="#FF8205"/>
+    <path d="M3.428 13.686h3.429v3.428H3.428v-3.428zm6.858 0h3.429v3.428h-3.429v-3.428zm6.856 0h3.43v3.428h-3.43v-3.428z" fill="#FA500F"/>
+    <path d="M0 17.114h10.286v3.429H0v-3.429zm13.714 0H24v3.429H13.714v-3.429z" fill="#E10500"/>
   </g>
-  <text x="508" y="28.2" font-size="13.5" font-weight="500" fill="#c9d1d9"><tspan font-weight="700" fill="#34d399">100% Native</tspan><tspan fill="#6e7681"> · </tspan>128 GiB UMA</text>
+  <text x="282" y="24.5" font-size="13" font-weight="500" fill="#f0f6fc">Mistral 5 Nano 95B</text>
+
+  <line x1="424.5" y1="12" x2="424.5" y2="28" stroke="#30363d" stroke-width="1"/>
+
+  <!-- Status -->
+  <circle cx="456" cy="20" r="3" fill="#10b981"/>
+  <text x="467" y="24.5" font-size="13" font-weight="500" fill="#f0f6fc">100% Native · Vision</text>
 </svg>
