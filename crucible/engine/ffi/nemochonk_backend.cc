@@ -6,6 +6,10 @@
 
 namespace crucible::ffi {
 std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& cfg) {
+#ifdef __HIPCC__
+  // The shipping plugin must never silently admit a text-only session.
+  if (!cfg.vision) throw Failure(CRUCIBLE_E_CONFIG,"Astra requires the Pixtral vision tower");
+#endif
   if (cfg.context < 1 || cfg.context > nemochonk::kNemoContext)
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,"NemoChonk context outside 1..1048576");
   try {

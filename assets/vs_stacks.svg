@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 726" width="960" height="726" role="img" aria-labelledby="t d" xml:space="preserve" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <title id="t">Measured Throughput on AMD Strix Halo gfx1151: 100% Native Engine vs Community Stacks</title>
-  <desc id="d">Cold prompt prefill (tok/s): This Engine (25.6K) 2,999 (3,018 peak); Crucible v0.62 (16K) 3,472 (EXL3); Stock Crucible Q4 (25.6K) 2,880 (2,680 @ 100K); Strigid v0.7 IQ4 (32K) 2,726 (2,645 @ 100K); Gufo Loom Q4 (32K) 2,679 (2,966 @ 0K); SuperRoc v0.26 (32K) 2,639 (ROCmFP4). Single-stream C1 decode (tok/s): This Engine (100K C1) 66.0 (75.7 alt); llama.cpp Vulkan (#35025) 20.2 (22.2 MTP2); Strata Ultra (1M ctx) 41.8–42.8; Stock Crucible (Lossy Q4) 61.5–69.5 (59.0 @ 100K); Gufo Loom (UD-Q4_K_XL) 68.4–77.3 (43.8 AR); SuperRoc v0.26 (ROCmFP4) 79.5–91.9; Crucible v0.62 (EXL3 4–6b) 84.9–91.6; Strigid v0.7 (IQ4_NL MTP) 101.8–158.5 (73.1 AR).</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 782" width="960" height="782" role="img" aria-labelledby="t d" xml:space="preserve" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="t">Measured Throughput on AMD Strix Halo gfx1151: 100% Native Engine v1.1.0 vs Community Stacks</title>
+  <desc id="d">Verified 2026-12-29. Cold prompt prefill (tok/s): This Engine v1.1 (25.6K) 2,965 (2,770 @ 100K) NATIVE; libosmos v0.39 (4K) 1,921 (1,664 @ 128K) NATIVE; Crucible v0.63 (16K) 3,472 EXL3; Stock Crucible Q4 (25.6K) 2,880 (2,680 @ 100K); Strigid v0.7.1 IQ4 (8K) 2,839 (2,654 @ 100K); Gufo v0.45 Loom (32K) 2,679 (2,966 @ 0K); SuperRoc v0.27 (32K) 2,639. Single-stream C1 decode (tok/s): This Engine v1.1 (100K / Low) 73.8 (75.6 / 81.9 pk) NATIVE #1; libosmos v0.39 (MTP) 57.6 (62.3 code) NATIVE; llama.cpp Vulkan 20.2 (22.2 MTP2) NATIVE; Strata v0.2.44 41.8-42.8; Stock Crucible Q4 61.5-69.5 (59.0 @ 100K); Gufo v0.45 68.4-77.3; SuperRoc v0.27 79.5-91.9; Crucible v0.63 EXL3 84.9-91.6; Strigid v0.7.1 IQ4 94.9-121.3 (174.7 edit).</desc>
 
   <defs>
     <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
@@ -16,7 +16,7 @@
   </defs>
 
   <!-- Card: dark slate, legible on GitHub Light and Dark -->
-  <rect x="0.75" y="0.75" width="958.5" height="724.5" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="0.75" y="0.75" width="958.5" height="780.5" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
   <rect x="28" y="0" width="904" height="4" rx="2" fill="url(#accent)"/>
 
   <!-- AMD: official arrow mark, white on AMD Crimson -->
@@ -37,8 +37,8 @@
   </g>
 
   <!-- Header -->
-  <text x="124" y="34" font-size="18" font-weight="700" fill="#f0f6fc">100% Native vs Community Stacks on AMD Strix Halo</text>
-  <text x="124" y="51.5" font-size="12" fill="#8b949e">Mistral 5 Nano 95B A7B · gfx1151, 128 GiB UMA · separated by weight fidelity</text>
+  <text x="124" y="34" font-size="18" font-weight="700" fill="#f0f6fc">100% Native v1.1.0 vs Community Stacks on AMD Strix Halo</text>
+  <text x="124" y="51.5" font-size="12" fill="#8b949e">Mistral 5 Nano 95B A7B · gfx1151, 128 GiB UMA · separated by weight fidelity (2026-12-29)</text>
 
   <!-- Legend -->
   <rect x="28" y="66" width="16" height="11" rx="2.5" fill="url(#hero)"/>
@@ -48,157 +48,185 @@
   <rect x="432" y="66" width="16" height="11" rx="2.5" fill="#a16207"/>
   <text x="455" y="76" font-size="12" font-weight="500" fill="#c9d1d9">Lossy <tspan font-weight="600" fill="#fcd34d">[QUANTIZED]</tspan></text>
   <rect x="606.5" y="66.5" width="15" height="10" rx="2" fill="#8b949e" fill-opacity="0.24" stroke="#8b949e" stroke-opacity="0.7"/>
-  <text x="629" y="76" font-size="12" font-weight="500" fill="#c9d1d9">Lighter segment = peak / alt-config range</text>
+  <text x="629" y="76" font-size="12" font-weight="500" fill="#c9d1d9">Lighter segment = peak / range</text>
 
-  <!-- COLD PROMPT PREFILL ON STRIX HALO GFX1151 · scale: 440px = 3,600 tok/s -->
-  <rect x="28.75" y="90.75" width="902.5" height="226.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <!-- COLD PROMPT PREFILL ON STRIX HALO GFX1151 · scale: 440px = 3,600 tok/s (x=222..662) -->
+  <rect x="28.75" y="90.75" width="902.5" height="254.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
   <rect x="44" y="89" width="34" height="3.5" rx="1.75" fill="#ED1C24"/>
   <text x="44" y="111" font-size="11.5" font-weight="700" letter-spacing="0.7" fill="#f0f6fc">COLD PROMPT PREFILL ON STRIX HALO GFX1151</text>
-  <text x="682" y="111" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">TOK/S</text>
+  <text x="680" y="111" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">TOK/S</text>
   <text x="882" y="111" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">WEIGHTS</text>
   <rect x="29.5" y="122" width="901" height="28" fill="#10b981" fill-opacity="0.1"/>
-  <line x1="222.5" y1="122" x2="222.5" y2="295" stroke="#6e7681"/>
-  <line x1="332.5" y1="122" x2="332.5" y2="295" stroke="#30363d" stroke-dasharray="3 3"/>
-  <line x1="442.5" y1="122" x2="442.5" y2="295" stroke="#30363d" stroke-dasharray="3 3"/>
-  <line x1="552.5" y1="122" x2="552.5" y2="295" stroke="#30363d" stroke-dasharray="3 3"/>
-  <line x1="662.5" y1="122" x2="662.5" y2="295" stroke="#30363d" stroke-dasharray="3 3"/>
+  <line x1="222.5" y1="122" x2="222.5" y2="323" stroke="#6e7681"/>
+  <line x1="332.5" y1="122" x2="332.5" y2="323" stroke="#30363d" stroke-dasharray="3 3"/>
+  <line x1="442.5" y1="122" x2="442.5" y2="323" stroke="#30363d" stroke-dasharray="3 3"/>
+  <line x1="552.5" y1="122" x2="552.5" y2="323" stroke="#30363d" stroke-dasharray="3 3"/>
+  <line x1="662.5" y1="122" x2="662.5" y2="323" stroke="#30363d" stroke-dasharray="3 3"/>
 
-  <text x="211" y="140.2" text-anchor="end" font-size="12" font-weight="700" fill="#f0f6fc">This Engine (25.6K)</text>
-  <path d="M222 128h365.867a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-365.867z" fill="#34d399" fill-opacity="0.24" stroke="#34d399" stroke-opacity="0.6"/>
-  <path d="M222 128h363.544a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-363.544z" fill="url(#hero)"/>
-  <text x="682" y="140.2" font-size="12" font-weight="700" fill="#f0f6fc">2,999 (3,018 peak)</text>
-  <rect x="844.5" y="126.5" width="75" height="19" rx="9.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.6"/>
-  <text x="882" y="139.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#34d399">NATIVE</text>
+  <!-- 2965.3 / 3600 * 440 = 362.4 -->
+  <text x="211" y="140.2" text-anchor="end" font-size="12" font-weight="700" fill="#f0f6fc">This Engine v1.1 (25.6K)</text>
+  <path d="M222 128h359.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-359.4z" fill="url(#hero)"/>
+  <text x="680" y="140.2" font-size="12" font-weight="700" fill="#f0f6fc">2,965 (2,770 @ 100K)</text>
+  <rect x="844.5" y="126.5" width="75" height="19" rx="9.5" fill="#10b981" stroke="#34d399"/>
+  <text x="882" y="139.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#04130d">NATIVE #1</text>
 
-  <text x="211" y="168.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Crucible v0.62 (16K)</text>
-  <path d="M222 156h421.356a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-421.356z" fill="#a16207"/>
-  <text x="682" y="168.2" font-size="12" font-weight="500" fill="#c9d1d9">3,472 (EXL3)</text>
-  <rect x="844.5" y="154.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
-  <text x="882" y="167.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
+  <!-- libosmos 1921 / 3600 * 440 = 234.8 -->
+  <text x="211" y="168.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">libosmos v0.39 (4K)</text>
+  <path d="M222 156h231.8a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-231.8z" fill="#0d9488"/>
+  <text x="680" y="168.2" font-size="12" font-weight="500" fill="#c9d1d9">1,921 (1,664 @ 128K)</text>
+  <rect x="844.5" y="154.5" width="75" height="19" rx="9.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.6"/>
+  <text x="882" y="167.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#34d399">NATIVE</text>
 
-  <text x="211" y="196.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Stock Crucible Q4 (25.6K)</text>
-  <path d="M222 184h349a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-349z" fill="#a16207"/>
-  <text x="682" y="196.2" font-size="12" font-weight="500" fill="#c9d1d9">2,880 (2,680 @ 100K)</text>
+  <!-- Crucible v0.63 3472 / 3600 * 440 = 424.4 -->
+  <text x="211" y="196.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Crucible v0.63 (16K)</text>
+  <path d="M222 184h421.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-421.4z" fill="#a16207"/>
+  <text x="680" y="196.2" font-size="12" font-weight="500" fill="#c9d1d9">3,472 (EXL3)</text>
   <rect x="844.5" y="182.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
   <text x="882" y="195.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <text x="211" y="224.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Strigid v0.7 IQ4 (32K)</text>
-  <path d="M222 212h330.178a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-330.178z" fill="#a16207"/>
-  <text x="682" y="224.2" font-size="12" font-weight="500" fill="#c9d1d9">2,726 (2,645 @ 100K)</text>
+  <!-- Stock Crucible Q4 2880 / 3600 * 440 = 352.0 -->
+  <text x="211" y="224.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Stock Crucible Q4 (25.6K)</text>
+  <path d="M222 212h349.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-349.0z" fill="#a16207"/>
+  <text x="680" y="224.2" font-size="12" font-weight="500" fill="#c9d1d9">2,880 (2,680 @ 100K)</text>
   <rect x="844.5" y="210.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
   <text x="882" y="223.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <text x="211" y="252.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Gufo Loom Q4 (32K)</text>
-  <path d="M222 240h359.511a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-359.511z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
-  <path d="M222 240h324.433a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-324.433z" fill="#a16207"/>
-  <text x="682" y="252.2" font-size="12" font-weight="500" fill="#c9d1d9">2,679 (2,966 @ 0K)</text>
+  <!-- Strigid v0.7.1 2839 / 3600 * 440 = 347.0 -->
+  <text x="211" y="252.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Strigid v0.7.1 IQ4 (8K)</text>
+  <path d="M222 240h344.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-344.0z" fill="#a16207"/>
+  <text x="680" y="252.2" font-size="12" font-weight="500" fill="#c9d1d9">2,839 (2,654 @ 100K)</text>
   <rect x="844.5" y="238.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
   <text x="882" y="251.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <text x="211" y="280.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">SuperRoc v0.26 (32K)</text>
-  <path d="M222 268h319.544a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-319.544z" fill="#a16207"/>
-  <text x="682" y="280.2" font-size="12" font-weight="500" fill="#c9d1d9">2,639 (ROCmFP4)</text>
+  <!-- Gufo v0.45 2679..2966 / 3600 * 440 = 327.4..362.5 -->
+  <text x="211" y="280.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Gufo v0.45 Loom (32K)</text>
+  <path d="M222 268h359.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-359.5z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
+  <path d="M222 268h324.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-324.4z" fill="#a16207"/>
+  <text x="680" y="280.2" font-size="12" font-weight="500" fill="#c9d1d9">2,679 (2,966 @ 0K)</text>
   <rect x="844.5" y="266.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
   <text x="882" y="279.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
+  <!-- SuperRoc v0.27 2639 / 3600 * 440 = 322.5 -->
+  <text x="211" y="308.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">SuperRoc v0.27 (32K)</text>
+  <path d="M222 296h319.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-319.5z" fill="#a16207"/>
+  <text x="680" y="308.2" font-size="12" font-weight="500" fill="#c9d1d9">2,639 (ROCmFP4)</text>
+  <rect x="844.5" y="294.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <text x="882" y="307.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
+
   <!-- X-axis ticks -->
-  <text x="202" y="308" text-anchor="end" font-size="11" fill="#8b949e">tok/s, higher is better</text>
-  <text x="222" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">0</text>
-  <text x="332" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">900</text>
-  <text x="442" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">1,800</text>
-  <text x="552" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">2,700</text>
-  <text x="662" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">3,600</text>
+  <text x="202" y="336" text-anchor="end" font-size="11" fill="#8b949e">tok/s, higher is better</text>
+  <text x="222" y="336" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">0</text>
+  <text x="332" y="336" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">900</text>
+  <text x="442" y="336" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">1,800</text>
+  <text x="552" y="336" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">2,700</text>
+  <text x="662" y="336" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">3,600</text>
 
-  <!-- SINGLE-STREAM C1 DECODE ON STRIX HALO GFX1151 · scale: 440px = 160 tok/s -->
-  <rect x="28.75" y="328.75" width="902.5" height="282.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
-  <rect x="44" y="327" width="34" height="3.5" rx="1.75" fill="#FF8205"/>
-  <text x="44" y="349" font-size="11.5" font-weight="700" letter-spacing="0.7" fill="#f0f6fc">SINGLE-STREAM C1 DECODE ON STRIX HALO GFX1151</text>
-  <text x="682" y="349" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">TOK/S</text>
-  <text x="882" y="349" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">WEIGHTS</text>
-  <rect x="29.5" y="360" width="901" height="28" fill="#10b981" fill-opacity="0.1"/>
-  <line x1="222.5" y1="360" x2="222.5" y2="589" stroke="#6e7681"/>
-  <line x1="332.5" y1="360" x2="332.5" y2="589" stroke="#30363d" stroke-dasharray="3 3"/>
-  <line x1="442.5" y1="360" x2="442.5" y2="589" stroke="#30363d" stroke-dasharray="3 3"/>
-  <line x1="552.5" y1="360" x2="552.5" y2="589" stroke="#30363d" stroke-dasharray="3 3"/>
-  <line x1="662.5" y1="360" x2="662.5" y2="589" stroke="#30363d" stroke-dasharray="3 3"/>
+  <!-- SINGLE-STREAM C1 DECODE ON STRIX HALO GFX1151 · scale: 440px = 180 tok/s (2.4444 px per tok/s) -->
+  <rect x="28.75" y="356.75" width="902.5" height="310.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="44" y="355" width="34" height="3.5" rx="1.75" fill="#FF8205"/>
+  <text x="44" y="377" font-size="11.5" font-weight="700" letter-spacing="0.7" fill="#f0f6fc">SINGLE-STREAM C1 DECODE ON STRIX HALO GFX1151</text>
+  <text x="680" y="377" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">TOK/S</text>
+  <text x="882" y="377" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">WEIGHTS</text>
+  <rect x="29.5" y="388" width="901" height="28" fill="#10b981" fill-opacity="0.1"/>
+  <line x1="222.5" y1="388" x2="222.5" y2="645" stroke="#6e7681"/>
+  <line x1="332.5" y1="388" x2="332.5" y2="645" stroke="#30363d" stroke-dasharray="3 3"/>
+  <line x1="442.5" y1="388" x2="442.5" y2="645" stroke="#30363d" stroke-dasharray="3 3"/>
+  <line x1="552.5" y1="388" x2="552.5" y2="645" stroke="#30363d" stroke-dasharray="3 3"/>
+  <line x1="662.5" y1="388" x2="662.5" y2="645" stroke="#30363d" stroke-dasharray="3 3"/>
 
-  <text x="211" y="378.2" text-anchor="end" font-size="12" font-weight="700" fill="#f0f6fc">This Engine (100K C1)</text>
-  <path d="M222 366h205.175a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-205.175z" fill="#34d399" fill-opacity="0.24" stroke="#34d399" stroke-opacity="0.6"/>
-  <path d="M222 366h178.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-178.5z" fill="url(#hero)"/>
-  <text x="682" y="378.2" font-size="12" font-weight="700" fill="#f0f6fc">66.0 (75.7 alt)</text>
-  <rect x="844.5" y="364.5" width="75" height="19" rx="9.5" fill="#10b981" stroke="#34d399" stroke-opacity="1"/>
-  <text x="882" y="377.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#04130d">NATIVE #1</text>
+  <!-- This Engine v1.1: 73.78 (180.4px) .. 81.93 pk (200.3px) -->
+  <text x="211" y="406.2" text-anchor="end" font-size="12" font-weight="700" fill="#f0f6fc">This Engine v1.1 (100K)</text>
+  <path d="M222 394h197.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-197.3z" fill="#34d399" fill-opacity="0.24" stroke="#34d399" stroke-opacity="0.6"/>
+  <path d="M222 394h177.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-177.4z" fill="url(#hero)"/>
+  <text x="680" y="406.2" font-size="12" font-weight="700" fill="#f0f6fc">73.8 (75.6 / 81.9 pk)</text>
+  <rect x="844.5" y="392.5" width="75" height="19" rx="9.5" fill="#10b981" stroke="#34d399"/>
+  <text x="882" y="405.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#04130d">NATIVE #1</text>
 
-  <text x="211" y="406.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">llama.cpp Vulkan (#35025)</text>
-  <path d="M222 394h58.05a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-58.05z" fill="#2dd4bf" fill-opacity="0.24" stroke="#2dd4bf" stroke-opacity="0.6"/>
-  <path d="M222 394h52.55a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-52.55z" fill="#0d9488"/>
-  <text x="682" y="406.2" font-size="12" font-weight="500" fill="#c9d1d9">20.2 (22.2 MTP2)</text>
-  <rect x="844.5" y="392.5" width="75" height="19" rx="9.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.6"/>
-  <text x="882" y="405.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#34d399">NATIVE</text>
+  <!-- libosmos v0.39: 57.6 (140.8px) .. 62.3 code (152.3px) -->
+  <text x="211" y="434.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">libosmos v0.39 (MTP)</text>
+  <path d="M222 422h149.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-149.3z" fill="#2dd4bf" fill-opacity="0.24" stroke="#2dd4bf" stroke-opacity="0.6"/>
+  <path d="M222 422h137.8a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-137.8z" fill="#0d9488"/>
+  <text x="680" y="434.2" font-size="12" font-weight="500" fill="#c9d1d9">57.6 (62.3 code)</text>
+  <rect x="844.5" y="420.5" width="75" height="19" rx="9.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.6"/>
+  <text x="882" y="433.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#34d399">NATIVE</text>
 
-  <text x="211" y="434.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Strata Ultra (1M ctx)</text>
-  <path d="M222 422h114.7a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-114.7z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
-  <path d="M222 422h111.95a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-111.95z" fill="#a16207"/>
-  <text x="682" y="434.2" font-size="12" font-weight="500" fill="#c9d1d9">41.8–42.8</text>
-  <rect x="844.5" y="420.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
-  <text x="882" y="433.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
+  <!-- llama.cpp Vulkan: 20.2 (49.4px) .. 22.2 (54.3px) -->
+  <text x="211" y="462.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">llama.cpp Vulkan (#35025)</text>
+  <path d="M222 450h51.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-51.3z" fill="#2dd4bf" fill-opacity="0.24" stroke="#2dd4bf" stroke-opacity="0.6"/>
+  <path d="M222 450h46.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-46.4z" fill="#0d9488"/>
+  <text x="680" y="462.2" font-size="12" font-weight="500" fill="#c9d1d9">20.2 (22.2 MTP2)</text>
+  <rect x="844.5" y="448.5" width="75" height="19" rx="9.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.6"/>
+  <text x="882" y="461.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#34d399">NATIVE</text>
 
-  <text x="211" y="462.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Stock Crucible (Lossy Q4)</text>
-  <path d="M222 450h188.125a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-188.125z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
-  <path d="M222 450h166.125a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-166.125z" fill="#a16207"/>
-  <text x="682" y="462.2" font-size="12" font-weight="500" fill="#c9d1d9">61.5–69.5 (59.0 @ 100K)</text>
-  <rect x="844.5" y="448.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
-  <text x="882" y="461.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
-
-  <text x="211" y="490.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Gufo Loom (UD-Q4_K_XL)</text>
-  <path d="M222 478h209.575a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-209.575z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
-  <path d="M222 478h185.1a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-185.1z" fill="#a16207"/>
-  <text x="682" y="490.2" font-size="12" font-weight="500" fill="#c9d1d9">68.4–77.3 (43.8 AR)</text>
+  <!-- Strata v0.2.44: 41.8 (102.2px) .. 42.8 (104.6px) -->
+  <text x="211" y="490.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Strata v0.2.44 (Ultra)</text>
+  <path d="M222 478h101.6a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-101.6z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
+  <path d="M222 478h99.2a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-99.2z" fill="#a16207"/>
+  <text x="680" y="490.2" font-size="12" font-weight="500" fill="#c9d1d9">41.8–42.8</text>
   <rect x="844.5" y="476.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
   <text x="882" y="489.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <text x="211" y="518.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">SuperRoc v0.26 (ROCmFP4)</text>
-  <path d="M222 506h249.725a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-249.725z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
-  <path d="M222 506h215.625a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-215.625z" fill="#a16207"/>
-  <text x="682" y="518.2" font-size="12" font-weight="500" fill="#c9d1d9">79.5–91.9</text>
+  <!-- Stock Crucible Q4: 61.5 (150.3px) .. 69.5 (169.9px) -->
+  <text x="211" y="518.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Stock Crucible (Lossy Q4)</text>
+  <path d="M222 506h166.9a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-166.9z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
+  <path d="M222 506h147.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-147.3z" fill="#a16207"/>
+  <text x="680" y="518.2" font-size="12" font-weight="500" fill="#c9d1d9">61.5–69.5 (59.0 @ 100K)</text>
   <rect x="844.5" y="504.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
   <text x="882" y="517.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <text x="211" y="546.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Crucible v0.62 (EXL3 4–6b)</text>
-  <path d="M222 534h248.9a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-248.9z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
-  <path d="M222 534h230.475a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-230.475z" fill="#a16207"/>
-  <text x="682" y="546.2" font-size="12" font-weight="500" fill="#c9d1d9">84.9–91.6</text>
+  <!-- Gufo v0.45: 68.4 (167.2px) .. 77.3 (189.0px) -->
+  <text x="211" y="546.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Gufo v0.45 (UD-Q4_K_XL)</text>
+  <path d="M222 534h186.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-186.0z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
+  <path d="M222 534h164.2a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-164.2z" fill="#a16207"/>
+  <text x="680" y="546.2" font-size="12" font-weight="500" fill="#c9d1d9">68.4–77.3 (43.8 AR)</text>
   <rect x="844.5" y="532.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
   <text x="882" y="545.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
-  <text x="211" y="574.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Strigid v0.7 (IQ4_NL MTP)</text>
-  <path d="M222 562h432.875a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-432.875z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
-  <path d="M222 562h276.95a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-276.95z" fill="#a16207"/>
-  <text x="682" y="574.2" font-size="12" font-weight="500" fill="#c9d1d9">101.8–158.5 (73.1 AR)</text>
+  <!-- SuperRoc v0.27: 79.5 (194.3px) .. 91.9 (224.6px) -->
+  <text x="211" y="574.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">SuperRoc v0.27 (ROCmFP4)</text>
+  <path d="M222 562h221.6a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-221.6z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
+  <path d="M222 562h191.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-191.3z" fill="#a16207"/>
+  <text x="680" y="574.2" font-size="12" font-weight="500" fill="#c9d1d9">79.5–91.9</text>
   <rect x="844.5" y="560.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
   <text x="882" y="573.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
 
+  <!-- Crucible v0.63 EXL3: 84.9 (207.5px) .. 91.6 (223.9px) -->
+  <text x="211" y="602.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Crucible v0.63 (EXL3 4–6b)</text>
+  <path d="M222 590h220.9a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-220.9z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
+  <path d="M222 590h204.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-204.5z" fill="#a16207"/>
+  <text x="680" y="602.2" font-size="12" font-weight="500" fill="#c9d1d9">84.9–91.6</text>
+  <rect x="844.5" y="588.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <text x="882" y="601.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
+
+  <!-- Strigid v0.7.1: 121.3 code (296.5px) .. 174.7 edit (427.0px) -->
+  <text x="211" y="630.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Strigid v0.7.1 (IQ4_NL)</text>
+  <path d="M222 618h424.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-424.0z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
+  <path d="M222 618h293.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-293.5z" fill="#a16207"/>
+  <text x="680" y="630.2" font-size="12" font-weight="500" fill="#c9d1d9">121.3 (174.7 edit)</text>
+  <rect x="844.5" y="616.5" width="75" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <text x="882" y="629.7" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fcd34d">QUANT</text>
+
   <!-- X-axis ticks -->
-  <text x="202" y="602" text-anchor="end" font-size="11" fill="#8b949e">tok/s, higher is better</text>
-  <text x="222" y="602" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">0</text>
-  <text x="332" y="602" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">40</text>
-  <text x="442" y="602" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">80</text>
-  <text x="552" y="602" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">120</text>
-  <text x="662" y="602" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">160</text>
+  <text x="202" y="658" text-anchor="end" font-size="11" fill="#8b949e">tok/s, higher is better</text>
+  <text x="222" y="658" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">0</text>
+  <text x="332" y="658" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">45</text>
+  <text x="442" y="658" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">90</text>
+  <text x="552" y="658" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">135</text>
+  <text x="662" y="658" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">180</text>
 
   <!-- Key takeaways -->
-  <rect x="28.75" y="622.75" width="902.5" height="84.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
-  <rect x="44" y="621" width="34" height="3.5" rx="1.75" fill="#10b981"/>
-  <text x="44" y="642" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">KEY TAKEAWAYS (2026-12-28)</text>
-  <text x="44" y="662" font-size="12.5" font-weight="700" fill="#34d399">#1 Native Engine</text>
-  <text x="44" y="679" font-size="11.5" fill="#c9d1d9">3.3× faster than llama.cpp Vulkan (20.2–22.2)</text>
-  <text x="44" y="695" font-size="11.5" fill="#c9d1d9">Beats Stock Q4 on every metric, -4.2 GiB RAM</text>
-  <line x1="326.5" y1="652" x2="326.5" y2="697" stroke="#30363d"/>
-  <text x="342" y="662" font-size="12.5" font-weight="700" fill="#34d399">Native Prefill Lead</text>
-  <text x="342" y="679" font-size="11.5" fill="#c9d1d9">2,999–3,018 @ 25.6K, 2,792 @ 100K</text>
-  <text x="342" y="695" font-size="11.5" fill="#c9d1d9">Tops Strigid, Gufo, SuperRoc; trails only EXL3</text>
-  <line x1="624.5" y1="652" x2="624.5" y2="697" stroke="#30363d"/>
-  <text x="640" y="662" font-size="12.5" font-weight="700" fill="#34d399">Multi-Stream C4</text>
-  <text x="640" y="679" font-size="11.5" fill="#c9d1d9">152.4–155.1 short, 138.0–144.9 @ 100K (4/4)</text>
-  <text x="640" y="695" font-size="11.5" fill="#c9d1d9">vs Stock Crucible Q4 at 148.0 and 128.0</text>
+  <rect x="28.75" y="678.75" width="902.5" height="84.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="44" y="677" width="34" height="3.5" rx="1.75" fill="#10b981"/>
+  <text x="44" y="698" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">KEY TAKEAWAYS · VERIFIED 2026-12-29</text>
+  <text x="44" y="718" font-size="12.5" font-weight="700" fill="#34d399">#1 Native Engine</text>
+  <text x="44" y="735" font-size="11.5" fill="#c9d1d9">Crushes libosmos v0.39 (+54% PP, +28% C1)</text>
+  <text x="44" y="751" font-size="11.5" fill="#c9d1d9">3.3× faster than llama.cpp Vulkan (20.2–22.2)</text>
+  <line x1="328.5" y1="708" x2="328.5" y2="753" stroke="#30363d"/>
+  <text x="344" y="718" font-size="12.5" font-weight="700" fill="#34d399">Beats Lossy Q4 Everywhere</text>
+  <text x="344" y="735" font-size="11.5" fill="#c9d1d9">73.8 @ 100K C1 (+25.1% vs Q4, +11.8% vs v1.0)</text>
+  <text x="344" y="751" font-size="11.5" fill="#c9d1d9">Tops Strigid, Gufo &amp; SuperRoc in cold prefill</text>
+  <line x1="636.5" y1="708" x2="636.5" y2="753" stroke="#30363d"/>
+  <text x="652" y="718" font-size="12.5" font-weight="700" fill="#34d399">Multi-Stream C4 &amp; Vision</text>
+  <text x="652" y="735" font-size="11.5" fill="#c9d1d9">154.0 short · 139.4 (146.0 sum, 4/4) @ 100K</text>
+  <text x="652" y="751" font-size="11.5" fill="#c9d1d9">1.17s Pixtral · 3.1s encode · 0 spills / 934</text>
 </svg>

@@ -13,6 +13,9 @@ import sys
 
 W9 = int(os.getenv("NEMOCHONK_WAVE9", "255"))
 W10 = int(os.getenv("NEMOCHONK_WAVE10", "255"))
+W11 = int(os.getenv("NEMOCHONK_WAVE11", "255"))
+W12 = int(os.getenv("NEMOCHONK_WAVE12", "255"))
+W13 = int(os.getenv("NEMOCHONK_WAVE13", "255"))
 # HIP instantiates the ten-row launch even when the host never dispatches
 # it. Audit all generated kernels. Check the fused and control bodies below.
 ROWS = {1, 2, 3, 4, 5, 6, 8, 10, 12, 16}
@@ -21,8 +24,7 @@ BY_ROWS = {"Inputs": 2, "Outputs": 1, "DenseActivated": 1, "DenseDown": 1, "Head
 OTHERS = ["NativeUpdate", "NativeShared", "NativeWideMx", "ExpertProjection", "ExpertFirstKernel", "SparseSecondKernel", "Q4BlockKernel"]
 
 
-def check_barriers(name, code):
-    """The LUT load and dense activation can synchronize, the strand loop cannot."""
+def control_flow(code):
     # A conditional branch has two successors. Follow both, including assembler
     # fallthrough between blocks and cold paths laid out after the main loop.
     labels = {m[1]: m.start() for m in re.finditer(r"^(\.LBB\d+_\d+):", code, re.M)}
@@ -31,15 +33,65 @@ def check_barriers(name, code):
     transfers = re.finditer(r"^\s*s_(?:cbranch_\w+|branch|endpgm)\b[^\n]*\n", code, re.M)
     starts = sorted({0, *labels.values(), *(m.end() for m in transfers), len(code)})
     next_pc = {}
-    barriers = set()
+    blocks = {}
     for lo, hi in zip(starts, starts[1:]):
-        block = code[lo:hi]
-        if "s_barrier" in block:
-            barriers.add(lo)
+        block = blocks[lo] = code[lo:hi]
         edges = {labels[t] for t in re.findall(r"\bs_(?:cbranch_\w+|branch)\s+(\.LBB\d+_\d+)", block)}
         if not re.search(r"\bs_(?:branch|endpgm)\b", block) and hi < len(code):
             edges.add(hi)
         next_pc[lo] = edges
+    return blocks, next_pc, labels
+
+
+def check_queue_paths(code):
+    """Check all six sites for *each* dispatch and reject any cross-path route work."""
+    blocks, edges, labels = control_flow(code)
+    assert code.count("s_barrier") == 9, "expected three attention and two sets of three route sites"
+    assert re.search(r"s_cmp_lg_u32 s\d+, 64\s+s_cbranch_scc0 ", blocks[0]) and len(edges[0]) == 2
+    # ROCm 10.2 predicates the flat queue after a common exit from attention.
+    # Recognize its flag by data flow. It must start at zero and the only
+    # nonzero definition must be exclusive to the 64-split dispatch.
+    flag, guard, exit_pc = None, None, None
+    for pc, block in blocks.items():
+        m = re.search(r"s_and_b32 vcc_lo, exec_lo, (s\d+)\s+s_cbranch_vccz (\.LBB\d+_\d+)", block)
+        if m and "s_endpgm" in blocks[labels[m[2]]]:
+            assert flag is None
+            flag, guard, exit_pc = m[1], pc, labels[m[2]]
+    assert flag and f"s_mov_b32 {flag}, 0" in blocks[0] and exit_pc in edges[guard], "flat queue guard"
+    uses = [line.strip() for line in code.splitlines() if re.search(rf"\b{flag}\b", line)]
+    assert sorted(uses) == sorted([f"s_mov_b32 {flag}, 0"] * 2 + [f"s_mov_b32 {flag}, -1",
+                                                               f"s_and_b32 vcc_lo, exec_lo, {flag}"])
+    assert all(not int(lo) <= int(flag[1:]) <= int(hi) for lo, hi in re.findall(r"s\[(\d+):(\d+)\]", code))
+    [enable] = [pc for pc, b in blocks.items() if f"s_mov_b32 {flag}, -1" in b]
+
+    def reachable(start, flat):
+        seen, todo = set(), [start]
+        while todo:
+            pc = todo.pop()
+            if pc in seen:
+                continue
+            seen.add(pc)
+            # With no reachable definition of -1, exec & 0 always takes vccz.
+            todo.extend([exit_pc] if pc == guard and not flat else edges[pc])
+        assert (enable in seen) == flat and guard in seen and exit_pc in seen
+        body = "".join(blocks[pc] for pc in sorted(seen))
+        assert body.count("s_barrier") == 6, "attention or queue barrier count changed"
+        assert body.count("global_load_b32") == 3 and body.count("global_store_b32") == 2
+        return seen
+
+    short, full = sorted(edges[0])
+    assert full == labels[re.search(r"s_cbranch_scc0 (\.LBB\d+_\d+)", blocks[0])[1]]
+    a, b = reachable(short, False), reachable(full, True)
+    for region in (a & b, a - b, b - a):
+        body = "".join(blocks[pc] for pc in sorted(region))
+        assert body.count("s_barrier") == 3 and body.count("global_store_b32") == 1
+    assert sum(blocks[pc].count("s_barrier") for pc in a | b) == code.count("s_barrier")
+
+
+def check_barriers(name, code):
+    """The LUT load and dense activation can synchronize, the strand loop cannot."""
+    blocks, next_pc, _ = control_flow(code)
+    barriers = {pc for pc, block in blocks.items() if "s_barrier" in block}
     assert barriers, f"{name} has no table staging barrier"
     for start in barriers:
         seen, todo = set(), [*next_pc[start]]
@@ -72,6 +124,7 @@ def main(*paths):
 
     for name, (_, code, meta) in zip(names, found):
         assert meta["private_segment_fixed_size"] == "0" and "Folded Spill" not in code, f"{name} spills registers"
+        assert meta["uses_dynamic_stack"] == "0", f"{name} requires dynamic stack"
         assert "scratch_load" not in code and "scratch_store" not in code, f"{name} accesses private scratch"
     for kernel in ("RankProposal", "AdvanceProposal", "PublishRows", "select_window_merge", "GroupedDecodeKernel",
                    "CachedIndexScores", "RegisterMerge"):
@@ -104,11 +157,58 @@ def main(*paths):
     w7 = int(os.getenv("NEMOCHONK_WAVE7", "239"))
     w8 = int(os.getenv("NEMOCHONK_WAVE8", "255"))
 
+    if (w7, w8, W9, W10, W11) == (239, 255, 255, 255, 255):
+        assert len(found) == 934, "unexpected Wave 13 release kernel inventory"
+
     def matching(part):
         hits = [(code, int(meta["group_segment_fixed_size"]))
                 for name, (_, code, meta) in zip(names, found) if part in name]
         assert hits, part
         return hits
+
+    def shape(part):
+        [(code, meta)] = [(code, meta) for name, (_, code, meta) in zip(names, found) if part in name]
+        return code, int(meta["next_free_vgpr"]), int(meta["group_segment_fixed_size"])
+
+    if (w7, w8, W9, W10, W11, W12) == (239, 255, 255, 255, 255, 255):
+        # Do not silently substitute the eight-query-tile scorer. It can
+        # also compile without any scratch or spills.
+        score, used, lds = shape("dsa_detail::CachedIndexScores(")
+        assert (used, lds, score.count("v_wmma_f32_16x16x16_f16")) == (116, 16640, 8)
+        outputs = {}
+        for width, compact, control in ((6, 116, 169), (8, 144, 157), (10, 165, 174),
+                                        (12, 183, 189), (16, 214, 225)):
+            body, used, lds = shape(f"native_decode::Outputs<{width}>")
+            assert used <= (compact if W13 & 1 else control), (width, used)
+            assert lds == (12288 if width == 10 else 8192) and body.count("s_barrier") == 2
+            outputs[width] = used
+        print("TEST OK four query tiles, 116 VGPRs, 16640 B LDS. Outputs VGPRs", outputs)
+        for blocks, limit in ((16, 103), (32, 198)):
+            body, used, lds = shape(f"native_select::detail::SelectRow<{blocks}>")
+            assert used <= limit and body.count("global_load_b128") == blocks, (blocks, used)
+            assert lds == 1064 + (32 * blocks if W13 & 64 else 0)
+            assert body.count("s_barrier") == (9 if W13 & 64 else 7)
+            print(f"TEST OK SelectRow<{blocks}> {used} VGPRs, {lds} B LDS")
+        init, _, _ = shape("dsa_detail::select_mwg_init(")
+        assert init.count("global_store_b128") == (2 if W13 & 2 else 0)
+        for stage in range(3):
+            passes = matching(f"dsa_detail::select_mwg_radix<{stage},")
+            assert len(passes) == 2
+            for body, lds in passes:
+                bins = 1024 if stage == 2 else 2048
+                assert lds == 4 * bins + 36
+                hist = bins // 1024 if W13 & 32 else 0
+                assert body.count("global_load_b128") == hist + int(bool(W13 & 2))
+                if W13 & 32:
+                    assert body.count("s_barrier") == 6
+        scatter = matching("dsa_detail::select_mwg_scatter<")
+        assert len(scatter) == 2
+        for body, lds in scatter:
+            assert lds == 36 and body.count("s_barrier") == 6
+            assert body.count("global_load_b128") == int(bool(W13 & 2))
+        runs, _, _ = shape("gpu::IndexRuns, false>")
+        assert len(re.findall(r"\bs_load_b32\b", runs)) == (2 if W13 & 128 else 3)
+        print("TEST OK split top-k initialization, six histogram and two scatter bodies, ragged position loads")
 
     for bit, symbol, size, barriers in (
             (4, "native_decode::ExpandGdp<true>", 24576, 1),
@@ -122,14 +222,46 @@ def main(*paths):
                     # LDS or barrier is needed to publish its compensation.
                     assert code.count("v_max3_f32") == (20 if W9 & 32 else 28), symbol
                     assert code.count("v_wmma_f32_16x16x16_f16") == 32, symbol
+                    if W9 == W10 == 255:
+                        assert code.count("global_load_b128") == (36 if W11 & 32 else 52), symbol
                 if bit == 16:
                     assert "global_load_b128" in code, symbol
-    if w8 & 32:
-        [(paired, lds)] = matching("gpu::IndexRuns, false>")
-        assert lds == 0 and paired.count("buffer_load_b128") == 2 and "v_mad_i64_i32" in paired
-    # The C1 kernel is emitted even when its host launch is disabled.
-    [(paired, lds)] = matching("gpu::IndexPairs, false>")
-    assert lds == 0 and paired.count("buffer_load_b128") == 2 and "v_mad_i64_i32" in paired
+    # W8 gates ragged instantiation. The C1 kernel is always emitted.
+    for scan, size, limit in (("IndexRuns", 8256, 73), ("IndexPairs", 16512, 193)):
+        if scan == "IndexRuns" and not w8 & 32:
+            continue
+        part = f"gpu::{scan}, false>"
+        [(code, lds)] = matching(part)
+        assert lds == (size if W12 & 1 else 0), (scan, lds)
+        assert code.count("buffer_load_b128") == 2 and "v_mad_i64_i32" in code, scan
+        if W12 & 1:
+            [used] = [int(meta["next_free_vgpr"]) for name, (_, _, meta) in zip(names, found) if part in name]
+            assert used <= limit and code.count("s_barrier") == 1, (scan, used)
+            assert code.count("ds_load_b128") >= 16, scan
+            assert code.count("v_cvt_i32_f32") == 32 and code.count("v_mad_i64_i32") == 64, scan
+            # LDS can raise the allocation directive above the last register operand.
+            regs = [int(x) for x in re.findall(r"\bv(\d+)\b", code)]
+            regs += [int(x) for x in re.findall(r"\bv\[\d+:(\d+)\]", code)]
+            last = max(regs)
+            assert last < used and last < (73 if scan == "IndexRuns" else 69)
+            print(f"TEST OK {scan} next_free_vgpr={used}, last v{last}, {lds} B LDS, one barrier, shared key conversion")
+        elif (w7, w8, W9, W10) == (239, 255, 255, 255):
+            assert code.count("v_cvt_i32_f32") == (144 if W11 & 4 else 160), scan
+            assert code.count("v_mad_i64_i32") == 128, scan
+    if W11 & 64:
+        queues = [(name, code, meta) for name, (_, code, meta) in zip(names, found)
+                  if "dsa_detail::mqa<" in name and "gpu::AttentionQueue>" in name]
+        assert len(queues) == 2, "missing C1 or batched attention queue"
+        assert sum("DsaBatch" in name for name, _, _ in queues) == 1
+        for name, code, meta in queues:
+            assert int(meta["group_segment_fixed_size"]) == 17440
+            assert int(meta["next_free_vgpr"]) <= 97
+            if W12 & 64 and "DsaBatch" in name:
+                check_queue_paths(code)
+                print("TEST OK C1 short and flat grids each reach 6 barrier sites, 3 shared and 3 exclusive")
+            else:
+                assert code.count("s_barrier") == 6
+        print("TEST OK C1 and batched attention route queues share the original LDS and VGPR budget")
     if W10 & 4:
         [(queue, lds)] = matching("linear::GroupKernel<true, 16>")
         assert queue.count("global_load_b32") == queue.count("global_store_b32") == 1
@@ -163,7 +295,7 @@ def main(*paths):
     for kernel in ("gpu::StageTarget(", "gpu::StageDraft("):
         [(code, lds)] = matching(kernel)
         assert lds == 0 and "s_barrier" not in code
-    print(f"TEST OK panel, gather, expert and decode shapes for masks {w7}/{w8}/{W9}/{W10}")
+    print(f"TEST OK panel, gather, expert and decode shapes for masks {w7}/{w8}/{W9}/{W10}/{W11}/{W12}/{W13}")
 
     rows, others = {name: [] for name in BY_ROWS}, set()
     for name, (_, code, meta) in zip(names, found):

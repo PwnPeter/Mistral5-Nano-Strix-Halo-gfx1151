@@ -28,14 +28,33 @@ void CheckPipeline() {
   });
   tmp.reset();
   file.reset();
+  auto ahead=source.ReadAhead(0,5);
+  Require(ahead.valid()==wave13::vision_ahead && !source.ReadAhead(2,2).valid(),"vision advice dispatch");
   gpu::vision_detail::LayerPipeline pipeline;
   Require(pipeline.Init(),"coherent mapping unavailable in emulation");
   auto warm = pipeline.Prime(source,0);
+  constexpr bool alternate = wave9::vision_pipeline;
+  const int count = pipeline.WarmSlots();
+  Require(count==(alternate ? (wave11::prime_both ? 2 : 1) : 0),"incorrect cold prime count");
+  std::future<gpu::vision_detail::LayerPipeline::Pair> second;
+  if (count==2) second=pipeline.Prime(source,1);
   const auto ready = warm.get();
-  constexpr bool alternate = wave9::vision_pipeline && !wave10::reuse_vision;
+  if (ahead.valid()) {
+    // The two tiny norms per layer leave holes in the synthetic file.
+    // Count only declared slices, even when the path no longer exists.
+    Require(ahead.get()==5ULL*(7*extent+2)*2,"unexpected vision read-ahead range");
+    std::puts("PASS descriptor-only read-ahead for 45 vision slices with holes");
+  }
+  const auto other = second.valid() ? second.get() : gpu::vision_detail::LayerPipeline::Pair{};
+  if (count==2) {
+    Require(*other[0].wq==0x700b && *other[1].w3==0x7011 &&
+            *ready[0].wq==0x7002 && *ready[1].w3==0x7008,"concurrent primes aliased");
+    Require(reinterpret_cast<uintptr_t>(other[0].wq)-reinterpret_cast<uintptr_t>(ready[0].wq)
+            ==VisionStream::kLayerBytes,"unexpected mapped stride");
+  }
   const uint16_t *last = nullptr, *previous = nullptr;
   for (int l=0;l<5;++l) {
-    const auto a = !l ? ready[0] : pipeline.Read(source,l,false);
+    const auto a = !l ? ready[0] : l==1 && count==2 ? other[0] : pipeline.Read(source,l,false);
     const int base=0x7000+9*l;
     Require(!a.ffn_norm && !a.w1 && *a.attention_norm==base && *a.wq==base+2 &&
             *a.wk==base+3 && *a.wv==base+4 && a.wo[extent-1]==base+5,"attention phase order");
@@ -43,7 +62,7 @@ void CheckPipeline() {
     if (previous) Require((a.wq!=previous)==alternate,"incorrect phase slot alternation");
     previous=a.wq;
     pipeline.Retire(l,false);
-    const auto b = !l ? ready[1] : pipeline.Read(source,l,true);
+    const auto b = !l ? ready[1] : l==1 && count==2 ? other[1] : pipeline.Read(source,l,true);
     Require(!b.attention_norm && !b.wo && *b.ffn_norm==base+1 && *b.w1==base+6 &&
             *b.w2==base+7 && b.w3[extent-1]==base+8 && *a.wq==base+2,"MLP phase order");
     if (alternate && last) Require(*last==base-1,"MLP clobbered the preceding slot");
@@ -60,6 +79,37 @@ void CheckPipeline() {
   const auto next = pipeline.Prime(source,0).get();
   Require(next[0].wq==ready[0].wq && *next[0].wq==0x7002 &&
           next[1].w3==ready[1].w3 && *next[1].w3==0x7008,"vision mapping changed across images");
+  if (count==2) {
+    const auto again=pipeline.Prime(source,1).get();
+    Require(again[0].wq==other[0].wq && again[1].w3==other[1].w3 &&
+            *again[1].w3==0x7011 && *next[1].w3==0x7008,"second lease lost a slot");
+  }
+  // Force the actual HIP error path, independently of compile-time masks.
+  // A single mapped layer must never prime two readers into the same bytes.
+  hipemu::host_allocation_limit=VisionStream::kLayerBytes;
+  {
+    gpu::vision_detail::LayerPipeline one;
+    Require(one.Init() && one.WarmSlots()==int(alternate),"single-slot mapping fallback");
+    const auto a=one.Prime(source,0).get();
+    one.Retire(0,false);
+    one.Retire(0,true);
+    const auto b=one.Read(source,1,false);
+    Require(a[0].wq==b.wq && *b.wq==0x700b && *a[1].w3==0x7008,"single-slot region ownership");
+    const auto f=one.Read(source,1,true);
+    Require(a[1].w3==f.w3 && *f.w3==0x7011,"single-slot feed-forward region");
+  }
+  hipemu::host_allocation_limit=0;
+  {
+    gpu::vision_detail::LayerPipeline none;
+    Require(!none.Init() && !none.WarmSlots(),"failed mapping still reported readers");
+    std::vector<uint8_t> layer(9*extent*2),staging;
+    const auto copy=source.Load(2,layer,staging);
+    Require(*copy.attention_norm==0x7012 && *copy.wq==0x7014 &&
+            copy.w3[extent-1]==0x701a,"blocking fallback lost vision data");
+  }
+  hipemu::host_allocation_limit=size_t(-1);
+  std::puts("PASS forced one-slot and blocking vision fallbacks");
+  std::printf("PASS mapped cold primes %d, layer bytes %zu\n",count,VisionStream::kLayerBytes);
   std::puts("PASS overlapped vision layer regions, live-slot guard and second image");
 }
 
@@ -82,6 +132,11 @@ int main() {
   constexpr size_t phase_bytes = sizeof(Workspace::packed_streams);
   constexpr size_t layer_bytes = sizeof(Workspace::x);
   static_assert(layer_bytes >= VisionStream::kLayerBytes);
+  static_assert(!gpu::kCompactWork || sizeof(Workspace) <= 2440290944ULL);
+  static_assert(!gpu::kCompactWork || (main_bytes == (240u<<20) &&
+                sizeof(Workspace::expert_mid) == (768u<<20) &&
+                offsetof(Workspace,iq) == offsetof(Workspace,mixture)));
+  static_assert(!gpu::kCompactWork || gpu::kExpertPanelRows * 2 == kChunk);
   // Reserve address space without touching the pages.
   auto scratch = std::make_unique_for_overwrite<uint8_t[]>(main_bytes + phase_bytes);
   std::span<uint8_t> main(scratch.get(), main_bytes), phase(scratch.get() + main_bytes, phase_bytes);
@@ -99,6 +154,29 @@ int main() {
   Require(fits(ws.v, size_t(kVisionMaxPatches)*kVisionHidden, phase) &&
           fits(ws.mlp_up, size_t(ws.kMlpTile)*kVisionInner, phase) &&
           fits(ws.adapter_mid, size_t(kVisionMaxMergedTokens)*kWidth, phase), "phase outside scratch");
+  // The text scatter follows the adapter fetch. Exercise the exact shift
+  // used by teacher forcing and both ends of a three-stream destination.
+  constexpr size_t pixels=size_t(kVisionMaxImageSize)*kVisionMaxImageSize*3;
+  Require((ws.out==ws.x)==gpu::kCompactWork &&
+          reinterpret_cast<uint8_t*>(ws.out+size_t(kChunk)*kWidth)<=ws.rgb_u8 &&
+          reinterpret_cast<uint8_t*>(ws.buf_h+size_t(kVisionMaxPatches)*kVisionHidden)<=ws.rgb_u8 &&
+          ws.rgb_u8+pixels<=reinterpret_cast<uint8_t*>(ws.override_rows),"overlapping live vision rows");
+  ws.rgb_u8[0]=0x4c;
+  ws.rgb_u8[pixels-1]=0x7d;
+  ws.unfold[0]=22;
+  const std::array<int,4> rows{0,1,3,4};
+  std::vector<float> overrides(rows.size()*kWidth);
+  for (size_t i=0;i<overrides.size();++i) overrides[i]=float(1+i/kWidth);
+  std::vector<float> dst(5*3*kWidth,-1);
+  gpu::ScatterEmbedOverrides(dst.data()+3*kWidth,ws,rows,overrides,3,1,3);
+  HIP_OK(hipStreamSynchronize(nullptr));
+  for (size_t i=0;i<dst.size();++i) {
+    const auto row=i/(3*kWidth);
+    Require(dst[i]==(row==1 ? 2 : row==3 ? 3 : -1),"shifted override or canary changed");
+  }
+  Require(ws.rgb_u8[0]==0x4c && ws.rgb_u8[pixels-1]==0x7d && ws.unfold[0]==22,
+          "text override clobbered the RGB or phase region");
+  std::puts("PASS shifted embedding overrides, guard rows and phase boundaries");
   auto rejects = [](std::span<uint8_t> a, std::span<uint8_t> b) {
     gpu::VisionGpuWorkspace short_ws;
     try { short_ws.Init(a, b); }

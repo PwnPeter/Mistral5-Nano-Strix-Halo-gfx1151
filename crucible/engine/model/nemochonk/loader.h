@@ -7,10 +7,12 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
 #include <future>
+#include <memory>
 #include <sys/stat.h>
 #include <type_traits>
 #include <unistd.h>
@@ -50,6 +52,22 @@ class File {
       dst += got;
       n -= got;
     }
+  }
+  // Advice is optional. Do not change the descriptor's read policy or
+  // advance its offset. The checked pread remains the only source of data.
+  void Advise(uint64_t off, uint64_t n) const noexcept {
+#ifdef POSIX_FADV_WILLNEED
+    if (off > size || n > size-off) return;
+    while (n) {
+      const auto bytes=std::min<uint64_t>(n,1u<<20);
+      if (posix_fadvise(fd_,off,bytes,POSIX_FADV_WILLNEED)) return;
+      off+=bytes;
+      n-=bytes;
+    }
+#else
+    (void)off;
+    (void)n;
+#endif
   }
   std::string Header() const {
     static_assert(std::endian::native == std::endian::little);
@@ -146,13 +164,42 @@ inline std::vector<Entry> ParseNemoHeader(std::string_view text, const Layout& s
 }
 
 // Copy is synchronous, in file order, on this thread. Reads of up to one chunk run ahead of it on other threads, because
-// one reader cannot keep an NVMe drive busy. Only one shard is open.
+// one reader cannot keep an NVMe drive busy. A validated file set keeps
+// the same underlying files bound through encoding, upload and vision.
+using ShardFiles = std::array<std::shared_ptr<File>,4>;
 inline constexpr size_t kReadAhead = 4;
+// The large vocabulary projection otherwise holds up every small
+// encoding behind it. Only independent, keyed matrices may retire out of
+// order. Stream() below must retain its ordered overlay cursor.
+template<class Work>
+auto NextEncoding(Work& pending) {
+  using namespace std::chrono_literals;
+  for (;;) {
+    for (auto it=pending.begin();it!=pending.end();++it)
+      if (it->second.wait_for(0us)!=std::future_status::timeout) return it;
+    // Block between polls, including while a cold shard is read.
+    if (pending.front().second.wait_for(100us)!=std::future_status::timeout) return pending.begin();
+  }
+}
+
+inline void ReadStripes(const File& file,uint64_t offset,void* dst,size_t bytes) {
+  Require(offset<=file.size && bytes<=file.size-offset,"truncated striped tensor");
+  std::array<std::future<void>,kReadAhead-1> tasks;
+  auto part=[&](size_t i) {
+    const auto start=i*(bytes/kReadAhead);
+    const auto end=i+1==kReadAhead ? bytes : start+bytes/kReadAhead;
+    file.Read(offset+start,static_cast<uint8_t*>(dst)+start,end-start);
+  };
+  for (size_t i=1;i<kReadAhead;++i) tasks[i-1]=std::async(std::launch::async,part,i);
+  part(0);
+  for (auto& task:tasks) task.get();
+}
+
 // An optional reader transform may replace a piece in place. Zero means
 // unchanged. The byte count travels with the piece, never the buffer slot.
 template<class Staging = std::vector<uint8_t>, class Copy, class Prepare = std::nullptr_t>
 void Stream(const std::string& root, const Layout& schema, const Index& index, Copy copy,
-            size_t chunk = kStage, Prepare prepare = nullptr) {
+            size_t chunk = kStage, Prepare prepare = nullptr, const ShardFiles* shards = nullptr) {
   Require(chunk && chunk <= kStage, "invalid staging size");
   constexpr bool transform = !std::is_same_v<Prepare,std::nullptr_t>;
   struct Piece { const Entry* entry; uint64_t start, bytes, ready = 0; };
@@ -161,7 +208,9 @@ void Stream(const std::string& root, const Layout& schema, const Index& index, C
   for (auto& s : staging) s.resize(chunk);
   size_t count = 0;
   for (int i = 0; i < 4; ++i) {
-    File file(root + "/" + Shard(i));
+    auto handle = shards ? shards->at(i) : std::make_shared<File>(root + "/" + Shard(i));
+    Require(bool(handle),"missing open shard");
+    const auto& file=*handle;
     auto header = file.Header();
     const uint64_t base = 8 + header.size();
     const auto entries = ParseNemoHeader(header, schema, file.size-base);

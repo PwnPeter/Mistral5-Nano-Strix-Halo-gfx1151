@@ -111,6 +111,22 @@ double TimeKernelMs(F&& fn, int warmup = 4, int iters = 16) {
   return samples[samples.size() / 2];
 }
 
+void CheckWrapperExpansion() {
+  constexpr size_t offset = 768 * 3072, count = (768 + 512) * 3072;
+  crucible::nemochonk::LosslessMatrix down, gate;
+  down.Load(huffman_fixture::Weights(768, 3072, true));
+  gate.Load(huffman_fixture::Weights(512, 3072, false));
+  Buffer<uint16_t> ref(count), out(count + 128);
+  NK_CHECK(np::ExpandHuffman<3072>(down.view, ref.ptr));
+  NK_CHECK(np::ExpandHuffman<3072>(gate.view, ref.ptr + offset));
+  Poison(out);
+  if (np::ExpandWrapper(gate.view, down.view, out.ptr) != hipErrorInvalidValue)
+    throw std::runtime_error("reversed MoE wrapper shapes accepted");
+  NK_CHECK(np::ExpandWrapper(down.view, gate.view, out.ptr));
+  CheckBitwiseWithCanary(out, ref.Get(), count, "ExpandWrapper");
+  std::printf("PASS joint down/gate expansion, raw and compressed, bitwise with guard\n");
+}
+
 template <unsigned K>
 void CheckHuffmanBf16Producer() {
   constexpr int kMaxRows = 513, n = 3072;
@@ -679,6 +695,7 @@ void RunBench8192() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  CheckWrapperExpansion();
   const bool bench = (argc == 2 && std::strcmp(argv[1], "--bench") == 0);
   if (argc == 2 && std::strcmp(argv[1], "--tails") == 0) {
     CheckAllWideFusions(true);

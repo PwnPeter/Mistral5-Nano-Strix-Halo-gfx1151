@@ -24,14 +24,20 @@ class C4Budget {
 // race. The block maxima are a proxy, not a calibrated target posterior.
 // Require the whole prefix to clear the floor, even on a hot stream.
 inline float C4Bar(float rate) {
-  if (!(rate>=0 && rate<=1)) rate=.75f;
-  return kNativeBar*std::clamp(1.f+2.f*(.75f-rate),.6f,1.3f);
+  return kNativeBar*SlotDraftBar(rate);
 }
 // Only discount a lane when both its smoothed share and the last ten
 // outcomes support it. A new lane or a probe has a neutral rate of 50.
 // The absolute second/third lead floors below still guard the full chain.
-inline float C4LaneBar(const DecodeRow& r) {
-  const float bar=C4Bar(r.c4_ema);
+inline float C4LaneBar(const DecodeRow& r,int step=0) {
+  // A second-token miss should not price the next first token as a miss.
+  // Limit the correction to one EMA step. Longer prefixes still have to
+  // clear the full-window bar and the absolute weakest-link floors.
+  float rate=r.c4_ema;
+  if (wave11::slot_bar && !step && r.budgeted && r.c4_rate>=50 &&
+      rate>=0 && rate<=1 && r.first_ema>rate && r.first_ema<=1)
+    rate=std::min(r.first_ema,rate+kDraftRateStep);
+  const float bar=C4Bar(rate);
   if (!wave10::lead || !r.budgeted || !(r.c4_ema>.70f && r.c4_ema<=1.f)) return bar;
   const float recent=std::clamp((r.c4_rate-60)/30.f,0.f,1.f);
   const float warm=std::min(recent,(r.c4_ema-.70f)*5.f);
@@ -76,7 +82,7 @@ struct C4Round {
       l.live=false;
       const auto [token,lead]=steps[j];
       if (!(lead>=0) || unsigned(token)>=kVocab) continue;
-      const float bar=C4LaneBar(rows[i]);
+      const float bar=C4LaneBar(rows[i],step);
       const auto action=PlanDraft(step,lead,bar);
       l.weakest=std::min(l.weakest,lead);
       if (action==DraftAction::Discard || (step && l.weakest<(step==1 ? second : third))) continue;
@@ -94,7 +100,7 @@ struct C4Round {
       auto& l=lane[i];
       append(i,steps[l.source].token);
       --remaining;
-      l.live=step+1<rows[i].depth && l.weakest>=std::max(step ? third : second,3*C4LaneBar(rows[i]));
+      l.live=step+1<rows[i].depth && l.weakest>=std::max(step ? third : second,3*C4LaneBar(rows[i],step+1));
     }
   }
 };

@@ -53,6 +53,9 @@ void VisitWave(const h::Packed& packed, size_t r, Pair visit) {
 
 h::Packed RoundTrip(std::span<const uint16_t> input) {
   auto packed = h::Pack(input);
+  const auto control = h::Pack<!crucible::nemochonk::wave11::head_encode>(input);
+  Check(control.rows == packed.rows && control.words == packed.words && control.table == packed.table &&
+            control.escape_bits == packed.escape_bits, "128-bit lane encoding changed the stream");
   for (unsigned jobs : {3u, 16u}) {
     const auto threads = h::Pack(input, jobs);
     Check(threads.rows == packed.rows && threads.words == packed.words && threads.table == packed.table &&

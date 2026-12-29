@@ -86,7 +86,9 @@ __device__ __forceinline__ void Chain(const Source& s,const float* const (&src)[
   unsigned offset=0;
   auto load=[&](int d) {
     at[d]=columns.Next();
-    // After the last column, read the same line again. The list ends first.
+    // The ballot cursor is wave-uniform. A drained slot is never
+    // consumed, so it need not issue another load of the last line.
+    if constexpr (wave11::sparse_tail) if (at[d]<0) return;
     if (at[d]>=0) offset=w2::Offset(s.line,((s.first+(at[d]>>3))&15)*256+chain*8+(at[d]&7));
     word[d]=s.reuse ? __builtin_amdgcn_raw_buffer_load_b32(s.weights,lane*4,offset,kCacheDefault)
                     : __builtin_amdgcn_raw_buffer_load_b32(s.weights,lane*4,offset,Cache);

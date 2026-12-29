@@ -10,13 +10,14 @@ namespace crucible::nemochonk {
 // two credits. A useful second token earns two. A single accepted token holds
 // depth two, recovers from depth one and cools a three-token chain.
 struct SpecStats {
+  SpecStats() = default;
   int probes=0, hits=0, proposed=0, accepted=0;
   std::array<int,dflash::kBlockRows> widths{};
   int credit=0;
   // A short binary window responds to phase changes without giving a
   // single lucky draft a second row. Cold lanes probe every fourth turn.
   struct Recent {
-    float accepted=.75f;
+    float accepted=kDraftRateStart, first=kDraftRateStart;
     unsigned bits=0;
     int seen=0, donated=0;
     int Rate() const {
@@ -29,14 +30,15 @@ struct SpecStats {
         return;
       }
       donated=0;
-      const float share=float(std::clamp(kept-1,0,count-1))/float(count-1);
-      accepted+=.125f*(share-accepted);
+      accepted=UpdateDraftRate(accepted,count-1,kept-1);
+      first=UpdateDraftRate(first,1,int(kept>1));
       for (int j=1;j<count;++j) {
         bits=((bits<<1) | unsigned(j<kept)) & 1023u;
         seen=std::min(seen+1,10);
       }
     }
   };
+  std::array<std::array<Recent,2>,2> tail{};  // [active - 2][thinking]
   Recent c4[2]{};  // Separate thinking from answer generation.
 
   void Plan(DecodeRow& row, int active, int capacity, bool enabled) const {
@@ -47,6 +49,7 @@ struct SpecStats {
         row.c4_rate=phase.Rate();
         if constexpr (wave9::lead) {
           row.c4_ema=phase.accepted;
+          if (wave11::slot_bar && phase.seen>=5 && !phase.donated) row.first_ema=phase.first;
           if (row.c4_rate<35) row.depth=0;
           else if (phase.donated>=3) row.depth=1;
         } else row.depth=std::min(row.depth,wave8::redistribute && row.c4_rate>=80 ? 2 : 1);
@@ -57,6 +60,10 @@ struct SpecStats {
     }
     if (!enabled || capacity!=16 || active<2 || active>4 || !row.mtp || !row.lookup.empty() || row.depth<=0) return;
     row.adaptive=true;
+    if (wave11::slot_bar && active<=3) {
+      row.tail_batch=active;
+      row.tail_ema=tail[active-2][row.thinking].accepted;
+    }
     const int depth=credit>=3 ? 3 : credit<=-3 ? 1 : 2;
     row.depth=std::min(row.depth,depth);
   }
@@ -66,6 +73,8 @@ struct SpecStats {
     // terminate a chain early. No rejected row contributes credit.
     if (row.budgeted) c4[row.thinking].Observe(count,kept);
     if (row.adaptive && !row.budgeted && count>1) {
+      if (row.tail_batch==2 || row.tail_batch==3)
+        tail[row.tail_batch-2][row.thinking].Observe(count,kept);
       const int delta=kept==1 ? -2 : kept>=3 ? 2 : count==2 ? 1 : count==4 ? -1 : 0;
       credit=std::clamp(credit+delta,-5,5);
     }

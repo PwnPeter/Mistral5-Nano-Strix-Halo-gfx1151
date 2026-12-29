@@ -21,7 +21,7 @@ namespace {
 using namespace crucible::nemochonk;
 using namespace nano_kld;
 static_assert(kVocab==262144 && kernels::kDsaTopK==kBoundary);
-static_assert(kReplayRows<=gpu::kMaxVerify && kReplayRows<=Workspace::kLogitRows);
+static_assert(kReplayRows<=gpu::kMaxVerify && kReplayRows<=Workspace::kTargetLogitRows);
 static_assert(sizeof(int)==4 && std::endian::native==std::endian::little);
 
 struct Corpus {

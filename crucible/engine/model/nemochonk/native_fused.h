@@ -33,12 +33,12 @@ __global__ void __launch_bounds__(k::linear::kNemoThreads) NativeUpdate(ExpertGr
 
 // A layer without experts, or with their routes in another grid, has a null ExpertGrid.
 template<int K>
-inline void ProjectNativeUpdate(const ExpertGrid* e,nd::Strands p,int rows) {
+inline void ProjectNativeUpdate(const ExpertGrid* e,nd::Strands p,int rows,bool grouped=false) {
   Require(p.w.k==K && p.w.mx==(K==4096),"unexpected update projection");
   HIP_OK(nd::DecodeWidth(rows,[&]<int R>() {
     constexpr int threads=k::linear::kNemoThreads, columns=kInner/(k::linear::kWaves*2);
     if (e) {
-      if constexpr (R>1)
+      if (R>1 && !grouped)
         HIP_OK(k::GroupRoutes<true>(e->ids,rows*kTop,e->scratch->tiles,e->scratch->perm,e->scratch->ordinal,nullptr));
       const int groups=ExpertRows<R>(rows), blocks=kShareUpdate<R> ? nd::Blocks<K,k::linear::kWaves>(p.w) : 0;
       NativeUpdate<R,K><<<dim3(columns,groups+WideGroups<R>(rows)+(blocks+columns-1)/columns),threads>>>(*e,p,rows,groups);

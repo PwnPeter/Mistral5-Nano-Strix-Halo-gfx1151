@@ -20,6 +20,14 @@ sys.path.insert(0, str(ROOT / "tests/live"))
 import bench
 
 BASE = "ghcr.io/jaedync/crucible-strix-halo@sha256:119946e46ce0dce7ed2844d7228cf4fa955cc0c1abccb931be9e808277d1641c"
+BASE_ID = "47eae9b0a011d8fa6b3b8a048a0c55acecc24bc64f8a4ea3090129529626aab6"
+BUILDERS = {
+    "rocm": ("341db6a21b6cd71501e723eccbd851783df318fc37a49423d1b10eedaccbf774",
+             "eab5bc6ead17dbd7e0c1202d288a7f6bdcf462d645e865b0c887f66f330a1255"),
+    "cargo": ("11e748c2aaa7ce0a48c33510f3a31f80538353d625dc489aac7883f3427b4184",
+              "6a4c6f5d0a59d7d17863d5ac40982c0fc554275fc9d9886e65bb2714346bd4b9"),
+}
+REPO = "localhost/mistral5-nano-astra"
 CMAKE = (ROOT / "crucible/CMakeLists.txt").read_text()
 VERIFY = (ROOT / "VERIFY_FEDORA.md").read_text()
 DOCUMENTS = {p.name: p.read_text() for p in ROOT.glob("*.md") if p.name.isupper() or p.stem.isupper()}
@@ -43,11 +51,11 @@ class Container(unittest.TestCase):
         for command in self.of("RUN"):
             self.assertEqual(syntax(command, "sh"), "", command)
 
-    def test_wave10_image_labels(self):
+    def test_wave13_image_labels(self):
         titles = [re.search(r'org.opencontainers.image.title="([^"]+)"', v)[1] for v in self.of("LABEL")]
-        self.assertEqual(titles, ["mistral5-nano-astra-wave10-tests", "mistral5-nano-astra-wave10"])
+        self.assertEqual(titles, ["mistral5-nano-astra-wave13-tests", "mistral5-nano-astra-wave13"])
         header = (ROOT / "crucible/engine/model/nemochonk/kernels/wave7.h").read_text()
-        for wave, mask in ((7, 239), (8, 255), (9, 255), (10, 255)):
+        for wave, mask in ((7, 239), (8, 255), (9, 255), (10, 255), (11, 255), (12, 255), (13, 255)):
             name = f"NEMOCHONK_WAVE{wave}"
             self.assertIn(f"{name}={mask}", self.of("ARG"))
             self.assertIn(f"#define {name} {mask}\n", header)
@@ -56,11 +64,30 @@ class Container(unittest.TestCase):
             for label in self.of("LABEL"):
                 self.assertIn(f'io.crucible.nemochonk.wave{wave}="${{{name}}}"', label)
 
+    def test_release_revision_and_cap(self):
+        for label in self.of("LABEL"):
+            self.assertIn('org.opencontainers.image.revision="${SOURCE_ID}"', label)
+        [cargo] = [c for c in self.of("RUN") if "cargo build" in c]
+        self.assertIn('CRUCIBLE_GIT_SHA="${SOURCE_ID}"', cargo)
+        limits = [arg for arg in self.of("ARG") if arg.startswith("BUILD_JOBS=")]
+        self.assertEqual(limits, ["BUILD_JOBS=4"] * 3)
+
     def test_images_are_pinned(self):
         self.assertIn(f"BASE_IMAGE={BASE}", self.of("ARG"))
-        self.assertIn("RUST_IMAGE=docker.io/library/rust@sha256:8514999d4786ef12efe89239e86b3d0a021b94b9d35108c8efe6c79ca7dc1a65", self.of("ARG"))
+        for name, var in (("rocm", "ROCM_IMAGE"), ("cargo", "RUST_IMAGE")):
+            self.assertIn(f"{var}={REPO}-{name}@sha256:{BUILDERS[name][1]}", self.of("ARG"))
+        self.assertIn("docker.io/library/rust@sha256:8514999d4786ef12efe89239e86b3d0a021b94b9d35108c8efe6c79ca7dc1a65",
+                      (ROOT / "Dockerfile").read_text())
         stages = [value.split(" AS ") for value in self.of("FROM")]
-        self.assertEqual([s[0] for s in stages], ["${BASE_IMAGE}", "engine-build", "${RUST_IMAGE}", "${BASE_IMAGE}"])
+        self.assertEqual([s[0] for s in stages], ["${ROCM_IMAGE}", "engine-build", "${RUST_IMAGE}", "${BASE_IMAGE}"])
+        self.assertNotIn("apt-get", " ".join(self.of("RUN")))
+        [cargo] = [c for c in self.of("RUN") if "cargo build" in c]
+        self.assertIn('cargo build --offline -j "${BUILD_JOBS}"', cargo)
+        self.assertIn("--locked", cargo)
+        self.assertIn("rm -rf /src", self.of("RUN"))
+        for command in self.of("RUN"):
+            if "ninja " in command:
+                self.assertIn('-j "${BUILD_JOBS}"', command)
 
     def test_it_replaces_two_files_of_the_base_image(self):
         final = self.steps[max(i for i, s in enumerate(self.steps) if s[0] == "FROM"):]
@@ -90,49 +117,119 @@ class Container(unittest.TestCase):
         self.assertNotRegex(" ".join(" ".join(s) for s in self.steps), "CRUCIBLE_NEMO_TRUNK|stock")
         self.assertIn("ENTRYPOINT", (ROOT / "crucible/Dockerfile.ghcr").read_text())
 
+    def test_pixtral_and_native_guards(self):
+        backend = (ROOT / "crucible/engine/ffi/nemochonk_backend.cc").read_text()
+        server = (ROOT / "crucible/rust/crucible-server/src/cli/nemochonk.rs").read_text()
+        weights = (ROOT / "crucible/engine/model/nemochonk/weights.h").read_text()
+        vision = (ROOT / "crucible/engine/model/nemochonk/vision_gpu.h").read_text()
+        self.assertIn("if (!cfg.vision) throw Failure(CRUCIBLE_E_CONFIG", backend)
+        self.assertIn("if !layout.vision || layout.vision_degraded", server)
+        self.assertIn("Require(trunk_opt.dir.empty() && (exact_ || (trunk_opt.native_prefill == trunk::NativePrefill::kNative", weights)
+        self.assertIn("native_prefill_ == trunk::NativePrefill::kNative)),", weights)
+        self.assertIn("kSlots = wave9::vision_pipeline ? 2 : 1;", vision)
+        self.assertIn("wave11::prime_both ? slots_ : 1", vision)
+        self.assertLess(vision.index("if constexpr (wave12::early_vision) prime();"),
+                        vision.index("Buffer::Upload(ws.rgb_u8"))
+        self.assertIn("std::min(pipeline.WarmSlots(),num_layers-VisionStream::kPrefix)", vision)
+        self.assertLess(vision.index("ws.source->ReadAhead("), vision.index("if constexpr (wave12::early_vision) prime();"))
+        self.assertIn("s->file->Advise(s->offset,s->bytes)", weights)
+
     def test_the_context_holds_only_the_source(self):
         self.assertEqual((ROOT / ".containerignore").read_text().split(), ["*", "!crucible"])
         self.assertEqual({v.split()[0] for v in self.of("COPY") if not v.startswith("--from")}, {"crucible"})
 
+    def test_wave13_preserves_c4_floors(self):
+        policy = (ROOT / "crucible/engine/model/nemochonk/c4.h").read_text()
+        self.assertIn("static constexpr float second=1.734602f, third=2.197225f;", policy)
+        self.assertIn("l.weakest=std::min(l.weakest,lead);", policy)
+        self.assertIn("step && l.weakest<(step==1 ? second : third)", policy)
+
 
 class BuildScript(unittest.TestCase):
-    def build(self, *args, root=ROOT, rootless=True, mask="239", new="255", wave9="255", wave10="255"):
+    def build(self, *args, root=ROOT, rootless=True, mask="239", new="255", wave9="255", wave10="255",
+              wave11="255", wave12="255", wave13="255", jobs="4", corrupt=None):
         """The podman commands of the script. A shell script that prints its arguments takes the place of podman."""
         with tempfile.TemporaryDirectory() as folder:
             podman = pathlib.Path(folder, "podman")
+            pins = {BASE: (BASE_ID, BASE.split("sha256:")[1])}
+            for name, (identifier, digest) in BUILDERS.items():
+                pins[identifier] = pins[f"{REPO}-{name}@sha256:{digest}"] = (identifier, digest)
+            replies = "".join(f'  {ref}) echo "{identifier} sha256:{digest if ref != corrupt else "0" * 64}" ;;\n'
+                              for ref, (identifier, digest) in pins.items())
             podman.write_text(f'#!/bin/sh\necho "$*" >> {folder}/calls\n'
-                              f'if [ "$1" = info ]; then echo {str(rootless).lower()}; fi\n')
+                              f'if [ "$1" = info ]; then echo {str(rootless).lower()}; fi\n'
+                              'if [ "$1" = image ]; then case "$5" in\n' + replies + '  *) exit 1 ;; esac; fi\n')
             podman.chmod(0o755)
             done = subprocess.run([root / "build_fedora.sh", *args], capture_output=True, text=True,
-                                  env={**os.environ, "NEMOCHONK_WAVE7": mask, "NEMOCHONK_WAVE8": new, "NEMOCHONK_WAVE9": wave9, "NEMOCHONK_WAVE10": wave10, "PATH": f"{folder}:{os.environ['PATH']}"})
+                                  env={**os.environ, "NEMOCHONK_WAVE7": mask, "NEMOCHONK_WAVE8": new,
+                                       "NEMOCHONK_WAVE9": wave9, "NEMOCHONK_WAVE10": wave10,
+                                       "NEMOCHONK_WAVE11": wave11, "NEMOCHONK_WAVE12": wave12,
+                                       "NEMOCHONK_WAVE13": wave13, "BUILD_JOBS": jobs, "TAG": "",
+                                       "PATH": f"{folder}:{os.environ['PATH']}"})
             calls = pathlib.Path(folder, "calls")
             self.printed = done.stdout.splitlines()
             return done.returncode, calls.read_text().splitlines() if calls.exists() else []
 
     def test_commands(self):
-        tag, build = "localhost/mistral5-nano-astra:wave10", r"build --build-arg SOURCE_ID=[0-9a-f]{40} --build-arg BUILD_JOBS=4 --build-arg NEMOCHONK_WAVE7=239 --build-arg NEMOCHONK_WAVE8=255 --build-arg NEMOCHONK_WAVE9=255 --build-arg NEMOCHONK_WAVE10=255 "
-        check = "info --format {{.Host.Security.Rootless}}"
-        for args, builds in {(): [f"-t {tag} ."], ("--tests",): [f"-t {tag} .", f"--target gpu-tests -t {tag}-tests ."]}.items():
+        tag = f"{REPO}:wave13"
+        build = (r"build --network=none --pull=never --layers --force-rm --jobs=1 --cpu-shares=128 "
+                 r"--build-arg SOURCE_ID=[0-9a-f]{40} --build-arg BUILD_JOBS=4 --build-arg NEMOCHONK_WAVE7=239 "
+                 r"--build-arg NEMOCHONK_WAVE8=255 --build-arg NEMOCHONK_WAVE9=255 "
+                 r"--build-arg NEMOCHONK_WAVE10=255 --build-arg NEMOCHONK_WAVE11=255 "
+                 r"--build-arg NEMOCHONK_WAVE12=255 --build-arg NEMOCHONK_WAVE13=255 ")
+        inspect = "image inspect --format {{.Id}} {{.Digest}} "
+        checks = ["info --format {{.Host.Security.Rootless}}", inspect + BASE]
+        for name, (identifier, digest) in BUILDERS.items():
+            repo = f"{REPO}-{name}"
+            checks.extend([inspect + identifier, f"tag {identifier} {repo}:sha256-{digest}", inspect + repo + "@sha256:" + digest])
+        for args in ((), ("--tests",)):
             status, calls = self.build(*args)
-            self.assertEqual((status, len(calls), calls[0]), (0, len(builds) + 1, check))
-            for call, end in zip(calls[1:], builds):
-                self.assertRegex(call, f"^{build}{re.escape(end)}$")
+            self.assertEqual((status, calls[:-2]), (0, checks))
+            self.assertRegex(calls[-2], rf"^{build}-t {re.escape(tag)} \.$")
+            self.assertRegex(calls[-1], rf"^{build}--target gpu-tests -t {re.escape(tag)}-tests \.$")
+
+    def test_engine_manifest_revision(self):
+        manifest = (ROOT / "SHA256SUMS").read_bytes().splitlines(keepends=True)
+        lines = [line for line in manifest if b"  crucible/" in line]
+        self.assertTrue(lines)
+        revision = hashlib.sha256(b"".join(lines)).hexdigest()[:40]
+        status, calls = self.build("--tests")
+        self.assertEqual(status, 0)
+        builds = [call for call in calls if call.startswith("build ")]
+        self.assertEqual(len(builds), 2)
+        for command in builds:
+            self.assertIn(f"--build-arg SOURCE_ID={revision} ", command)
+        self.assertIn(revision, DOCUMENTS["FINAL_SUMMARY.md"])
+
+    def test_offline_pins_and_job_limit(self):
+        for ref in [BASE, *[ref for name, (identifier, digest) in BUILDERS.items()
+                           for ref in (identifier, f"{REPO}-{name}@sha256:{digest}")]]:
+            status, calls = self.build(corrupt=ref)
+            self.assertEqual(status, 1)
+            self.assertFalse(any(c.startswith("build ") for c in calls))
+        for value in ("0", "", "-1", "5", "6", "7", "06", "1 2"):
+            self.assertEqual(self.build(jobs=value), (2, []))
+        for value in ("1", "2", "3", "4"):
+            status, calls = self.build(jobs=value)
+            self.assertEqual((status, len(calls)), (0, 10))
+            for call in calls[-2:]:
+                self.assertIn(f"--build-arg BUILD_JOBS={value} ", call)
 
     def test_ablation_mask(self):
         for mask in ("0", "111", "127", "191", "239", "254"):
             status, calls = self.build("--tests", mask=mask)
-            self.assertEqual((status, len(calls)), (0, 3))
-            for call in calls[1:]:
+            self.assertEqual((status, len(calls)), (0, 10))
+            for call in calls[-2:]:
                 self.assertIn(f"--build-arg NEMOCHONK_WAVE7={mask} ", call)
         for mask in ("", "-1", "025", "256", "0xff", "1 2"):
             self.assertEqual(self.build("--tests", mask=mask), (2, []))
 
-    def test_wave8_to_wave10_controls(self):
-        for wave, key in ((8, "new"), (9, "wave9"), (10, "wave10")):
+    def test_wave8_to_wave13_controls(self):
+        for wave, key in ((8, "new"), (9, "wave9"), (10, "wave10"), (11, "wave11"), (12, "wave12"), (13, "wave13")):
             for mask in ("0", "31", "63", "64", "128", "255", *(str(255 ^ (1 << bit)) for bit in range(8))):
                 status, calls = self.build("--tests", **{key: mask})
-                self.assertEqual((status, len(calls)), (0, 3))
-                for call in calls[1:]:
+                self.assertEqual((status, len(calls)), (0, 10))
+                for call in calls[-2:]:
                     self.assertIn(f"--build-arg NEMOCHONK_WAVE{wave}={mask} ", call)
             for mask in ("", "-1", "063", "256", "0x1", "1 2"):
                 self.assertEqual(self.build("--tests", **{key: mask}), (2, []))
@@ -222,24 +319,126 @@ class LinkedKernels(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 check(bundle[:-10], mask, 0)
 
+    def test_compact_outputs(self):
+        check = runpy.run_path(str(ROOT / "tests/isa/linked.py"))["verify_outputs"]
+
+        def image(regs):
+            records = []
+            for width, count in zip((6, 8, 10, 12, 16), regs):
+                name = f"_ZN8crucible9nemochonk7kernels13native_decode7OutputsILi{width}EEE".encode()
+                record = b"\xb9.group_segment_fixed_size\xcd" + struct.pack(">H", 12288 if width == 10 else 8192)
+                record += b"\xa5.name\xd9" + bytes([len(name)]) + name
+                record += b"\xab.vgpr_count" + (b"\xcc" if count >= 128 else b"") + bytes([count])
+                records.append(record + b"\xaf.wavefront_size\x20")
+            return b"".join(records)
+
+        good = image([116, 144, 165, 183, 214])
+        old = image([169, 157, 174, 189, 225])
+        self.assertEqual(check(good, 255), {6: 116, 8: 144, 10: 165, 12: 183, 16: 214})
+        check(old, 0)
+        for stale in (old, good + good, good[:-24], good.replace(b".vgpr_count", b".xxxx_count", 1),
+                      good.replace(b"\xcd\x30\x00", b"\xcd\x20\x00"), image([117, 144, 165, 183, 214])):
+            with self.assertRaises(AssertionError):
+                check(stale, 255)
+
     def test_paired_scans(self):
         check = runpy.run_path(str(ROOT / "tests/isa/linked.py"))["verify_index_scans"]
         prefix = (b"\xa5.name\xd9\x89_ZN8crucible9nemochonk7kernels10dsa_detail12index_scores"
                   b"ILi6ENS0_3gpu")
         ragged, single = (prefix + scan + b"ELb0EEE" for scan in (b"9IndexRuns", b"10IndexPairs"))
-        check(ragged + single, 255)
-        check(single, 0)
-        with self.assertRaises(AssertionError):
-            check(b"", 0)
-        for stale in (ragged, single, ragged + ragged, single + single + ragged):
+        def record(scan, size, vgprs=69):
+            encoded = b"\xcd" + struct.pack(">H", size) if size else b"\0"
+            count = (b"\xcc" if vgprs >= 128 else b"") + bytes([vgprs])
+            return (b"\xb9.group_segment_fixed_size" + encoded + scan +
+                    b"\xab.vgpr_count" + count + b"\xaf.wavefront_size\x20")
+        for mask in (0, 255):
+            runs = record(ragged, 8256 if mask else 0, 73 if mask else 170)
+            pairs = record(single, 16512 if mask else 0, 69 if mask else 166)
+            check(runs + pairs, 255, mask)
+            check(pairs, 0, mask)
             with self.assertRaises(AssertionError):
-                check(stale, 255)
+                check(b"", 0, mask)
+            for stale in (runs, pairs, runs + runs, pairs + pairs + runs, ragged + single,
+                          runs.replace(b".vgpr_count", b".xxxx_count") + pairs,
+                          runs + record(single, 16512 if mask else 0, 70 if mask else 167),
+                          record(ragged, 8256 if mask else 0, 74 if mask else 171) + pairs,
+                          record(ragged, 0 if mask else 8256) + pairs, runs + record(single, 8256)):
+                with self.assertRaises(AssertionError):
+                    check(stale, 255, mask)
+
+    def test_c1_disjoint_queue_barriers(self):
+        check = runpy.run_path(str(ROOT / "tests/isa/check.py"))["check_queue_paths"]
+        # Three common MQA sites and one independent queue on each side.
+        queue = "s_barrier\nglobal_load_b32\ns_barrier\ns_barrier\nglobal_store_b32\n"
+        body = ("s_mov_b32 s38, 0\ns_cmp_lg_u32 s29, 64\ns_cbranch_scc0 .LBB0_2\n"
+                "s_cbranch_scc0 .LBB0_4\n" + queue + "s_branch .LBB0_5\n"
+                ".LBB0_2:\ns_mov_b32 s38, 0\ns_cbranch_scc0 .LBB0_4\n"
+                "s_mov_b32 s38, -1\ns_branch .LBB0_5\n"
+                ".LBB0_4:\nglobal_load_b32\n" + queue +
+                ".LBB0_5:\ns_and_b32 vcc_lo, exec_lo, s38\ns_cbranch_vccz .LBB0_6\n" +
+                queue + ".LBB0_6:\ns_endpgm\n")
+        check(body)
+        for bad in (body.replace("s_barrier", "s_nop 0", 1),
+                    body.replace("s_barrier", "s_barrier\ns_barrier", 1),
+                    body.replace("s_branch .LBB0_5", "s_branch .LBB0_2", 1),
+                    body.replace("s_mov_b32 s38, 0", "s_mov_b32 s38, -1", 1),
+                    body.replace("global_store_b32", "global_store_b64", 1),
+                    body.replace("s_cbranch_vccz", "s_cbranch_vccnz")):
+            with self.assertRaises(AssertionError):
+                check(bad)
+
+    def test_wave12_offline_controls(self):
+        runner = (ROOT / "tests/offline_fedora.sh").read_text()
+        self.assertIn("c1-wave12|c4-wave12", runner)
+        self.assertIn("flag=NEMOCHONK_WAVE12", runner)
+        self.assertIn("filecmp.cmp(*sys.argv[1:],shallow=False)", runner)
+        self.assertIn("NEMOCHONK_WAVE12", (ROOT / "tests/emu/build.sh").read_text())
+        self.assertIn("NEMOCHONK_WAVE12", (ROOT / "tests/isa/check.py").read_text())
+        self.assertIn("read_mask(12, 255)", (ROOT / "tests/isa/linked.py").read_text())
+
+    def test_wave13_offline_controls(self):
+        runner = (ROOT / "tests/offline_fedora.sh").read_text()
+        self.assertEqual(syntax(runner), "")
+        self.assertEqual(syntax((ROOT / "tests/emu/build.sh").read_text()), "")
+        self.assertIn("c1-wave13|c4-wave13", runner)
+        self.assertRegex(runner, r"flag=NEMOCHONK_WAVE13\s+control=0")
+        for path in ("emu/build.sh", "isa/check.py"):
+            self.assertIn("NEMOCHONK_WAVE13", (ROOT / "tests" / path).read_text())
+        self.assertIn("read_mask(13, 255)", (ROOT / "tests/isa/linked.py").read_text())
+        kernels = ROOT / "crucible/engine/model/nemochonk/kernels"
+        opts = (kernels / "wave7.h").read_text().split("namespace crucible::nemochonk::wave13 {")[1]
+        flags = re.findall(r"constexpr bool (\w+) = NEMOCHONK_WAVE13 & (\d+);", opts)
+        expected = ("compact_outputs", "fast_mwg_select", "fixed_mx8", "overwrite_mx8",
+                    "vision_ahead", "radix_scan", "panel_offsets", "run_visibility")
+        self.assertEqual(flags, [(name, str(1 << i)) for i, name in enumerate(expected)])
+        self.assertIn("static_assert(tiles == 4)", (kernels / "dsa_select.h").read_text())
+
+    def test_gpu_program_inventory(self):
+        programs = runpy.run_path(str(ROOT / "tests/isa/linked.py"))["GPU_PROGRAMS"]
+        regular = re.search(r"foreach\(op IN ITEMS (linear gdp dsa [^)]+)\)", CMAKE)[1].split()
+        self.assertEqual(len(programs), 28)
+        self.assertEqual(programs, {*regular, "dflash2", "native_model", "kld_long", "rollback"})
+        for name in ("linked.py", "relocations.sh"):
+            self.assertTrue((ROOT / "tests/isa" / name).is_file())
+        self.assertEqual(syntax((ROOT / "tests/isa/relocations.sh").read_text()), "")
+
+    def test_linked_attention_queues(self):
+        check = runpy.run_path(str(ROOT / "tests/isa/linked.py"))["verify_queues"]
+        prefix = (b"\xb9.group_segment_fixed_size\xcd" + struct.pack(">H", 17440) +
+                  b"\xa5.name\xd9\x90_ZN8crucible9nemochonk7kernels10dsa_detail3mqaINS1_8DsaKvRowELb0E")
+        single, ragged = (prefix + batch + b"14AttentionQueueEEE"
+                          for batch in (b"NS1_8DsaBatchENS0_3gpu", b"NS0_3gpu13AttentionViewENS5_"))
+        check(single + ragged)
+        for stale in (single, ragged, single + single, single + ragged + single,
+                      single.replace(struct.pack(">H", 17440), b"\0\0") + ragged):
+            with self.assertRaises(AssertionError):
+                check(stale)
 
     def test_device_notes(self):
         check = runpy.run_path(str(ROOT / "tests/isa/linked.py"))["kernel_count"]
         fields = (b".private_segment_fixed_size", b".sgpr_spill_count", b".vgpr_spill_count")
-        record = b"\x84" + b"".join(bytes([0xa0 | len(f)]) + f + b"\0" for f in fields)
-        record += b"\xaf.wavefront_size\x20"
+        record = b"\x85" + b"".join(bytes([0xa0 | len(f)]) + f + b"\0" for f in fields)
+        record += b"\xaf.wavefront_size\x20\xb3.uses_dynamic_stack\xc2"
         image = b"amdgcn-amd-amdhsa--gfx1151\0\x7fELF\x02\x01\x01\x40"
 
         def note(array):
@@ -252,7 +451,8 @@ class LinkedKernels(unittest.TestCase):
         for field in fields:
             with self.assertRaises(AssertionError):
                 check(good.replace(field + b"\0", field + b"\1", 1))
-        for broken in (good + image, note(b"\x92" + record), good[:-10]):
+        for broken in (good.replace(b".uses_dynamic_stack\xc2", b".uses_dynamic_stack\xc3", 1),
+                       good.replace(b".uses_dynamic_stack", b".uses_missing_stack", 1), good + image, note(b"\x92" + record), good[:-10]):
             with self.assertRaises(AssertionError):
                 check(broken)
 
@@ -261,22 +461,37 @@ class Documents(unittest.TestCase):
     blocks = re.findall(r"```bash\n(.*?)```", VERIFY, re.S)
 
     def test_they_exist(self):
-        self.assertTrue({"ARCHITECTURE.md", "VERIFY_FEDORA.md", "FINAL_SUMMARY.md"}.issubset(set(DOCUMENTS)))
+        self.assertEqual(set(DOCUMENTS), {"ARCHITECTURE.md", "VERIFY_FEDORA.md", "FINAL_SUMMARY.md"})
+
+    def test_predecessor_manifest_is_immutable(self):
+        manifest = (ROOT / "docs/waves/SHA256SUMS").read_bytes()
+        historical = b"".join(manifest.splitlines(keepends=True)[:12])
+        # Exact Wave 6 through 11 archive, inherited from seed 3e9b47a.
+        self.assertEqual(hashlib.sha256(historical).hexdigest(),
+                         "8adaeaced08dbd46569ca98b296335463339a18c7b76b91954c71e41a161c343")
+
+        # Extend the predecessor lock through Wave 12, inherited from 19bc526.
+        previous = b"".join(manifest.splitlines(keepends=True)[:14])
+        self.assertEqual(hashlib.sha256(previous).hexdigest(),
+                         "4c0827599194c930c81a20726fe491e72057bfeed76bc878ed4568be869633af")
 
     def test_wave_archive(self):
         manifest = ROOT / "docs/waves/SHA256SUMS"
-        expected = {f"docs/waves/WAVE_{i}_{name}.md" for i in range(6, 11)
+        expected = {f"docs/waves/WAVE_{i}_{name}.md" for i in range(6, 14)
                     for name in ("ARCHITECTURE", "FINAL_SUMMARY")}
         lines = [line.split("  ") for line in manifest.read_text().splitlines()]
         self.assertEqual(sorted(path for _, path in lines), sorted(expected))
         for digest, path in lines:
             self.assertEqual(digest, hashlib.sha256((ROOT / path).read_bytes()).hexdigest(), path)
 
-    def test_wave10_snapshots(self):
+    def test_wave12_and_wave13_snapshots(self):
         for name in ("ARCHITECTURE.md", "FINAL_SUMMARY.md"):
-            path = ROOT / "docs" / "waves" / f"WAVE_10_{name}"
-            self.assertEqual(path.read_bytes(), (ROOT / name).read_bytes())
-            for phrase in ("Pourquoi", "Comment", "Transférabilité", "SM121a", "SM120a", "NEMOCHONK_WAVE7", "NEMOCHONK_WAVE8", "NEMOCHONK_WAVE9", "NEMOCHONK_WAVE10"):
+            path = ROOT / "docs" / "waves" / f"WAVE_12_{name}"
+            current = ROOT / "docs" / "waves" / f"WAVE_13_{name}"
+            self.assertEqual(current.read_bytes(), (ROOT / name).read_bytes())
+            self.assertIn("NEMOCHONK_WAVE13", DOCUMENTS[name])
+            for phrase in ("Pourquoi", "Comment", "Transférabilité", "SM121a", "SM120a", "NEMOCHONK_WAVE7", "NEMOCHONK_WAVE8", "NEMOCHONK_WAVE9", "NEMOCHONK_WAVE10", "NEMOCHONK_WAVE11", "NEMOCHONK_WAVE12"):
+                self.assertIn(phrase, path.read_text())
                 self.assertIn(phrase, DOCUMENTS[name])
 
     def test_commands_parse(self):
@@ -322,12 +537,8 @@ class Documents(unittest.TestCase):
 class Roofline(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        header_dir = ROOT / "tests/deps/model"
-        headers = sorted(header_dir.glob("header-*.gz")) if header_dir.is_dir() else []
-        if not headers:
-            raise unittest.SkipTest("Optional checkpoint header fixtures (tests/deps/model/header-*.gz) not present")
         cls.shapes = {}
-        for path in headers:
+        for path in (ROOT / "tests/deps/model").glob("header-*.gz"):
             data = gzip.decompress(path.read_bytes())
             cls.shapes |= json.loads(data[8:8 + struct.unpack("<Q", data[:8])[0]])
 

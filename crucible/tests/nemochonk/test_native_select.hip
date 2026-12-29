@@ -123,6 +123,51 @@ bool CheckSelect(int queries, int context, int first, Scores kind, bool bench = 
   return ok;
 }
 
+// Independent scalar ranking for the split decoder. Include a misaligned
+// score base, non-vector ID strides, and an odd final slice. Protect both
+// sides of the output and the minimum-size scratch allocation.
+bool CheckSplit(int context, int first, int top, int shift) {
+  constexpr int rows=5;
+  const k::DsaBatch batch{rows,context,first};
+  const auto bytes=k::dsa_detail::dsa_mwg_select_bytes(rows,context,top);
+  if (!bytes) return false;
+  std::vector<float> host(size_t(rows)*context+shift);
+  std::vector<int> expected(size_t(rows)*top+2*kPad,-77);
+  for (int r=0;r<rows;++r) {
+    auto* row=host.data()+shift+size_t(r)*context;
+    std::vector<int> order;
+    for (int i=0;i<context;++i) {
+      // Rows cover an all-tie cutoff, signed zeros, sparse survivors,
+      // last-bit differences and a tie split by strict winners.
+      switch (r) {
+        case 0: row[i]=-3.f; break;
+        case 1: row[i]=(i&1) ? -0.f : 0.f; break;
+        case 2: row[i]=i%997==0 ? float(i) : (i%2 ? NAN : -INFINITY); break;
+        case 3: row[i]=1.f+float((i*37)%509)*0x1p-23f; break;
+        default: row[i]=i%137==0 ? 2.f : (i%7==0 ? INFINITY : -1.f); break;
+      }
+      if (i<batch.visible(r) && std::isfinite(row[i])) order.push_back(i);
+    }
+    std::stable_sort(order.begin(),order.end(),[&](int a,int b) { return row[a]>row[b]; });
+    if (order.size()>size_t(top)) order.resize(top);
+    std::sort(order.begin(),order.end());
+    order.resize(top,-1);
+    std::copy(order.begin(),order.end(),expected.begin()+kPad+shift+size_t(r)*top);
+  }
+  Buffer<float> scores(host);
+  Buffer<int> ids(std::vector<int>(expected.size(),-77));
+  Buffer<uint8_t> scratch(bytes+2*kPad);
+  NK_CHECK(hipMemset(scratch.ptr,kCanary,scratch.n));
+  NK_CHECK(k::launch_dsa_select_fast(scores.ptr+shift,ids.ptr+kPad+shift,batch,rows,top,
+                                     scratch.ptr+kPad,bytes,nullptr));
+  const auto guard=scratch.Get();
+  bool ok=ids.Get()==expected;
+  for (int i=0;i<kPad;++i) ok &= guard[i]==kCanary && guard[kPad+bytes+i]==kCanary;
+  std::printf("CASE split context=%d first=%d k=%d shift=%d stable ranks and guards %s\n",
+              context,first,top,shift,ok ? "identical" : "DIFFER");
+  return ok;
+}
+
 // Alternate both carry buffers through a partial last window. Some queries
 // see none of that window. Exercise ties across the boundary and short carries.
 bool CheckStream(int context, Scores kind) {
@@ -263,6 +308,10 @@ bool CheckCausalScores(int context, int kPass=1536, int kBatch=512, bool landmar
 int main(int argc, char** argv) {
   const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
   bool ok = CheckLoadBounds();
+  ok &= CheckSplit(100003,99998,2048,0);
+  ok &= CheckSplit(100003,99998,257,1);
+  ok &= CheckSplit(16385,2045,2048,1);
+  ok &= CheckSplit(16384,-1,1,1);
   ok &= CheckCausalScores(32767,38,19);
   ok &= CheckCausalScores(100003,8,4);
   ok &= CheckCausalScores(100003,8,4,true);

@@ -69,6 +69,16 @@ void TestSize() {
   s::RoundMx8(w, scales);
   for (size_t i = 0; i < w.size(); ++i) Check(w[i] == f::Prepare(source[i], scales[i / 32]), "MXFP8 value");
   const auto mx = RoundTrip(w, 3072, true);
+  for (unsigned jobs : {1u, 2u, 4u}) {
+    Check(s::PackMx8<true,true>(source, scales, 3072, jobs)==mx,"fixed MXFP8 strand bytes");
+    Check(s::PackMx8<true,false>(source, scales, 3072, jobs)==mx,"bounded MXFP8 strand bytes");
+  }
+  for (size_t size : {scales.size()-1, scales.size()+1}) {
+    bool thrown=false;
+    try { s::PackMx8(source, std::vector<float>(size,1.f), 3072, 4); }
+    catch (const std::invalid_argument&) { thrown=true; }
+    Check(thrown,"invalid MXFP8 scale length accepted");
+  }
   const double a = bf.Bytes() * 8. / w.size(), b = mx.Bytes() * 8. / w.size();
   std::printf("PASS strand size: BF16 in %.3f bits, MXFP8 in %.3f bits\n", a, b);
   Check(a < 10.9 && b < 7, "strand size");

@@ -608,7 +608,11 @@ pub fn auto_fit_streams(
 
 /// Apply the same allocation checks to the zero-config CLI and direct server starts.
 pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<Layout, String> {
-    preflight_with_trunk_env(root, args, host, std::env::var_os("CRUCIBLE_NEMO_TRUNK").as_deref())
+    let layout = preflight_with_trunk_env(root, args, host, std::env::var_os("CRUCIBLE_NEMO_TRUNK").as_deref())?;
+    if !layout.vision || layout.vision_degraded {
+        return Err("Astra requires Pixtral vision. Enable vision and reserve enough UMA for the tower.".into());
+    }
+    Ok(layout)
 }
 
 fn preflight_with_trunk_env(

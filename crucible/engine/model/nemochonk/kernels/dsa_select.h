@@ -591,14 +591,34 @@ inline hipError_t MergePanel(const float* scores, int width, int start, int end,
 
 // --- Multi-workgroup exact radix top-k selection for small-batch long-context decode ---
 
+// Use identical split boundaries for all three histograms and for emission.
+// LoadScores also handles unaligned row starts and the final one to three scores.
+__host__ __device__ constexpr int MwgChunk(int n, int splits) {
+  const int span = (n + splits - 1) / splits;
+  return wave13::fast_mwg_select ? (span + 3) & ~3 : span;
+}
+
 __global__ void __launch_bounds__(256)
     select_mwg_init(int* __restrict__ ids, MwgQueryState* __restrict__ states, int k) {
   const int tid = threadIdx.x, r = blockIdx.x;
   int* row_ids = ids + size_t(r) * size_t(k);
-  for (int i = tid; i < k; i += 256) row_ids[i] = -1;
-  auto* words = reinterpret_cast<unsigned*>(&states[r]);
-  constexpr int nwords = int(sizeof(MwgQueryState) / sizeof(unsigned));
-  for (int i = tid; i < nwords; i += 256) words[i] = 0u;
+  if constexpr (wave13::fast_mwg_select) {
+    if ((k & 3) == 0 && (reinterpret_cast<uintptr_t>(row_ids) & 15u) == 0) {
+      const DsaU32x4 neg{~0u, ~0u, ~0u, ~0u};
+      for (int i = tid; i < (k >> 2); i += 256) __builtin_memcpy(row_ids + 4*i, &neg, 16);
+    } else {
+      for (int i = tid; i < k; i += 256) row_ids[i] = -1;
+    }
+    auto* bytes = reinterpret_cast<unsigned char*>(&states[r]);
+    constexpr int nvecs = int(sizeof(MwgQueryState) / sizeof(DsaU32x4));
+    const DsaU32x4 zero{};
+    for (int i = tid; i < nvecs; i += 256) __builtin_memcpy(bytes + 16*i, &zero, 16);
+  } else {
+    for (int i = tid; i < k; i += 256) row_ids[i] = -1;
+    auto* words = reinterpret_cast<unsigned*>(&states[r]);
+    constexpr int nwords = int(sizeof(MwgQueryState) / sizeof(unsigned));
+    for (int i = tid; i < nwords; i += 256) words[i] = 0u;
+  }
 }
 
 template <int Pass, class Batch>
@@ -628,7 +648,7 @@ __global__ void __launch_bounds__(256)
 
   const unsigned prev_pivot = (Pass == 0) ? 0u : st.pivot;
   const unsigned target_need = (Pass == 0) ? unsigned(k) : st.need;
-  const int chunk = (n + splits - 1) / splits;
+  const int chunk = MwgChunk(n, splits);
   const int lo = min(n, s * chunk);
   const int hi = min(n, lo + chunk);
 
@@ -636,10 +656,28 @@ __global__ void __launch_bounds__(256)
   __syncthreads();
 
   const float* row = scores + size_t(r) * size_t(batch.context);
-  for (int i = lo + tid; i < hi; i += 256) {
-    const unsigned key = score_key(row[i]);
-    if (key && ((key & kPrevMask) == prev_pivot)) {
-      atomicAdd(&bins[kBinMask - ((key >> kShift) & kBinMask)], 1u);
+  if constexpr (wave13::fast_mwg_select) {
+    for (int base = lo; base < hi; base += 1024) {
+      const int p = base + 4 * tid;
+      if (p < hi) {
+        const auto raw = LoadScores(row, p, hi);
+#pragma unroll
+        for (int z = 0; z < 4; ++z) {
+          if (p + z < hi) {
+            const unsigned key = score_key(__uint_as_float(raw[z]));
+            if (key && ((key & kPrevMask) == prev_pivot)) {
+              atomicAdd(&bins[kBinMask - ((key >> kShift) & kBinMask)], 1u);
+            }
+          }
+        }
+      }
+    }
+  } else {
+    for (int i = lo + tid; i < hi; i += 256) {
+      const unsigned key = score_key(row[i]);
+      if (key && ((key & kPrevMask) == prev_pivot)) {
+        atomicAdd(&bins[kBinMask - ((key >> kShift) & kBinMask)], 1u);
+      }
     }
   }
   __syncthreads();
@@ -660,6 +698,40 @@ __global__ void __launch_bounds__(256)
   __syncthreads();
   if (!is_last) return;
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+
+  if constexpr (wave13::radix_scan) {
+    // Each lane owns four or eight adjacent bins, in descending score order.
+    // Scan their totals once. Only the lane containing rank k resolves a bin.
+    constexpr int width = kBins / 256;
+    static_assert(width == 4 || width == 8);
+    unsigned counts[width], sum = 0;
+    __builtin_memcpy(counts, ghist + tid * width, sizeof(counts));
+#pragma unroll
+    for (int i = 0; i < width; ++i) sum += counts[i];
+    unsigned total;
+    const unsigned prior = exclusive(sum, tails, total);
+    if (total < target_need) {
+      if (!tid) {
+        st.pivot = st.need = 0;
+        st.early_done = 1;
+      }
+    } else if (prior < target_need && target_need <= prior + sum) {
+      unsigned rank = target_need - prior;
+#pragma unroll
+      for (int i = 0; i < width; ++i) {
+        if (rank <= counts[i]) {
+          const unsigned bin = unsigned(tid * width + i);
+          const auto cut = radix_cut(prev_pivot | ((kBinMask - bin) << kShift), counts[i], rank);
+          st.pivot = cut.pivot;
+          st.need = cut.need;
+          st.early_done = unsigned(!cut.need);
+          break;
+        }
+        rank -= counts[i];
+      }
+    }
+    return;
+  }
 
   unsigned running = 0u;
   bool found = false;
@@ -702,7 +774,7 @@ __global__ void __launch_bounds__(256)
   MwgQueryState& st = states[r];
   const unsigned pivot = st.pivot;
   const unsigned need = st.need;
-  const int chunk = (n + splits - 1) / splits;
+  const int chunk = MwgChunk(n, splits);
   const int lo = min(n, s * chunk);
   const int hi = min(n, lo + chunk);
 
@@ -710,20 +782,53 @@ __global__ void __launch_bounds__(256)
   const float* row = scores + size_t(r) * size_t(batch.context);
 
   unsigned local_gt = 0u, local_eq = 0u;
-  for (int base = lo; base < hi; base += 256) {
-    const int p = base + tid;
-    const unsigned key = p < hi ? score_key(row[p]) : 0u;
-    const unsigned is_gt = unsigned(key > pivot);
-    const unsigned is_eq = unsigned(key != 0u && key == pivot);
-    unsigned total;
-    const unsigned prior = exclusive<true>(is_gt | (is_eq << 16), tails, total);
-    const unsigned eq_rank = local_eq + (prior >> 16);
-    if (is_gt || (is_eq && eq_rank < need)) {
-      const unsigned out_pos = local_gt + (prior & 65535u) + (eq_rank < need ? eq_rank : need);
-      my_cand[out_pos] = uint32_t(p) | (is_eq ? 0x80000000u : 0u);
+  if constexpr (wave13::fast_mwg_select) {
+    for (int base = lo; base < hi; base += 1024) {
+      const int p = base + 4 * tid;
+      const auto raw = p < hi ? LoadScores(row, p, hi) : DsaU32x4{};
+      unsigned keys[4], gt_flags = 0u, eq_flags = 0u;
+#pragma unroll
+      for (int z = 0; z < 4; ++z) {
+        const unsigned key = (p + z < hi) ? score_key(__uint_as_float(raw[z])) : 0u;
+        keys[z] = key;
+        gt_flags += unsigned(key > pivot);
+        eq_flags += unsigned(key != 0u && key == pivot);
+      }
+      unsigned total;
+      const unsigned prior = exclusive<false>(gt_flags | (eq_flags << 16), tails, total);
+      unsigned cur_gt = local_gt + (prior & 65535u);
+      unsigned cur_eq = local_eq + (prior >> 16);
+#pragma unroll
+      for (int z = 0; z < 4; ++z) {
+        const unsigned key = keys[z];
+        const bool is_gt = key > pivot;
+        const bool is_eq = key != 0u && key == pivot;
+        if (is_gt || (is_eq && cur_eq < need)) {
+          const unsigned out_pos = cur_gt + (cur_eq < need ? cur_eq : need);
+          my_cand[out_pos] = uint32_t(p + z) | (is_eq ? 0x80000000u : 0u);
+        }
+        cur_gt += unsigned(is_gt);
+        cur_eq += unsigned(is_eq);
+      }
+      local_gt += total & 65535u;
+      local_eq += total >> 16;
     }
-    local_gt += total & 65535u;
-    local_eq += total >> 16;
+  } else {
+    for (int base = lo; base < hi; base += 256) {
+      const int p = base + tid;
+      const unsigned key = p < hi ? score_key(row[p]) : 0u;
+      const unsigned is_gt = unsigned(key > pivot);
+      const unsigned is_eq = unsigned(key != 0u && key == pivot);
+      unsigned total;
+      const unsigned prior = exclusive<true>(is_gt | (is_eq << 16), tails, total);
+      const unsigned eq_rank = local_eq + (prior >> 16);
+      if (is_gt || (is_eq && eq_rank < need)) {
+        const unsigned out_pos = local_gt + (prior & 65535u) + (eq_rank < need ? eq_rank : need);
+        my_cand[out_pos] = uint32_t(p) | (is_eq ? 0x80000000u : 0u);
+      }
+      local_gt += total & 65535u;
+      local_eq += total >> 16;
+    }
   }
 
   const unsigned saved_eq = local_eq < need ? local_eq : need;

@@ -76,6 +76,30 @@ __device__ __forceinline__ void Accumulate(float (&sum)[Cols][Rows],const U32x4 
   }
 }
 
+// K=768. DecodeStrip may cross the half boundary mid-codeword group.
+// Consume each four-column half in place without restarting the decoder.
+// The six-row case issues one input row at a time, wider variants issue two.
+template<int K,bool Packed,int Cols,int Rows>
+__device__ __forceinline__ void AccumulateHalf(float (&sum)[Cols][Rows],int col_base,const U32x4 (&w)[4],
+                                               __amdgpu_buffer_rsrc_t x,unsigned lane,unsigned block,int rows) {
+  constexpr int slice=(Rows==6 ? 1 : 2);
+#pragma unroll
+  for (int first=0;first<Rows;first+=slice) {
+    if (first>=rows) continue;
+    U32x4 in[slice];
+#pragma unroll
+    for (int r=0;r<slice;++r)
+      if (first+r<Rows) in[r]=Input8<K,Packed>(x,lane,block,first+r);
+#pragma unroll
+    for (int r=0;r<slice;++r)
+#pragma unroll
+      for (int c=0;c<4;++c)
+#pragma unroll
+        for (int i=0;i<4;++i)
+          if (first+r<Rows) sum[col_base+c][first+r]=Dot(in[r][i],w[c][i],sum[col_base+c][first+r]);
+  }
+}
+
 // One reduction for all widths.
 template<int Rows>
 __device__ __forceinline__ void Store(float (&sum)[Rows],float* y,int stride,bool round,unsigned lane,int rows,bool live) {
@@ -370,30 +394,39 @@ __device__ __forceinline__ void StrandBlock(const strand::View& w,const void* x,
       __builtin_memcpy(raw,next,sizeof(raw));
       if (t+1<steps) ReadStrip<Mx,cols>(data,t+1,lane,next);
     } else ReadStrip<Mx,cols>(data,t,lane,raw);
-    // Bound the live inputs on the eight-output up projection. The small projection
-    // can retain its decoded weights while four inputs at a time pass through the dots.
-    constexpr bool sliced=cols==8 && Rows>=8;
-    U32x4 in[sliced ? 1 : Rows], decoded[cols];
-    if constexpr (!sliced) {
+    // Bound the live inputs and decoded weights on the eight-output up projection.
+    constexpr bool half_sliced=wave13::compact_outputs && cols==8 && Rows>=6;
+    constexpr bool sliced=!half_sliced && cols==8 && Rows>=8;
+    if constexpr (half_sliced) {
+      static_assert(cols==8);
+      U32x4 dec[4];
+      DecodeStrip<Mx,cols>(codes,raw,[&](unsigned c,unsigned i,uint32_t pair) {
+        dec[c&3][i]=pair;
+        if ((c&3)==3 && i==3) AccumulateHalf<K,Packed>(sum,c&4,dec,inputs,lane,t,rows);
+      });
+    } else {
+      U32x4 in[sliced ? 1 : Rows], decoded[cols];
+      if constexpr (!sliced) {
 #pragma unroll
-      for (unsigned r=0;r<Rows;++r) {
-        in[r]=Input8<K,Packed>(inputs,lane,t,r);
-        if constexpr (!Packed && Rows>8) {
-          if (r%4==3) {
+        for (unsigned r=0;r<Rows;++r) {
+          in[r]=Input8<K,Packed>(inputs,lane,t,r);
+          if constexpr (!Packed && Rows>8) {
+            if (r%4==3) {
 #pragma unroll
-            for (int i=0;i<4;++i) asm volatile("" : "+v"(in[r-i]));
+              for (int i=0;i<4;++i) asm volatile("" : "+v"(in[r-i]));
+            }
           }
         }
       }
-    }
-    DecodeStrip<Mx,cols>(codes,raw,[&](unsigned c,unsigned i,uint32_t pair) {
-      if constexpr (sliced) decoded[c][i]=pair;
-      else {
+      DecodeStrip<Mx,cols>(codes,raw,[&](unsigned c,unsigned i,uint32_t pair) {
+        if constexpr (sliced) decoded[c][i]=pair;
+        else {
 #pragma unroll
-        for (int r=0;r<Rows;++r) sum[c][r]=Dot(in[r][i],pair,sum[c][r]);
-      }
-    });
-    if constexpr (sliced) Accumulate<K,Packed>(sum,decoded,inputs,lane,t,rows);
+          for (int r=0;r<Rows;++r) sum[c][r]=Dot(in[r][i],pair,sum[c][r]);
+        }
+      });
+      if constexpr (sliced) Accumulate<K,Packed>(sum,decoded,inputs,lane,t,rows);
+    }
   }
   const unsigned r=linear::FoldRow(lane);
 #pragma unroll

@@ -1,6 +1,7 @@
 // Lossless, in-memory BF16 format for the 3072-column Wave32 probe.
 #pragma once
 
+#include "wave7.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -152,6 +153,7 @@ inline unsigned LowByte(unsigned stream, unsigned slice, unsigned lane) {
   return ((slice * 2 + stream / 2) * kLanes + lane) * 16 + (stream % 2) * 8;
 }
 
+template<bool Window=wave11::head_encode>
 inline bool EncodeRow(const uint16_t* input, const std::vector<Code>& codes, uint32_t base,
                       Row& row, uint32_t* words, unsigned& used) {
   used = kCols / 4;
@@ -182,7 +184,24 @@ inline bool EncodeRow(const uint16_t* input, const std::vector<Code>& codes, uin
         bit += gap;
       }
       row.lengths[lane] |= length << (g * 8);
-      for (Code c : group) {
+      if constexpr (Window) {
+        // The entire lane fits the decoder's aligned 128-bit window.
+        // Preserve the tail of the preceding lane, then append six
+        // pairs of codes (at most 2 * (10 + 16) bits per pair).
+        const unsigned word = used + bit / 32;
+        unsigned shift = bit & 31;
+        __uint128_t window = words[word];
+        for (unsigned j = 0; j < 12; j += 2) {
+          const auto a = group[j], b = group[j + 1];
+          const uint64_t pair = a.bits | (uint64_t(b.bits) << a.length);
+          window |= __uint128_t(pair) << shift;
+          shift += a.length + b.length;
+        }
+        // A lane consumes at most four words including its alignment
+        // gap. Lane 31 thus starts no later than word 124 of 128.
+        std::memcpy(words + word, &window, sizeof(window));
+        bit += length;
+      } else for (Code c : group) {
         const unsigned word = used + bit / 32, shift = bit & 31;
         words[word] |= c.bits << shift;
         if (shift + c.length > 32) words[word + 1] |= c.bits >> (32 - shift);
@@ -206,6 +225,7 @@ void RunJobs(unsigned jobs, F&& f) {
 }
 
 // The output does not depend on jobs, the number of threads.
+template<bool Window=wave11::head_encode>
 inline Packed Pack(std::span<const uint16_t> input, unsigned jobs = 1) {
   if (input.empty() || input.size() % kCols || input.size() / kCols > kMaxRows) {
     throw std::invalid_argument("expected 1..262144 rows of 3072 BF16 values");
@@ -232,7 +252,7 @@ inline Packed Pack(std::span<const uint16_t> input, unsigned jobs = 1) {
       auto& row = out.rows[r];
       uint32_t words[kCols / 2]{};
       unsigned used;
-      if (!detail::EncodeRow(w, codes, base, row, words, used)) {
+      if (!detail::EncodeRow<Window>(w, codes, base, row, words, used)) {
         row = {};
         for (auto& start : row.start) start = base;
         std::memcpy(words, w, sizeof(words));

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "formats.h"
+#include "wave7.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -420,18 +421,42 @@ __device__ __forceinline__ float prefill_sum(float x) {
   return x+__int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x161,15,15,true));
 }
 
+using MqaTile=F32x4[2][8][2][32];  // [K/V][selected row][scale group][lane]
+template<class Queue> union MqaStorage {
+  MqaTile tile;
+  typename Queue::State routes;
+  static_assert(sizeof(typename Queue::State)<=sizeof(MqaTile));
+};
+template<> union MqaStorage<std::nullptr_t> { MqaTile tile; };
+
 // Each block covers all 16 heads. Eight waves load K, and eight load V. Each
 // wave then owns one query head. Each lane owns four columns in each 128-group.
-template <class Row, bool Prefill, class Batch=DsaBatch>
+template <class Row, bool Prefill, class Batch=DsaBatch, class Queue=std::nullptr_t>
 __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, const Row* __restrict__ cache,
                                           const int* __restrict__ ids, float* __restrict__ out,
                                           float* __restrict__ lse, Batch batch, int k, int splits,
-                                          Partial* __restrict__ partials) {
-  __shared__ F32x4 tile[2][8][2][32];  // [K/V][selected row][scale group][lane]
+                                          Partial* __restrict__ partials, Queue queue={}) {
+  __shared__ MqaStorage<Queue> storage;
+  int split=blockIdx.x, r=blockIdx.y;
+  if constexpr (!std::is_same_v<Queue,std::nullptr_t>) {
+    // One disjoint block owns the routed queue. No attention block
+    // consumes it. The next launch is the global visibility boundary.
+    // The C1 64-way partition needs a single queue block across the
+    // entire batch. Keep the two-dimensional mapping for shorter spans.
+    if (wave12::compact_queue && std::is_same_v<Batch,DsaBatch> && splits==64) {
+      if (blockIdx.x+1==gridDim.x) return queue(storage.routes);
+      split=blockIdx.x & 63;
+      r=blockIdx.x >> 6;
+    } else if (blockIdx.x==unsigned(splits)) {
+      if (!blockIdx.y) queue(storage.routes);
+      return;
+    }
+  }
+  auto& tile=storage.tile;
   __shared__ int live[8];
   const int lane = threadIdx.x & 31, head = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const int slot = head & 7, part = head >> 3;
-  const int split = blockIdx.x, r = blockIdx.y, h = r * 16 + head;
+  const int h = r * 16 + head;
   const int visible = batch.visible(r);
   const int32_t* pt = nullptr;
   void* const* kv_segs = nullptr;

@@ -284,6 +284,17 @@ void CheckDraftNorm() {
   gpu::Concat<<<dim3(kWidth/256,m),256>>>(pair.ptr,embed.ptr,hidden.ptr);
   check(kernels::PrepareInput(pair.ptr,pair.ptr,2*n,true,nullptr));
   if (pair.Get()!=packed.Get()) throw std::runtime_error("draft input norm or concatenation differs");
+  // Chunk continuation reads the predecessor before hidden[0..m-2].
+  gpu::DraftInput<<<dim3(m,2),256>>>({e.ptr,ids.ptr,nullptr,row.ptr,row.ptr+(m-1)*kWidth},
+                                     gain.ptr,gain.ptr,packed.ptr);
+  auto shifted=x;
+  std::rotate(shifted.begin(),shifted.end()-kWidth,shifted.end());
+  fixture::Buffer<float> predecessors(shifted);
+  GpuOps::Norm(hidden.ptr,predecessors.ptr,gain.ptr,nullptr,m,kWidth,true);
+  gpu::Concat<<<dim3(kWidth/256,m),256>>>(pair.ptr,embed.ptr,hidden.ptr);
+  check(kernels::PrepareInput(pair.ptr,pair.ptr,2*n,true,nullptr));
+  if (pair.Get()!=packed.Get() || row.Get()!=x)
+    throw std::runtime_error("draft teacher predecessor differs or source overwritten");
   for (bool final:{false,true}) {
     if (final) GpuOps::Add(mix.ptr,update.ptr,routed.ptr,n,true);
     GpuOps::Add(ref.ptr,row.ptr,final ? mix.ptr : update.ptr,n,false);
@@ -417,7 +428,21 @@ void CheckIndexRuns() {
   fixture::Buffer<gpu::CacheRow> device(rows);
   gpu::AttentionView view{device.ptr,context};
   gpu::IndexRuns plan{view,{}};
-  if (plan.Group(rows.data(),n)!=5) throw std::runtime_error("cross-slot index grouping");
+  if (plan.Group(rows.data(),n)!=(wave12::multi_index ? 4 : 5)) throw std::runtime_error("cross-slot index grouping");
+  if constexpr (wave12::multi_index) {
+    if (plan.runs[0]!=64 || plan.runs[1]!=3 || plan.runs[2]!=36 || plan.runs[3]!=38)
+      throw std::runtime_error("ragged index descriptor");
+    std::array<gpu::CacheRow,gpu::kBatchRows> same{};
+    for (int i=0;i<gpu::kBatchRows;++i) same[i].pos=i;
+    if (plan.Group(same.data(),gpu::kBatchRows)!=8 || plan.runs[7]!=124)
+      throw std::runtime_error("quad run tail");
+    same[2].pages=storage.ptr;
+    same[4].page_ids=ids.ptr;
+    if (plan.Group(same.data(),6)!=5) throw std::runtime_error("index run crossed a mapping");
+    gpu::IndexPairs one{};
+    for (int width=1;width<=kLookupRows;++width)
+      if (one.Group(width)!=1 || one.runs[0]!=(width-1)*32) throw std::runtime_error("single-slot run");
+  }
   fixture::Buffer<float> want(n*context),got(n*context+16);
   check(hipMemset(got.ptr,0xa5,got.n*sizeof(float)));
   dsa_detail::index_scores<6,gpu::AttentionView><<<dim3(pages,n),128>>>(queries.ptr,nullptr,want.ptr,view);
@@ -430,6 +455,29 @@ void CheckIndexRuns() {
   for (size_t i=a.size();i<b.size();++i)
     if (std::bit_cast<unsigned>(b[i])!=0xa5a5a5a5u) throw std::runtime_error("paired index overrun");
   std::puts("paired DSA 100003 context 3+1+2+2 scores bit-identical");
+}
+
+void CheckQueue(const fixture::Buffer<kernels::Tile>& tiles,const fixture::Buffer<int>& perm,
+                const fixture::Buffer<int>& ids,const fixture::Buffer<int>& ordinal,int slots) {
+  if (!wave11::attention_queue)
+    check(kernels::GroupRoutes<true>(ids.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
+  const auto grouped=tiles.Get();
+  const auto order=perm.Get(), routed=ids.Get();
+  if (unsigned(grouped.back().count)!=0xa5a5a5a5u || unsigned(order.back())!=0xa5a5a5a5u)
+    throw std::runtime_error("attention queue overrun");
+  std::vector<int> seen(slots);
+  for (int j=0;j<slots;++j) {
+    const auto tile=grouped[j];
+    if (!tile.count) continue;
+    if (tile.first<0 || tile.count<0 || tile.first>slots-tile.count || tile.span!=tile.count)
+      throw std::runtime_error("invalid attention route descriptor");
+    for (int i=0;i<tile.count;++i) {
+      const int id=order[tile.first+i];
+      if (unsigned(id)>=unsigned(slots) || seen[id]++ || routed[id]!=tile.expert)
+        throw std::runtime_error("incorrect attention route permutation");
+    }
+  }
+  if (std::count(seen.begin(),seen.end(),1)!=slots) throw std::runtime_error("missing attention route");
 }
 
 void CheckIndexedBatch(bool single=false,int m=3,int pos=16383,TreeFork fork={}) {
@@ -464,8 +512,15 @@ void CheckIndexedBatch(bool single=false,int m=3,int pos=16383,TreeFork fork={})
       gpu::PackIndexedRoute<gpu::Routing><<<2*m,kExperts>>>(source,in.ptr,in.ptr,in.ptr,
                                                           in.ptr,in.ptr,a->queries,m,route);
       check(hipGetLastError());
-      if (single) gpu::AttendIndexed(a,source.first,in.ptr,out.ptr,m,fork);
-      else gpu::AttendBatch<gpu::PrepareMx>(map,a,in.ptr,in.ptr,in.ptr,in.ptr,in.ptr,in.ptr,out.ptr,false,a->batch);
+      const int slots=m*kTop;
+      fixture::Buffer<kernels::Tile> tiles(slots+1);
+      fixture::Buffer<int> perm(slots+1),ordinal(slots);
+      check(hipMemset(tiles.ptr,0xa5,tiles.n*sizeof(kernels::Tile)));
+      check(hipMemset(perm.ptr,0xa5,perm.n*sizeof(int)));
+      const gpu::AttentionQueue queue{ids.ptr,tiles.ptr,perm.ptr,ordinal.ptr,slots};
+      if (single) gpu::AttendIndexed(a,source.first,in.ptr,out.ptr,m,fork,queue);
+      else gpu::AttendBatch<gpu::PrepareMx>(map,a,in.ptr,in.ptr,in.ptr,in.ptr,in.ptr,in.ptr,out.ptr,false,a->batch,queue);
+      CheckQueue(tiles,perm,ids,ordinal,slots);
     }
     auto bytes=cache.rows_buf_->Get();
     const auto offset=bytes.size(),pages=cache.pages_buf_->n*sizeof(kernels::DsaIndexPage);
@@ -519,6 +574,20 @@ void CheckShortAttention() {
     };
     if (cache(a)!=cache(b) || ref.Get()!=out.Get()) throw std::runtime_error("decode attention or index differs");
     if (draft) continue;
+    // A one-split C1 pass has no merge kernel. Its MQA grid must
+    // still publish every route, even with no device-side row table.
+    constexpr int slots=m*kTop;
+    std::vector<int> routes(slots);
+    for (int j=0;j<slots;++j) routes[j]=j%7;
+    fixture::Buffer<int> ids(routes),perm(slots+1),ordinal(slots);
+    fixture::Buffer<kernels::Tile> tiles(slots+1);
+    check(hipMemset(tiles.ptr,0xa5,tiles.n*sizeof(kernels::Tile)));
+    check(hipMemset(perm.ptr,0xa5,perm.n*sizeof(int)));
+    gpu::DecodeAttention<false>(scratch.ptr,{b.Row(0),nullptr},in.ptr,in.ptr,in.ptr,
+        {nullptr,in.ptr,gain.ptr,bias.ptr,128,false},out.ptr,m,m,{},{},
+        {ids.ptr,tiles.ptr,perm.ptr,ordinal.ptr,slots});
+    CheckQueue(tiles,perm,ids,ordinal,slots);
+    if (cache(a)!=cache(b) || ref.Get()!=out.Get()) throw std::runtime_error("short route queue changed attention");
     for (auto fork:{TreeFork::Legacy(0,3),TreeFork::Legacy(1,3),TreeFork::Siblings()}) {
       a.Attend(scratch.ptr,in.ptr,in.ptr,in.ptr,nullptr,ik.ptr,nullptr,ref.ptr,0,m,false,false,false,nullptr,fork);
       check(kernels::PrepareInput(ref.ptr,ref.ptr,n,true,nullptr));
@@ -568,6 +637,7 @@ int main() {
   CheckShortAttention();
   CheckIndexRuns();
   CheckIndexedBatch();
+  CheckIndexedBatch(false,4,65534);
   CheckIndexedBatch(true,1,2048);
   CheckIndexedBatch(true,3,16383,TreeFork::Legacy(0,2));
   CheckIndexedBatch(true,8,99995,TreeFork::Legacy(0,6,1));

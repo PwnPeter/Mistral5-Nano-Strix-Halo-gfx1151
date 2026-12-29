@@ -9,10 +9,14 @@ namespace crucible::nemochonk::kernels {
 namespace linear {
 // One workgroup, following the device grouping strategy in gpu_expert_groups.h.
 // The permutation can change, but each slot writes directly to its original row.
-template<bool Decode=false,int Rows=16>
-static __global__ void __launch_bounds__(512) GroupKernel(
-    const int* ids, int slots, int bound, Tile* tasks, int* perm, int* ordinal) {
-  __shared__ int count[kExperts+1], start[kExperts+1], next, groups, wide;
+struct GroupState {
+  int count[kExperts+1], start[kExperts+1], next, groups, wide;
+};
+
+template<bool Decode,int Rows>
+__device__ __forceinline__ void GroupBody(
+    const int* ids, int slots, int bound, Tile* tasks, int* perm, int* ordinal, GroupState& state) {
+  auto& [count,start,next,groups,wide]=state;
   // Decode has <=320 routes in one 512-thread block. A thread can keep
   // its id and rank through both barriers. The long-prompt scatter still
   // needs the external ordinal array for multiple routes per thread.
@@ -72,6 +76,13 @@ static __global__ void __launch_bounds__(512) GroupKernel(
     int id = unsigned(ids[i])<kExperts ? ids[i] : kExperts;
     perm[start[id]+ordinal[i]] = i;
   }
+}
+
+template<bool Decode=false,int Rows=16>
+static __global__ void __launch_bounds__(512) GroupKernel(
+    const int* ids, int slots, int bound, Tile* tasks, int* perm, int* ordinal) {
+  __shared__ GroupState state;
+  GroupBody<Decode,Rows>(ids,slots,bound,tasks,perm,ordinal,state);
 }
 
 __device__ __forceinline__ Short16 ReadBf(const float* x) {
@@ -187,6 +198,17 @@ inline bool Overlap(const T* a, size_t n, const U* b, size_t m) {
 }
 }  // namespace linear
 
+inline bool ValidRouteStorage(const int* ids,int slots,const Tile* tiles,const int* perm,const int* ordinal,int bound) {
+  using linear::Overlap;
+  if (!ids || !bound || !tiles || !perm || !ordinal) return false;
+  // The scatter reads both ids and ordinal after the first pass. Any overlap
+  // here can silently redirect a route before another thread consumes it.
+  if (Overlap(ids,slots,perm,slots) || Overlap(ids,slots,ordinal,slots) || Overlap(perm,slots,ordinal,slots) ||
+      Overlap(ids,slots,tiles,bound) || Overlap(perm,slots,tiles,bound) || Overlap(ordinal,slots,tiles,bound))
+    return false;
+  return true;
+}
+
 // Reuse the same tile plan for W1 and W2. Allocate TileBound<Rows>(slots) descriptors
 // and two int[slots] arrays. The final projection writes zeros for padding IDs.
 template<bool Decode=false,int Rows=16>
@@ -194,13 +216,7 @@ inline hipError_t GroupRoutes(const int* ids, int slots, Tile* tiles, int* perm,
                               hipStream_t stream) {
   static_assert(!Decode || Rows==16);
   const int bound = TileBound<Rows>(slots);
-  using linear::Overlap;
-  if (!ids || !bound || !tiles || !perm || !ordinal) return hipErrorInvalidValue;
-  // The scatter reads both ids and ordinal after the first pass. Any overlap
-  // here can silently redirect a route before another thread consumes it.
-  if (Overlap(ids,slots,perm,slots) || Overlap(ids,slots,ordinal,slots) || Overlap(perm,slots,ordinal,slots) ||
-      Overlap(ids,slots,tiles,bound) || Overlap(perm,slots,tiles,bound) || Overlap(ordinal,slots,tiles,bound))
-    return hipErrorInvalidValue;
+  if (!ValidRouteStorage(ids,slots,tiles,perm,ordinal,bound)) return hipErrorInvalidValue;
   if (Decode && slots>320) return hipErrorInvalidValue;
   linear::GroupKernel<Decode,Rows><<<1,512,0,stream>>>(ids,slots,bound,tiles,perm,ordinal);
   return hipGetLastError();

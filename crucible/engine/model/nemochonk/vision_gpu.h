@@ -404,10 +404,10 @@ __global__ void __launch_bounds__(256) ScatterEmbedOverridesKernel(
 }
 
 // Attention and MLP may overlap across layers. Wait only for the region
-// about to be overwritten. The two-layer Wave 9 control allocates per image.
+// about to be overwritten. The lifetime of a lease is independent of its depth.
 class LayerPipeline {
   static constexpr size_t kAttention = sizeof(uint16_t) * size_t(kVisionHidden) * (1 + 4*kVisionHidden);
-  static constexpr int kSlots = wave9::vision_pipeline && !wave10::reuse_vision ? 2 : 1;
+  static constexpr int kSlots = wave9::vision_pipeline ? 2 : 1;
   int slots_ = kSlots;
   uint8_t *host_ = nullptr, *device_ = nullptr;
   hipEvent_t done_[2*kSlots]{};
@@ -451,6 +451,10 @@ class LayerPipeline {
   // Only after the blocking output fetch on stream zero. A failed
   // image drops the lease instead, joining the reader and draining HIP.
   void Fetched() { for (auto& pending : busy_) pending=false; }
+  int WarmSlots() const {
+    if (!host_ || !wave9::vision_pipeline) return 0;
+    return wave11::prime_both ? slots_ : 1;
+  }
   // Cold slot only. The future must join before its first reader and
   // before the pipeline destructor, including on an exception. No HIP
   // function or event state is accessed by the file reader.
@@ -518,9 +522,14 @@ struct VisionGpuWorkspace {
     const size_t nh = size_t(kVisionMaxPatches) * size_t(kVisionHidden);
     x = reinterpret_cast<float*>(take(nh * sizeof(float)));
     buf_h = reinterpret_cast<float*>(take(nh * sizeof(float)));
-    // out doubles as prefill override embed staging (up to kChunk rows x 3072 = 50.3 MB).
+    // Unfold reads x for the last time before the adapter writes out.
+    // Text overrides and image execution are serialized. Keep RGB and row
+    // IDs beyond both ranges so they cannot alias a live destination.
+    const size_t hidden_end = off;
+    if (wave12::compact_work && kChunk == 16384) off = 0;
     const size_t out_floats = std::max(size_t(kVisionMaxMergedTokens), size_t(kChunk)) * size_t(kWidth);
     out = reinterpret_cast<float*>(take(out_floats * sizeof(float)));
+    off = std::max(off,hidden_end);
     rgb_u8 = take(size_t(kVisionMaxImageSize) * size_t(kVisionMaxImageSize) * 3u);
     override_rows = reinterpret_cast<int*>(take(size_t(kChunk) * sizeof(int)));
 
@@ -577,6 +586,28 @@ inline std::vector<float> GpuEncodeVisionImage(
   const int gw = pw / kVisionMerge;
   const int n_merged = gh * gw;
 
+  // Hide cold file reads under mapping and the resident prefix. The
+  // future joins on every exit. The two slot readers still own all writes.
+  std::future<uint64_t> advice;
+  if (ws.source) advice=ws.source->ReadAhead(VisionStream::kPrefix,num_layers);
+
+  // Keep the mapping lazy. Ownership stays local until every consumer
+  // has completed, including the async reader on an exceptional return.
+  vision_detail::LayerPipeline local;
+  auto lease = std::move(ws.idle);
+  if (wave10::reuse_vision && ws.source && !lease)
+    lease = std::make_unique<vision_detail::LayerPipeline>();
+  auto& pipeline = lease ? *lease : local;
+  const bool mapped = ws.source && pipeline.Init();
+  // Start one cold read per distinct physical slot under the resident prefix.
+  // Never prime the same storage twice if HIP could map only one layer.
+  std::array<std::future<vision_detail::LayerPipeline::Pair>,2> warm;
+  const int count = mapped ? std::min(pipeline.WarmSlots(),num_layers-VisionStream::kPrefix) : 0;
+  auto prime = [&] {
+    for (int i=0;i<count;++i) warm[i]=pipeline.Prime(*ws.source,VisionStream::kPrefix+i);
+  };
+  if constexpr (wave12::early_vision) prime();
+
   // 1. Upload RGB u8 and run patch_conv
   Buffer::Upload(ws.rgb_u8, rgb_hwc, size_t(height) * size_t(width) * 3u);
   {
@@ -594,22 +625,12 @@ inline std::vector<float> GpuEncodeVisionImage(
   const bool use_wmma = !NumericsExact() && head_dim == 128 && n_patches >= 64;
   const size_t x_elems = size_t(n_patches) * size_t(hidden);
   std::vector<uint8_t> staging;
-  // Keep the mapping lazy. Ownership stays local until every consumer
-  // has completed, including the async reader on an exceptional return.
-  vision_detail::LayerPipeline local;
-  auto lease = std::move(ws.idle);
-  if (wave10::reuse_vision && ws.source && !lease)
-    lease = std::make_unique<vision_detail::LayerPipeline>();
-  auto& pipeline = lease ? *lease : local;
-  const bool mapped = ws.source && pipeline.Init();
-  std::future<vision_detail::LayerPipeline::Pair> first;
-  if (wave9::vision_pipeline && mapped && VisionStream::kPrefix < num_layers)
-    first = pipeline.Prime(*ws.source,VisionStream::kPrefix);
+  if constexpr (!wave12::early_vision) prime();
   for (int l = 0; l < num_layers; ++l) {
     const bool streamed = ws.source && l >= VisionStream::kPrefix;
-    const bool primed = streamed && first.valid();
+    const bool primed = streamed && l-VisionStream::kPrefix<count;
     vision_detail::LayerPipeline::Pair ready{};
-    if (primed) ready = first.get();
+    if (primed) ready = warm[l-VisionStream::kPrefix].get();
     auto lw = !streamed ? w.layers[l] : primed ? ready[0] : mapped ? pipeline.Read(*ws.source,l,false)
                                                                   : ws.source->Load(l,ws.layer,staging);
     vision_detail::VisionRmsNormKernel<<<n_patches, 256>>>(ws.x, lw.attention_norm, hidden, ws.buf_h);

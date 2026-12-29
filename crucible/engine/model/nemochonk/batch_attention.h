@@ -16,19 +16,53 @@ struct AttentionView {
   __device__ int visible(int r) const { return rows[r].pos+1; }
 };
 
-// A pair is local to this score slice. Equal positions or a shared
+// Pack the post-router permutation into an independent 512-thread
+// block of native MQA. Its LDS is otherwise unused by this block.
+struct AttentionQueue {
+  const int* ids=nullptr;
+  k::Tile* tiles=nullptr;
+  int *perm=nullptr, *ordinal=nullptr;
+  int slots=0;
+  explicit operator bool() const { return slots!=0; }
+  using State=k::linear::GroupState;
+  __device__ __forceinline__ void operator()(State& state) const {
+    k::linear::GroupBody<true,16>(ids,slots,slots,tiles,perm,ordinal,state);
+  }
+};
+
+template<class Batch>
+inline void TargetAttention(const float* query,const k::DsaKvRow* cache,const int* ids,float* out,
+                            Batch batch,int count,int splits,int n,k::dsa_detail::Partial* partials,
+                            AttentionQueue queue) {
+  using namespace k::dsa_detail;
+  if (wave11::attention_queue && queue) {
+    Require(queue.slots>0 && queue.slots<=320 &&
+            k::ValidRouteStorage(queue.ids,queue.slots,queue.tiles,queue.perm,queue.ordinal,queue.slots),
+            "invalid attention route queue");
+    const dim3 grid=wave12::compact_queue && std::is_same_v<Batch,k::DsaBatch> && splits==64 ? dim3(64*n+1) : dim3(splits+1,n);
+    mqa<k::DsaKvRow,false><<<grid,512>>>(query,cache,ids,out,nullptr,batch,count,splits,partials,queue);
+  } else {
+    mqa<k::DsaKvRow,false><<<dim3(splits,n),512>>>(query,cache,ids,out,nullptr,batch,count,splits,partials);
+  }
+  HIP_OK(hipGetLastError());
+}
+
+// A run is local to this score slice. Equal positions or a shared
 // physical segment pool alone do not prove that the page tables agree.
 struct IndexRuns : AttentionView {
+  static constexpr int kMaxWidth = 4;
   uint8_t runs[kBatchRows];
   int Group(const CacheRow* host,int n) {
-    static_assert(kBatchRows<=128);
+    static_assert(kBatchRows<=32 && kMaxWidth<=8);
     int count=0;
     for (int r=0;r<n;) {
       const auto& a=host[r];
-      const bool twin=r+1<n && host[r+1].pos==a.pos+1 && host[r+1].pages==a.pages &&
-          host[r+1].page_ids==a.page_ids && host[r+1].idx_segs==a.idx_segs;
-      runs[count++]=uint8_t(r | (twin ? 128 : 0));
-      r+=1+int(twin);
+      int len=1;
+      while (len<(wave12::multi_index ? kMaxWidth : 2) && r+len<n &&
+             host[r+len].pos==a.pos+len && host[r+len].pages==a.pages &&
+             host[r+len].page_ids==a.page_ids && host[r+len].idx_segs==a.idx_segs) ++len;
+      runs[count++]=uint8_t(r | ((len-1)<<(wave12::multi_index ? 5 : 7)));
+      r+=len;
     }
     return count;
   }
@@ -98,7 +132,8 @@ __global__ void PackRows(const CacheRow* rows, const float* key, const float* va
 template<class MergeTransform=void>
 inline void AttendBatch(const AttentionMap& map, AttentionScratch* a, const float* q,
                         const float* key, const float* value, const float* iq, const float* ik,
-                        const float* iw, float* out, bool draft, const CacheRow* rows=nullptr) {
+                        const float* iw, float* out, bool draft, const CacheRow* rows=nullptr,
+                        AttentionQueue queue={}) {
   using namespace k::dsa_detail;
   constexpr bool indexed=!std::is_void_v<MergeTransform>;
   if constexpr (indexed)
@@ -128,8 +163,12 @@ inline void AttendBatch(const AttentionMap& map, AttentionScratch* a, const floa
         ScoreBatch<kDraft>(a->queries+i,a->scores,view,map.rows+i,n);
         HIP_OK(k::launch_dsa_select_fast(a->scores,a->ids,view,n,count,a->retained,sizeof(a->retained),nullptr));
       }
-      mqa<Row,false><<<dim3(splits,n),512>>>(q+i*4096,nullptr,sparse ? a->ids : nullptr,
-          out+i*4096,nullptr,view,count,splits,partials);
+      if constexpr (kDraft)
+        mqa<Row,false><<<dim3(splits,n),512>>>(q+i*4096,nullptr,sparse ? a->ids : nullptr,
+            out+i*4096,nullptr,view,count,splits,partials);
+      else
+        TargetAttention(q+i*4096,nullptr,sparse ? a->ids : nullptr,out+i*4096,view,count,splits,n,partials,
+                        i ? AttentionQueue{} : queue);
       if (splits>1) merge<MergeTransform><<<n*16,256>>>(partials,out+i*4096,nullptr,splits);
       HIP_OK(hipGetLastError());
     }

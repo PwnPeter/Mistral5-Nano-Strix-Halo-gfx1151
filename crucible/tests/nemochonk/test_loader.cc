@@ -16,6 +16,25 @@ template<class F> void rejects(F f) {
   assert(false && "accepted invalid checkpoint");
 }
 
+void ReadyEncodingFixture() {
+  std::promise<int> slow,fast,bad;
+  std::deque<std::pair<int,std::future<int>>> jobs;
+  jobs.emplace_back(0,slow.get_future());
+  jobs.emplace_back(1,fast.get_future());
+  jobs.emplace_back(2,bad.get_future());
+  fast.set_value(71);
+  auto pick=NextEncoding(jobs);
+  assert(pick->first==1 && pick->second.get()==71);
+  jobs.erase(pick);
+  bad.set_exception(std::make_exception_ptr(std::runtime_error("read failed")));
+  pick=NextEncoding(jobs);
+  assert(pick->first==2);
+  rejects([&] { (void)pick->second.get(); });
+  jobs.erase(pick);
+  slow.set_value(13);
+  assert(NextEncoding(jobs)->second.get()==13);
+}
+
 void VisionStreamFixture() {
   // A miniature layer uses the production name resolver, pread offsets and upload path.
   namespace fs = std::filesystem;
@@ -27,6 +46,12 @@ void VisionStreamFixture() {
   VisionStream stream;
   {
     auto file = std::make_shared<File>(path);
+    std::array<uint8_t,sizeof(bits)> stripes{};
+    stripes.fill(0x5a);
+    ReadStripes(*file,1,stripes.data()+1,stripes.size()-3);
+    assert(!std::memcmp(stripes.data()+1,reinterpret_cast<uint8_t*>(bits.data())+1,stripes.size()-3));
+    assert(stripes.front()==0x5a && stripes[stripes.size()-2]==0x5a && stripes.back()==0x5a);
+    rejects([&] { ReadStripes(*file,2,stripes.data(),sizeof(bits)); });
     size_t i = 1;
     VisionLayer(29,[&](const std::string& key) -> const uint16_t* {
       Tensor t{"BF16",{1}};
@@ -413,6 +438,7 @@ static void ExactPlan(const Layout& schema) {
 
 int main(int argc, char** argv) {
   StreamFixture();
+  ReadyEncodingFixture();
   VisionStreamFixture();
   StreamReads();
   ScalePacking<false>();

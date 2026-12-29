@@ -121,15 +121,32 @@ __device__ __forceinline__ DsaU32x4 LoadBytes(const uint8_t* p) {
 
 // The bytes and scales of one key row. An empty row reads idle bytes, and it gets the score -inf.
 struct KeyBytes {
-  DsaU32x4 raw[16];
+  static constexpr int kVectors = wave11::gather_keys ? 8 : 16;
+  DsaU32x4 raw[kVectors];
   float s0, s1;
   bool live;
 
-  // Two halves: all 16 loads at one place need too many registers.
+  // The two halves of a wave score the same key. Fetch complementary
+  // 128-byte ranges in two phases, keeping the previous prefetch distance.
   __device__ __forceinline__ void LoadHalf(const DsaKvRow* row, const uint8_t* idle, int half) {
     const uint8_t* bytes = row ? row->k : idle;
 #pragma unroll
-    for (int i = 8 * half; i < 8 * half + 8; ++i) raw[i] = LoadBytes(bytes + 16 * i);
+    for (int j = 0; j < kVectors/2; ++j) {
+      const int i = half * (kVectors/2) + j;
+      const int base = wave11::gather_keys ? ((threadIdx.x >> 4) & 1) * 128 : 0;
+      raw[i] = LoadBytes(bytes + base + 16 * i);
+    }
+  }
+  __device__ __forceinline__ DsaU32x4 Fragment(int part, int j, int half) const {
+    if constexpr (!wave11::gather_keys) return raw[8 * part + j];
+    DsaU32x4 v;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const auto x = raw[j][i];
+      const auto peer = __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, true, true);
+      v[i] = half == part ? x : peer;
+    }
+    return v;
   }
   // The lower half-wave already fetched all four scales when resolving
   // this row. Share the key pair across halves without another cache read.
@@ -156,7 +173,7 @@ __device__ __forceinline__ void ScoreRows(GatherStage& lds, const KeyBytes& row,
 #pragma unroll
     for (int j = 0; j < 8; ++j)
       acc[part] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(lds.query[8 * part + j][l16],
-                                                             ToHalves(row.raw[8 * part + j]), acc[part]);
+                                                             ToHalves(row.Fragment(part,j,half)), acc[part]);
 #pragma unroll
   for (int h = 0; h < 8; ++h) {
     const int head = 2 * h + half;

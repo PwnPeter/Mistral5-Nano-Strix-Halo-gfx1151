@@ -144,6 +144,29 @@ class VisionStream {
     Require(slices_.emplace(key, Slice{file,offset,t.Bytes()}).second, "duplicate vision layer slice");
     t.resident = false;
   }
+  // One request-scoped reader walks the exact validated slices, in layer
+  // order and then file order. It never writes a slot or calls HIP. The
+  // owner joins the future before releasing the VisionStream.
+  std::future<uint64_t> ReadAhead(int first, int end) const {
+    if (!wave13::vision_ahead || first>=end || !Active()) return {};
+    return std::async(std::launch::async | std::launch::deferred,[this,first,end] {
+      uint64_t bytes=0;
+      for (int l=first;l<end;++l) {
+        std::array<const Slice*,9> order{};
+        size_t count=0;
+        VisionLayer(l,[&](const std::string& name) -> const uint16_t* {
+          order.at(count++)=&slices_.at(name);
+          return nullptr;
+        });
+        std::sort(order.begin(),order.end(),[](auto* a,auto* b) { return a->offset<b->offset; });
+        for (auto* s:order) {
+          s->file->Advise(s->offset,s->bytes);
+          bytes+=s->bytes;
+        }
+      }
+      return bytes;
+    });
+  }
   // The mapped path reads directly into disjoint destinations. At most four
   // matrix reads run concurrently. Norms are small and stay on this thread.
   VisionLayerWeights ReadPhase(int layer, bool ffn, std::span<uint8_t> host, uint8_t* device) const {
@@ -343,15 +366,17 @@ class Weights {
     ValidateParams(ReadText(root + "/params.json"));
     auto schema = Schema(vision_,raw_bf16_);
     auto index = ParseIndex(ReadText(root + "/consolidated.safetensors.index.json"),schema);
-    // Reject incomplete downloads before reserving tens of GiB. Stream checks the reopened files too.
+    // Reject incomplete downloads before reserving tens of GiB. Stream rechecks each header.
 #ifdef __HIPCC__
     std::unordered_map<std::string,uint64_t> offsets;
 #endif
+    ShardFiles shards;
     std::array<uint64_t,4> sizes{};
     for (const auto& [key,t] : schema) sizes[index.at(key)] += t.Bytes();
     for (int i=0;i<4;++i) {
       auto file = std::make_shared<File>(root + "/" + Shard(i));
       auto header = file->Header();
+      shards[i]=file;
       Require(file->size-8-header.size() == sizes[i], "incomplete shard");
       for (const auto& e : ParseNemoHeader(header,schema,sizes[i])) {
         Require(index.at(e.name) == i, "wrong shard");
@@ -374,10 +399,10 @@ class Weights {
     HIP_OK(hipMemGetInfo(&available,&total));
     if (available < need) throw NemoCapacityError("insufficient GPU memory for this context");
     if (!exact_ && (native_prefill_ != trunk::NativePrefill::kOff || load_native_head)) {
-      PackNativePrefill(root, schema, index, offsets, native_prefill_, load_native_head || Native());
+      PackNativePrefill(shards, schema, index, offsets, native_prefill_, load_native_head || Native());
     }
     if (exact_) PackProjections(root,schema,index,offsets);
-    else PackDraft(root,schema,index,offsets,draft);
+    else PackDraft(shards,schema,index,offsets,draft);
 #else
     Require(!draft.Loaded(), "draft overlay requires a HIP build");
     // Free pages do not count the page cache, which holds the checkpoint after a first run. Only Linux has meminfo.
@@ -424,7 +449,7 @@ class Weights {
       }
 #endif
       Buffer::Upload(address_.at(key) + offset,src,size);
-    },kStage,prepare);
+    },kStage,prepare,&shards);
     MakeTables();
 #ifdef __HIPCC__
     draft.Finish();
@@ -477,7 +502,7 @@ class Weights {
   trunk::Sidecar<Buffer> trunk_;
   using Offsets = std::unordered_map<std::string,uint64_t>;
   // Every target projection, including the readout, must already have a lossless representation.
-  void PackDraft(const std::string& root, Layout& schema, const Index& index, const Offsets& offsets, DraftOverlay& draft) {
+  void PackDraft(const ShardFiles& shards, Layout& schema, const Index& index, const Offsets& offsets, DraftOverlay& draft) {
     Buffer source(kStage), scales(kStage/16), error(sizeof(int));
     std::vector<uint16_t> raw(kStage/2);
     std::vector<float> qs(kStage/64);
@@ -485,8 +510,7 @@ class Weights {
     auto* bad=reinterpret_cast<int*>(error.Data());
     auto* w=reinterpret_cast<uint16_t*>(source.Data());
     auto read=[&](const std::string& name, size_t start, size_t bytes, void* dst) {
-      File file(root+"/"+Shard(index.at(name)));
-      file.Read(offsets.at(name)+start,dst,bytes);
+      shards.at(index.at(name))->Read(offsets.at(name)+start,dst,bytes);
       schema.at(name).resident=false;
     };
     for (const auto& [name,t]:schema) {
@@ -533,7 +557,7 @@ class Weights {
     Buffer::Fetch(&invalid,bad,sizeof(invalid));
     Require(!invalid,"invalid projection weight or scale");
   }
-  void PackNativePrefill(const std::string& root, Layout& schema, const Index& index,
+  void PackNativePrefill(const ShardFiles& shards, Layout& schema, const Index& index,
                          const Offsets& offsets, trunk::NativePrefill mode, bool load_head) {
     const auto start = std::chrono::steady_clock::now();
     const bool want_mx8 = trunk::NativePrefillNeedsMx8(mode);
@@ -548,27 +572,31 @@ class Weights {
     }
     auto read = [&](const std::string& name, void* dst) {
       const auto& t = schema.at(name);
-      File file(root + "/" + Shard(index.at(name)));
-      file.Read(offsets.at(name), dst, t.Bytes());
+      const auto& file=*shards.at(index.at(name));
+      if (wave11::ready_first && t.Bytes()>=kReadAhead*kStage)
+        ReadStripes(file,offsets.at(name),dst,t.Bytes());
+      else file.Read(offsets.at(name),dst,t.Bytes());
     };
     // The encoders take most of this time. Read and encode on all cores, and upload from this thread. Prompt passes read
     // MXFP8 or Huffman rows, decode passes read strands. The head has no strands.
     struct Encoded {
-      std::vector<uint16_t> raw;
-      std::vector<float> scales;
+      std::unique_ptr<uint16_t[]> raw;
+      std::unique_ptr<float[]> scales;
+      size_t count=0;
       kernels::huffman::Packed rows;
       kernels::strand::Packed strands;
     };
     std::deque<std::pair<std::string, std::future<Encoded>>> encoding;
     const auto store = [&] {
-      const auto key = std::move(encoding.front().first);
-      const auto e = encoding.front().second.get();
-      encoding.pop_front();
+      const auto it=wave11::ready_first ? NextEncoding(encoding) : encoding.begin();
+      const auto key=std::move(it->first);
+      const auto e=it->second.get();
+      encoding.erase(it);
       const auto& shape = schema.at(key + ".weight").shape;
-      if (!e.scales.empty()) {
-        const uint64_t count = e.raw.size();
-        Buffer::Upload(source.Data(), e.raw.data(), count * 2);
-        Buffer::Upload(scales.Data(), e.scales.data(), e.scales.size() * sizeof(float));
+      if (e.scales) {
+        const size_t count = e.count;
+        Buffer::Upload(source.Data(), e.raw.get(), count * sizeof(uint16_t));
+        Buffer::Upload(scales.Data(), e.scales.get(), count / 32 * sizeof(float));
         scaled_[key].Load(reinterpret_cast<uint16_t*>(source.Data()), reinterpret_cast<float*>(scales.Data()),
                           int(shape[0]), int(shape[1]), reinterpret_cast<int*>(error.Data()));
         const uint64_t bytes = count + count / 32;
@@ -592,9 +620,24 @@ class Weights {
       }
     };
     const size_t cores = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
-    for (auto& [name, t] : schema) {
-      if (t.dtype != "BF16" || t.shape.size() != 2 || !name.ends_with(".weight") ||
-          schema::IsVisionTensor(name)) continue;
+    // Give the head a full queue of slack, then issue adjacent payloads
+    // together. Only the uploader retires futures and updates HIP state.
+    std::vector<const std::string*> order;
+    for (const auto& [name,t]:schema)
+      if (t.dtype=="BF16" && t.shape.size()==2 && name.ends_with(".weight") && !schema::IsVisionTensor(name))
+        order.push_back(&name);
+    if constexpr (wave12::shard_order) {
+      std::sort(order.begin(),order.end(),[&](const auto* a,const auto* b) {
+        return std::pair(index.at(*a),offsets.at(*a)) < std::pair(index.at(*b),offsets.at(*b));
+      });
+    }
+    if constexpr (wave11::ready_first) {
+      auto head=std::find_if(order.begin(),order.end(),[](auto* name){ return *name=="output.weight"; });
+      if (head!=order.end()) std::rotate(order.begin(),head,head+1);
+    }
+    for (const auto* item:order) {
+      const auto& name=*item;
+      auto& t=schema.at(name);
       const auto key = name.substr(0, name.size() - 7);
       const bool is_head = (key == "output");
       if (!key.starts_with("layers.") && !(load_head && is_head)) continue;
@@ -611,20 +654,33 @@ class Weights {
            key.ends_with(".attention.wv") || key.ends_with(".attention.wo_gate"));
       encoding.emplace_back(key, std::async(std::launch::async, [&read, name, scale, count, k, mx, strands, single] {
         Encoded e;
-        e.raw.resize(count);
-        read(name, e.raw.data());
         const unsigned jobs = unsigned(std::clamp<size_t>(count >> 23, 1, 16));  // The head has 96 times 8M weights.
         if (mx) {
-          e.scales.resize(count / 32);
-          read(scale, e.scales.data());
+          // A checked read fills each allocation completely. The raw BF16
+          // and scales survive the const encoder until the uploader retires it.
+          e.count=count;
+          e.raw=wave13::overwrite_mx8 ? std::make_unique_for_overwrite<uint16_t[]>(count)
+                                      : std::make_unique<uint16_t[]>(count);
+          e.scales=wave13::overwrite_mx8 ? std::make_unique_for_overwrite<float[]>(count/32)
+                                         : std::make_unique<float[]>(count/32);
+          read(name,e.raw.get());
+          read(scale,e.scales.get());
           if (!strands) return e;
-          auto values = e.raw;
-          kernels::strand::RoundMx8(values, e.scales);
-          e.strands = kernels::strand::Pack(values, k, true, jobs);
+          const std::span<const uint16_t> raw(e.raw.get(),count);
+          const std::span<const float> qs(e.scales.get(),count/32);
+          if constexpr (wave12::pack_mx8) e.strands=kernels::strand::PackMx8(raw,qs,k,jobs);
+          else {
+            std::vector<uint16_t> values(raw.begin(),raw.end());
+            kernels::strand::RoundMx8(values,qs);
+            e.strands=kernels::strand::Pack(values,k,true,jobs);
+          }
         } else {
-          if (!single) e.rows = kernels::huffman::Pack(e.raw, jobs);
-          if (strands) e.strands = kernels::strand::Pack(e.raw, k, false, jobs);
-          std::vector<uint16_t>().swap(e.raw);  // Release capacity even while this result waits for the uploader.
+          // A complete, checked pread initializes every byte before packing.
+          auto raw=std::make_unique_for_overwrite<uint16_t[]>(count);
+          read(name,raw.get());
+          const std::span<const uint16_t> input(raw.get(),count);
+          if (!single) e.rows = kernels::huffman::Pack(input, jobs);
+          if (strands) e.strands = kernels::strand::Pack(input, k, false, jobs);
         }
         return e;
       }));

@@ -58,3 +58,45 @@ inline constexpr bool scales = NEMOCHONK_WAVE10 & 32;
 inline constexpr bool reuse_vision = NEMOCHONK_WAVE10 & 64;
 inline constexpr bool encode = NEMOCHONK_WAVE10 & 128;
 }  // namespace crucible::nemochonk::wave10
+
+#ifndef NEMOCHONK_WAVE11
+#define NEMOCHONK_WAVE11 255
+#endif
+namespace crucible::nemochonk::wave11 {
+inline constexpr bool slot_bar = NEMOCHONK_WAVE11 & 1;
+inline constexpr bool prime_both = NEMOCHONK_WAVE11 & 2;
+inline constexpr bool shared_key = NEMOCHONK_WAVE11 & 4;
+inline constexpr bool head_encode = NEMOCHONK_WAVE11 & 8;
+inline constexpr bool ready_first = NEMOCHONK_WAVE11 & 16;
+inline constexpr bool gather_keys = NEMOCHONK_WAVE11 & 32;
+inline constexpr bool attention_queue = NEMOCHONK_WAVE11 & 64;
+inline constexpr bool sparse_tail = NEMOCHONK_WAVE11 & 128;
+}  // namespace crucible::nemochonk::wave11
+
+#ifndef NEMOCHONK_WAVE12
+#define NEMOCHONK_WAVE12 255
+#endif
+namespace crucible::nemochonk::wave12 {
+inline constexpr bool multi_index = NEMOCHONK_WAVE12 & 1;
+inline constexpr bool pack_mx8 = NEMOCHONK_WAVE12 & 2;
+inline constexpr bool shard_order = NEMOCHONK_WAVE12 & 4;
+inline constexpr bool early_vision = NEMOCHONK_WAVE12 & 8;
+inline constexpr bool compact_work = NEMOCHONK_WAVE12 & 16;
+inline constexpr bool teacher = NEMOCHONK_WAVE12 & 32;
+inline constexpr bool compact_queue = NEMOCHONK_WAVE12 & 64;
+inline constexpr bool expand_pair = NEMOCHONK_WAVE12 & 128;
+}  // namespace crucible::nemochonk::wave12
+
+#ifndef NEMOCHONK_WAVE13
+#define NEMOCHONK_WAVE13 255
+#endif
+namespace crucible::nemochonk::wave13 {
+inline constexpr bool compact_outputs = NEMOCHONK_WAVE13 & 1;
+inline constexpr bool fast_mwg_select = NEMOCHONK_WAVE13 & 2;
+inline constexpr bool fixed_mx8 = NEMOCHONK_WAVE13 & 4;
+inline constexpr bool overwrite_mx8 = NEMOCHONK_WAVE13 & 8;
+inline constexpr bool vision_ahead = NEMOCHONK_WAVE13 & 16;
+inline constexpr bool radix_scan = NEMOCHONK_WAVE13 & 32;
+inline constexpr bool panel_offsets = NEMOCHONK_WAVE13 & 64;
+inline constexpr bool run_visibility = NEMOCHONK_WAVE13 & 128;
+}  // namespace crucible::nemochonk::wave13

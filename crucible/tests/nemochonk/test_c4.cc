@@ -147,6 +147,45 @@ void WarmLanes() {
   assert(Run(rows,l,10)==want);
 }
 
+void FirstAndTail() {
+  assert(SlotDraftBar(.75f)==1 && SlotDraftBar(1)==.6f && SlotDraftBar(0)==1.3f);
+  assert(SlotDraftBar(NAN)==1 && SlotDraftBar(-1)==1 && SlotDraftBar(2)==1);
+  for (int i=0;i<100;++i) assert(SlotDraftBar(i*.01f)>=SlotDraftBar((i+1)*.01f));
+  assert(UpdateDraftRate(.5f,0,1)==.5f && UpdateDraftRate(.5f,2,9)==.5625f);
+  assert(UpdateDraftRate(.5f,2,-1)==.4375f && UpdateDraftRate(NAN,1,1)==.78125f);
+  SpecStats stats;
+  auto plan=[&](int active,bool thinking=false) {
+    DecodeRow r{1,40,2,3,true};
+    r.thinking=thinking;
+    stats.Plan(r,active,16,true);
+    return r;
+  };
+  if constexpr (wave11::slot_bar && wave9::lead && wave7::budget) {
+    for (int i=0;i<12;++i) stats.Record(plan(4),3,2,1,false);
+    const auto warm=plan(4);
+    assert(warm.first_ema>.94f && warm.c4_ema<.56f && warm.c4_rate==50);
+    assert(C4LaneBar(warm)<C4Bar(warm.c4_ema));
+    assert(C4LaneBar(warm,1)==C4Bar(warm.c4_ema) && C4LaneBar(warm,2)==C4Bar(warm.c4_ema));
+    auto batch=BatchOf(1);
+    batch[1]=warm;
+    Leads borderline{};
+    borderline[1]={1.95f,5.f,5.f};
+    assert((Run(batch,borderline,10)==Counts{1,2,1,1}));
+    batch[1].first_ema=-1;
+    assert((Run(batch,borderline,10)==Counts{1,1,1,1}));
+    assert(plan(4,true).first_ema<0 && plan(2).tail_ema==.75f);
+    stats.Record(plan(4),1,1,0,false);
+    assert(plan(4).first_ema<0);
+    for (int i=0;i<24;++i) stats.Record(plan(2),2,2,1,false);
+    assert(plan(2).tail_ema>.98f && plan(2,true).tail_ema==.75f && plan(3).tail_ema==.75f);
+    assert(plan(4).c4_ema==warm.c4_ema);
+    for (int i=0;i<24;++i) stats.Record(plan(3),2,1,0,false);
+    assert(plan(3).tail_ema<.05f && plan(2).tail_ema>.98f);
+    stats={};
+    assert(plan(2).tail_ema==.75f && plan(3).tail_ema==.75f && plan(4).first_ema<0);
+  }
+}
+
 void Bound() {
   C4Budget budget;
   Leads leads{};
@@ -185,4 +224,4 @@ void Bound() {
 }
 }  // namespace
 
-int main() { History(); Gates(); WarmLanes(); Bound(); }
+int main() { History(); Gates(); WarmLanes(); FirstAndTail(); Bound(); }

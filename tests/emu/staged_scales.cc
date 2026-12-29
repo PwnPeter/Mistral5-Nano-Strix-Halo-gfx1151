@@ -54,7 +54,16 @@ int main() try {
     out.close();
     Require(out.good(),"write generated scale shard");
   }
-  for (bool readers:{false,true,true,false}) {
+  ShardFiles files;
+  for (int shard=0;shard<4;++shard)
+    files[shard]=std::make_shared<File>(std::string(dir.name)+"/"+Shard(shard));
+  // Preserve all four serial/reader passes. Then require successful
+  // replay on the same descriptors after all fixture names disappear.
+  for (int pass=0;pass<5;++pass) {
+    const bool reuse=pass==4;
+    const bool readers=pass==1 || pass==2 || reuse;
+    if (reuse) for (int i=0;i<4;++i)
+      Require(std::filesystem::remove(std::string(dir.name)+"/"+Shard(i)),"unlink generated shard");
     using Clock=std::chrono::steady_clock;
     const auto start=Clock::now();
     size_t count=0,staged=0;
@@ -74,11 +83,11 @@ int main() try {
     },kStage,[readers](const std::string& key,size_t offset,uint8_t* src,size_t n) -> size_t {
       Require(!offset && n==bytes,"split scale matrix");
       return readers ? es::StageMatrix(key.ends_with(".w2.weight_scale"),{src,n}) : 0;
-    });
+    },reuse ? &files : nullptr);
     Require(count==4*matrices,"missing scale matrix");
     const double seconds=std::chrono::duration<double>(Clock::now()-start).count();
     std::printf("PASS synthetic scales, %s, %zu matrices, %zu prepared, %.3f s\n",
-                readers ? "readers" : "serial",count,staged,seconds);
+                reuse ? "open descriptors" : readers ? "readers" : "serial",count,staged,seconds);
   }
 } catch (const std::exception& e) {
   std::fprintf(stderr,"FAIL synthetic scales, %s\n",e.what());

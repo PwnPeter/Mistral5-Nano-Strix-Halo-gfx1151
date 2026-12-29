@@ -60,15 +60,19 @@ struct DraftChain {
   DraftPair choices[kTreeDepth+1];  // Last entry is the child of the alternate root.
   int next[2];
 };
+// Full 16K native W2 writes BF16. FP32 fallback panels can retire
+// independently at complete row boundaries, using the same storage.
+inline constexpr bool kCompactWork = wave12::compact_work && kChunk == 16384;
+inline constexpr int kExpertPanelRows = kCompactWork ? kChunk/2 : kChunk;
 struct Scratch {
   // Input preparation, exact weight expansion, attention and routed W2 run
   // in disjoint phases. Each consumer finishes before the next write.
   union {
-    // Dense activation rounds in place. The largest separate input is the MTP concatenation.
-    float prepared[std::max(size_t(kChunk)*2*kWidth,sizeof(AttentionScratch)/sizeof(float))];
+    // The full MTP concatenation can round in place. DSA still needs 4096 floats per row.
+    float prepared[std::max(size_t(kChunk)*(kCompactWork ? 4096 : 2*kWidth),sizeof(AttentionScratch)/sizeof(float))];
     uint16_t expanded[9216*kWidth];
     AttentionScratch attention;
-    float expert_out[kChunk*kTop*kLatent];
+    float expert_out[kExpertPanelRows*kTop*kLatent];
     float draft_logits[kVocab];
     Packet packets[kBatchRows];
   };

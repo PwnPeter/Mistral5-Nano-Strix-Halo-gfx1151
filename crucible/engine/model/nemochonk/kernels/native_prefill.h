@@ -160,8 +160,7 @@ inline hipError_t ProjectMx8DensePair(Mx8Matrix w1, Mx8Matrix w2, const float* x
 // XOR-swizzled LDS so every global store emits full aligned 128B / 256B / 512B cache lines.
 template <unsigned K>
 __global__ void __launch_bounds__(huffman::kNemoThreads) ExpandHuffmanTile(
-    const uint32_t* words, unsigned word_bytes, const huffman::Row* index,
-    const U32x4* table, unsigned escape_bits, uint16_t* __restrict__ dst, unsigned count) {
+    huffman::View first, uint16_t* __restrict__ dst, huffman::View second) {
   static_assert(K == 3072 || K == 1536 || K == 768);
   constexpr unsigned kPerGroup = huffman::kCols / K;
   constexpr unsigned kPlanes = K / 8;
@@ -175,7 +174,16 @@ __global__ void __launch_bounds__(huffman::kNemoThreads) ExpandHuffmanTile(
   const unsigned tid = threadIdx.x;
   const unsigned wave = tid >> 5;
   const unsigned lane = tid & 31u;
-  const unsigned group = blockIdx.x * huffman::kWaves + wave;
+  // Split on a complete 128-row tile. Headers are relative to the
+  // selected matrix, while the output stripe number is grid-global.
+  const unsigned row = blockIdx.x * huffman::kWaves;
+  const bool tail = K == 3072 && wave12::expand_pair && row >= first.rows;
+  const auto view = tail ? second : first;
+  const unsigned group = (tail ? row - first.rows : row) + wave;
+  const auto* words = view.words;
+  const auto* index = view.index;
+  const auto* table = reinterpret_cast<const U32x4*>(view.table);
+  const unsigned word_bytes = view.word_count * 4u, count = view.rows, escape_bits = view.escape_bits;
   const auto data = StreamRsrc(words, word_bytes);
   const auto headers = StreamRsrc(reinterpret_cast<const uint32_t*>(index), count * sizeof(huffman::Row));
   const unsigned header = group * sizeof(huffman::Row);
@@ -283,9 +291,20 @@ inline hipError_t ExpandHuffman(huffman::View view, uint16_t* tile, hipStream_t 
     return hipErrorInvalidValue;
   }
   const unsigned blocks = view.rows / huffman::kWaves;
-  ExpandHuffmanTile<K><<<blocks, huffman::kNemoThreads, 0, stream>>>(
-      view.words, view.word_count * 4u, view.index, reinterpret_cast<const U32x4*>(view.table),
-      view.escape_bits, tile, view.rows);
+  ExpandHuffmanTile<K><<<blocks, huffman::kNemoThreads, 0, stream>>>(view, tile, huffman::View{});
+  return hipGetLastError();
+}
+
+inline hipError_t ExpandWrapper(huffman::View down, huffman::View gate, uint16_t* tile) {
+  static_assert(768 % huffman::kWaves == 0 && 512 % huffman::kWaves == 0);
+  if (!tile || down.rows != 768 || gate.rows != 512 || !down.words || !down.table || !down.index ||
+      !gate.words || !gate.table || !gate.index) return hipErrorInvalidValue;
+  if constexpr (!wave12::expand_pair) {
+    const auto status = ExpandHuffman<3072>(down, tile);
+    if (status != hipSuccess) return status;
+    return ExpandHuffman<3072>(gate, tile + size_t(768) * 3072);
+  }
+  ExpandHuffmanTile<3072><<<(768 + 512) / huffman::kWaves, huffman::kNemoThreads>>>(down, tile, gate);
   return hipGetLastError();
 }
 

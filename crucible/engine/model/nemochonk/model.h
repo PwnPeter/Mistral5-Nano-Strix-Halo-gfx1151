@@ -71,6 +71,20 @@ inline DraftAction PlanDraft(int step, float lead, float scale=1) {
   return step==2 || lead<continue_lead ? DraftAction::Last : DraftAction::Continue;
 }
 
+// Opus Wave 10 lead controller. Invalid history is neutral, and windows
+// without verified proposals never count as a rejection.
+inline constexpr float kDraftRateStart=.75f, kDraftRateStep=.125f;
+inline float SlotDraftBar(float rate) {
+  if (!(rate>=0.f && rate<=1.f)) return 1.f;
+  return std::clamp(1.f+2.f*(kDraftRateStart-rate),.6f,1.3f);
+}
+inline float UpdateDraftRate(float rate,int proposed,int accepted) {
+  if (proposed<=0) return rate;
+  if (!(rate>=0.f && rate<=1.f)) rate=kDraftRateStart;
+  const float share=float(std::clamp(accepted,0,proposed))/float(proposed);
+  return rate+kDraftRateStep*(share-rate);
+}
+
 inline constexpr int kLookupRows=8;
 static_assert(TreeRows(kTreeDepth)<=kLookupRows);
 
@@ -84,6 +98,9 @@ struct DecodeRow {
   bool budgeted = false;  // C4 observations never train C2/C3 credit.
   float c4_ema = .75f;     // Accepted share of verified C4 drafts, by request phase.
   int c4_rate = 50;        // Neutral for new requests, probes and direct callers.
+  float first_ema = -1.f;  // A verified first draft can survive a rejected suffix.
+  int tail_batch = 0;      // C2 and C3 histories are independent of each other and C4.
+  float tail_ema = kDraftRateStart;
 };
 
 // Price only MTP rows. Lookups own at most one row, unavailable slots

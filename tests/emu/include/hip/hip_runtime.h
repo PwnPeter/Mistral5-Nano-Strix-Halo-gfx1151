@@ -197,7 +197,13 @@ template <class T> hipError_t hipMalloc(T** p, size_t bytes) {
   return *p ? hipSuccess : hipErrorOutOfMemory;
 }
 inline hipError_t hipFree(void* p) { return hipemu::Free(p) ? hipSuccess : hipErrorInvalidValue; }
-template <class T> hipError_t hipHostMalloc(T** p, size_t bytes, unsigned = 0) { return hipMalloc(p, bytes); }
+// Scoped to the calling thread so a vision fixture can exercise HIP's
+// allocation-failure branches without exhausting physical memory.
+namespace hipemu { inline thread_local size_t host_allocation_limit = size_t(-1); }
+template <class T> hipError_t hipHostMalloc(T** p, size_t bytes, unsigned = 0) {
+  if (bytes > hipemu::host_allocation_limit) { *p = nullptr; return hipErrorOutOfMemory; }
+  return hipMalloc(p, bytes);
+}
 inline hipError_t hipHostFree(void* p) { return hipFree(p); }
 template <class T> hipError_t hipHostGetDevicePointer(T** device, void* host, unsigned) {
   *device = static_cast<T*>(host);

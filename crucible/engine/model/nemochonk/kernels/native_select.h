@@ -43,6 +43,53 @@ static __global__ void __launch_bounds__(256)
 
   // Scatter the winners in cache order. At the cutoff, take only the first 'need' equal scores.
   const unsigned tie_key = pivot ? pivot : ~0u;  // No score has the key ~0.
+  if constexpr (wave13::panel_offsets) {
+    // A wave sees at most 128 strict winners or ties. Its two local
+    // offsets therefore fit in a byte each. Keep four membership bits
+    // per class in the low byte, then discard the four original keys.
+    static_assert(Blocks*8<=256 && Blocks*1024<65536);
+    __shared__ unsigned bases[Blocks*8];
+    const int wave=tid/32, lane=tid%32;
+    Column rank{};
+#pragma unroll 1
+    for (int b=0;b<Blocks;++b) {
+      unsigned flags=0, mask=0;
+#pragma unroll
+      for (int z=0;z<4;++z) {
+        const auto key=keys[z][b];
+        const unsigned win=key>pivot, tie=key==tie_key;
+        mask|=(win | (tie<<4))<<z;
+        flags+=win | (tie<<16);
+      }
+      unsigned sum=flags;
+#pragma unroll
+      for (int d=1;d<32;d*=2) {
+        const unsigned v=__shfl_up(sum,d,32);
+        if (lane>=d) sum+=v;
+      }
+      if (lane==31) bases[8*b+wave]=sum;
+      rank[b]=((sum-flags)<<8) | mask;
+    }
+    __syncthreads();
+    unsigned total;
+    const unsigned start=dsa_detail::exclusive(tid<Blocks*8 ? bases[tid] : 0u,tails,total);
+    if (tid<Blocks*8) bases[tid]=start;
+    __syncthreads();
+#pragma unroll 1
+    for (int b=0;b<Blocks;++b) {
+      const unsigned mask=rank[b];
+      unsigned at=bases[8*b+wave]+(mask>>8);
+#pragma unroll
+      for (int z=0;z<4;++z) {
+        const unsigned win=(mask>>z)&1, tie=(mask>>(4+z))&1, eq=at>>16;
+        if (win || (tie && eq<need)) ids[(at&65535u)+min(eq,need)]=1024*b+4*tid+z;
+        at+=win | (tie<<16);
+      }
+    }
+    const unsigned used = (total & 65535u) + min(total >> 16, need);
+    for (unsigned i = used + tid; i < unsigned(k); i += 256) ids[i] = -1;
+    return;
+  }
   unsigned greater = 0, equal = 0;
 #pragma unroll 1
   for (int b = 0; b < Blocks; ++b) {

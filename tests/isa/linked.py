@@ -8,6 +8,13 @@ import subprocess
 import sys
 
 
+GPU_PROGRAMS = frozenset("""
+    linear gdp dsa ops parity g64 kld batch_decode routed_grouped_moe sparse_w2 tree vision huffman
+    native_prefill native_wide native_scan native_attend native_experts native_select native_gather
+    native_tile native_decode native_fused native_head dflash2 native_model kld_long rollback
+""".split())
+
+
 def kernel_count(bundle):
     # Each uncompressed gfx1151 code object has one NT_AMDGPU_METADATA note.
     # ROCm 10.2 emits a MessagePack map starting with the kernel array. Check
@@ -36,6 +43,9 @@ def kernel_count(bundle):
                              (b".vgpr_spill_count", 0), (b".wavefront_size", 32)):
             key = bytes([0xa0 | len(field)]) + field
             assert data.count(key) == data.count(key + bytes([value])) == count, field
+        # A zero fixed segment alone does not exclude dynamic stack use.
+        key = b"\xb3.uses_dynamic_stack"
+        assert data.count(key) == data.count(key + b"\xc2") == count, "AMDGPU dynamic stack"
         total += count
     return total
 
@@ -76,12 +86,64 @@ def verify_updates(bundle, mask, wave10):
     assert seen == {(r, k) for r in (8, 10) for k in (1536, 4096)}, seen
 
 
-def verify_index_scans(bundle, mask):
+def vgpr_count(bundle, m):
+    # Read the kernel's own note. An adjacent kernel's count must never
+    # satisfy a missing, duplicated or malformed register field.
+    end = bundle.find(b"\xaf.wavefront_size", m.end(), m.end() + 768)
+    assert end > m.end()
+    fields = bundle[m.end():end]
+    key = b"\xab.vgpr_count"
+    assert b"\xa5.name" not in fields and fields.count(key) == 1
+    raw = fields.split(key)[1]
+    assert raw and (0 < raw[0] < 128 or (raw[0] == 0xcc and len(raw) >= 2))
+    value = raw[1] if raw[0] == 0xcc else raw[0]
+    return value
+
+
+def verify_index_scans(bundle, mask, wave12):
     """Distinguish both paired index specializations from the scalar scan."""
     name = (rb"\xa5\.name\xd9._ZN8crucible9nemochonk7kernels10dsa_detail12index_scores"
             rb"ILi6ENS0_3gpu(9IndexRuns|10IndexPairs)ELb0EEE")
     expected = [b"10IndexPairs", b"9IndexRuns"] if mask & 32 else [b"10IndexPairs"]
-    assert sorted(re.findall(name, bundle, re.S)) == expected, "wrong paired index scans"
+    scans = list(re.finditer(name, bundle, re.S))
+    assert sorted(m[1] for m in scans) == expected, "wrong paired index scans"
+    counts = {}
+    for m in scans:
+        ragged = m[1] == b"9IndexRuns"
+        size = 8256 if ragged else 16512
+        check_lds(bundle, m.start(), size if wave12 & 1 else 0, m[1])
+        value = vgpr_count(bundle, m)
+        limit = (73 if ragged else 69) if wave12 & 1 else (170 if ragged else 166)
+        assert 0 < value <= limit, (m[1], value, limit)
+        counts["IndexRuns" if ragged else "IndexPairs"] = value
+    return counts
+
+
+def verify_outputs(bundle, wave13):
+    """Match the native output kernels in the linked plugin, including LDS and VGPR fields."""
+    name = rb"\xa5\.name\xd9._ZN8crucible9nemochonk7kernels13native_decode7OutputsILi(6|8|10|12|16)EEE"
+    caps = {6: 116, 8: 144, 10: 165, 12: 183, 16: 214} if wave13 & 1 else {
+        6: 169, 8: 157, 10: 174, 12: 189, 16: 225}
+    records = {}
+    for m in re.finditer(name, bundle, re.S):
+        width = int(m[1])
+        assert width not in records, width
+        check_lds(bundle, m.start(), 12288 if width == 10 else 8192, width)
+        value = vgpr_count(bundle, m)
+        assert 0 < value <= caps[width], (width, value, caps[width])
+        records[width] = value
+    assert records.keys() == caps.keys(), records
+    return records
+
+
+def verify_queues(bundle):
+    """Both the single-slot and ragged launch must contain the fused route block."""
+    name = (rb"\xa5\.name\xd9._ZN8crucible9nemochonk7kernels10dsa_detail3mqaINS1_8DsaKvRowELb0E"
+            rb"(NS1_8DsaBatchENS0_3gpu|NS0_3gpu13AttentionViewENS5_)14AttentionQueueEEE")
+    queues = list(re.finditer(name, bundle, re.S))
+    assert len(queues) == len({m[1] for m in queues}) == 2, "missing or duplicate attention queue"
+    for m in queues:
+        check_lds(bundle, m.start(), 17440, "attention queue")
 
 
 def verify(build):
@@ -101,10 +163,15 @@ def verify(build):
     w8 = read_mask(8, 255)
     w9 = read_mask(9, 255)
     w10 = read_mask(10, 255)
+    w11 = read_mask(11, 255)
+    w12 = read_mask(12, 255)
+    w13 = read_mask(13, 255)
     # ROCm 10.2 emits all 13 ten-row specializations and both by-value
     # staging kernels even when W9=0 selects the old host launch policy.
-    expected = 915 + int(bool(w8 & 32)) + 13 + 2 + 1
-    assert len(tests) == 28 and (build / "bin/nemochonk_native_model_gpu") in tests
+    expected = 915 + int(bool(w8 & 32)) + 13 + 2 + 1 + 2
+    required = {f"nemochonk_{unit}_gpu" for unit in GPU_PROGRAMS}
+    actual = {target.name for target in tests}
+    assert len(tests) == len(required) == 28 and actual == required, (required - actual, actual - required)
     kernels = 0
     for target in [reference, plugin, *tests]:
         data = target.read_bytes()
@@ -126,11 +193,15 @@ def verify(build):
         if target == plugin:
             assert count == expected, (count, expected)
             verify_updates(data[offset:offset + size], w9, w10)
-            verify_index_scans(data[offset:offset + size], w8)
+            counts = verify_index_scans(data[offset:offset + size], w8, w12)
+            print("Linked index .vgpr_count", counts)
+            verify_queues(data[offset:offset + size])
+            if (read_mask(7, 239), w8, w9, w10, w11, w12) == (239, 255, 255, 255, 255, 255):
+                print("Linked Outputs .vgpr_count", verify_outputs(data[offset:offset + size], w13))
         else:
             kernels += count
     assert b"crucible_plugin_v1" in subprocess.check_output(["readelf", "--dyn-syms", "-W", plugin])
-    print(f"Verified plugin ({expected} kernels), CPU reference and {len(tests)} gfx1151 binaries "
+    print(f"Verified plugin ({expected} kernels, W11={w11}, W12={w12}, W13={w13}), CPU reference and {len(tests)} gfx1151 binaries "
           f"({kernels} test kernel records including duplicates), zero scratch and spills")
 
 

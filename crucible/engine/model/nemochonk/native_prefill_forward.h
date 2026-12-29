@@ -378,6 +378,7 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
   }
 
   const bool compact = native_prefill_.mode != trunk::NativePrefill::kAllFp32Gdp;
+  Require(compact || size_t(m)*kernels::kGdpInput<=std::size(a_->expert_mid),"FP32 GDP capacity exceeded");
   auto* packed = reinterpret_cast<uint16_t*>(input_panel ? a_->x : a_->gpu.prepared);
   if (!input_panel) {
     native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
@@ -776,19 +777,22 @@ inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_
       }
       {
         native_prefill_detail::EventTimer tm(prof ? &prof->expand_huff_ms : nullptr);
-        HIP_OK(np::ExpandHuffman<3072>(w.down.lossless, Tiles()));
+        static_assert(size_t(kLatent + kExperts) * kWidth <= kTileWords);
+        if (wave12::expand_pair) HIP_OK(np::ExpandWrapper(w.down.lossless, w.gate.lossless, Tiles()));
+        else HIP_OK(np::ExpandHuffman<3072>(w.down.lossless, Tiles()));
       }
       {
         native_prefill_detail::EventTimer tm(prof ? &prof->tile_moe_wrap_ms : nullptr);
         HIP_OK((np::ProjectHuffmanTiles<3072, false>(w.down.lossless, packed, a_->down, m, kLatent, Tiles(), true)));
       }
-      {
+      if (!wave12::expand_pair) {
         native_prefill_detail::EventTimer tm(prof ? &prof->expand_huff_ms : nullptr);
         HIP_OK(np::ExpandHuffman<3072>(w.gate.lossless, Tiles()));
       }
       {
         native_prefill_detail::EventTimer tm(prof ? &prof->tile_moe_wrap_ms : nullptr);
-        HIP_OK((np::ProjectHuffmanTiles<3072, false>(w.gate.lossless, packed, a_->routing, m, kExperts, Tiles(), true)));
+        auto* gate = Tiles() + (wave12::expand_pair ? size_t(kLatent) * kWidth : 0);
+        HIP_OK((np::ProjectHuffmanTiles<3072, false>(w.gate.lossless, packed, a_->routing, m, kExperts, gate, true)));
       }
     } else {
       gpu::ProjectLossless(&a_->gpu, w.gate.lossless, a_->shortcut, a_->routing, m, kExperts, kWidth);
@@ -834,9 +838,7 @@ inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_
           reinterpret_cast<uint16_t*>(a_->mixture),
           a_->gpu.activation, a_->gpu.tiles, a_->gpu.perm, a_->gpu.ordinal, m));
     } else {
-      gpu::Experts(&a_->gpu, w.table, a_->indices, a_->down, a_->expert_mid, a_->gpu.expert_out, m,
-                   false, prefill_, false);
-      gpu::MixAndNormalize(a_->mixture, a_->gpu.expert_out, a_->weights, w.norm, m);
+      ProjectAndMix(w, m);
     }
   };
 

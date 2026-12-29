@@ -9,6 +9,7 @@
 // The 32 lanes of the wave share one stream of 32-bit words. Before each group of three pairs, every lane with at most
 // 32 bits left takes the next word, in lane order. So no lane needs a start offset.
 #pragma once
+#include <memory>
 #include "wave7.h"
 #include "formats.h"
 #include "huffman.h"
@@ -183,8 +184,12 @@ inline void Encode(const uint16_t* w,unsigned k,unsigned rows,bool mx,const std:
 }  // namespace detail
 
 // Replace the sources of an MXFP8 matrix by the values of the format, one power of two per 32 weights.
-template<bool Fast=wave10::encode>
-inline void RoundMx8(std::span<uint16_t> w,std::span<const float> scales) {
+template<bool Fast, bool Count=false, bool Fixed=false>
+inline void RoundGroups(std::span<const uint16_t> w,std::span<const float> scales,
+                        uint16_t* dst,uint32_t* counts=nullptr) {
+  // Only PackRows supplies whole, disjoint groups. The standalone
+  // in-place converter also accepts a partial last group.
+  static_assert(!Fixed || Count);
   static const auto values=[] {
     std::array<float,256> v;
     for (int c=0;c<256;++c) {
@@ -202,19 +207,31 @@ inline void RoundMx8(std::span<uint16_t> w,std::span<const float> scales) {
     // subnormals, extreme scales and malformed input (validated later).
     const bool direct=Fast && format::ValidQScale(s) && e>=7 && e<=246;
     const unsigned lower=(e-6)<<7, upper=((e+8)<<7)+96;
-    for (auto& v:w.subspan(base,std::min<size_t>(32,w.size()-base))) {
+    const size_t count=Fixed ? 32 : std::min<size_t>(32,w.size()-base);
+    const auto* src=w.data()+base;
+    auto* out=dst+base;
+    for (size_t i=0;i<count;++i) {
+      const auto v=src[i];
       const unsigned mag=v&0x7fffu;
       if (direct && mag>=lower && mag<0x7f80u) {
         const unsigned rounded=(mag+7u+((mag>>4)&1u))&~15u;
-        v=uint16_t((v&0x8000u)|std::min(rounded,upper));
-      } else v=format::Bfloat(values[format::EncodeE4(format::Expand(v)/s)]*s);
+        out[i]=uint16_t((v&0x8000u)|std::min(rounded,upper));
+      } else out[i]=format::Bfloat(values[format::EncodeE4(format::Expand(v)/s)]*s);
     }
+    // Count before this 64-byte line leaves the producer's cache.
+    if constexpr (Count)
+      for (size_t i=0;i<count;i+=2) ++counts[detail::Symbol(out+i,true)];
   }
 }
 
+template<bool Fast=wave10::encode>
+inline void RoundMx8(std::span<uint16_t> w,std::span<const float> scales) {
+  RoundGroups<Fast>(w,scales,w.data());
+}
+
 // w holds rows of k BF16 values. The output does not depend on jobs, the number of threads.
-template<bool Grouped=wave10::encode>
-inline Packed Pack(std::span<const uint16_t> w,unsigned k,bool mx,unsigned jobs=1) {
+template<bool Grouped,bool Round,bool Fixed=false>
+inline Packed PackRows(std::span<const uint16_t> w,unsigned k,bool mx,unsigned jobs,std::span<const float> scales) {
   if (!k || k%kStep || w.empty() || w.size()%k || w.size()/k>huffman::kMaxRows)
     throw std::invalid_argument("invalid strand shape");
   Packed out{unsigned(w.size()/k),k,mx,{},{},{}};
@@ -223,12 +240,23 @@ inline Packed Pack(std::span<const uint16_t> w,unsigned k,bool mx,unsigned jobs=
   const auto set_of=[&](unsigned j) { return unsigned(uint64_t(sets)*j/jobs); };
   const auto row_of=[&](unsigned j) { return size_t(std::min(set_of(j)*rows_per,out.n)); };
 
+  std::unique_ptr<uint16_t[]> rounded;
+  if constexpr (Round) {
+    static_assert(kStep%32==0);
+    if (scales.size()!=w.size()/32) throw std::invalid_argument("invalid MXFP8 strand scales");
+    rounded=std::make_unique_for_overwrite<uint16_t[]>(w.size());
+  }
   std::vector<std::vector<uint32_t>> counts(jobs);
   huffman::RunJobs(jobs,[&](unsigned j) {
     std::vector<uint32_t> c(detail::kLiteral+1);
-    for (size_t i=row_of(j)*k;i<row_of(j+1)*k;i+=2) ++c[detail::Symbol(&w[i],mx)];
+    const size_t first=row_of(j)*k, end=row_of(j+1)*k;
+    if constexpr (Round)
+      RoundGroups<Grouped,true,Fixed>(w.subspan(first,end-first),scales.subspan(first/32,(end-first)/32),
+                                rounded.get()+first,c.data());
+    else for (size_t i=first;i<end;i+=2) ++c[detail::Symbol(&w[i],mx)];
     counts[j]=std::move(c);
   });
+  if constexpr (Round) w={rounded.get(),w.size()};
   for (unsigned j=1;j<jobs;++j)
     for (size_t s=0;s<counts[0].size();++s) counts[0][s]+=counts[j][s];
   const auto codes=detail::Train(std::move(counts[0]),out.table);
@@ -257,6 +285,18 @@ inline Packed Pack(std::span<const uint16_t> w,unsigned k,bool mx,unsigned jobs=
   });
   out.starts.back()=uint32_t(base[jobs]/kLine);
   return out;
+}
+
+template<bool Grouped=wave10::encode>
+inline Packed Pack(std::span<const uint16_t> w,unsigned k,bool mx,unsigned jobs=1) {
+  return PackRows<Grouped,false>(w,k,mx,jobs,{});
+}
+
+// Leave the BF16 upload source intact. Training and strip encoding share
+// exactly the same partitioning and merge order as ordinary Pack.
+template<bool Grouped=wave10::encode,bool Fixed=wave13::fixed_mx8>
+inline Packed PackMx8(std::span<const uint16_t> w,std::span<const float> scales,unsigned k,unsigned jobs=1) {
+  return PackRows<Grouped,true,Fixed>(w,k,true,jobs,scales);
 }
 
 // The reference reader. The decode kernels follow the same steps, one wave per strand.

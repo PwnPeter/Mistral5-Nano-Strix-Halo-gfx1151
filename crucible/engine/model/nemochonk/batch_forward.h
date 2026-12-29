@@ -168,11 +168,14 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
       auto& w=windows[order[i]];
       int at=i;
       for (int j=0;j<3 && i<count[j];++j) {
-        // The adaptive planner has already shortened cold slots before GPU work.
-        // Do not discard paid-for proposals a second time on the old logit-lead rule.
+        // C2/C3 keep the compact on-device chain. Trim its verified width
+        // using only this request, phase and active decoder count.
         if (!(steps[at].lead>=0) || unsigned(steps[at].token)>=kVocab) break;
-        const auto action=rows[order[i]].adaptive
-            ? DraftAction::Continue : PlanDraft(j,steps[at].lead,kNativeBar);
+        const auto& row=rows[order[i]];
+        const bool price=wave11::slot_bar && row.adaptive && !row.budgeted &&
+                         (active==2 || active==3) && row.tail_batch==active;
+        const auto action=price ? PlanDraft(j,steps[at].lead,kNativeBar*SlotDraftBar(row.tail_ema))
+            : row.adaptive ? DraftAction::Continue : PlanDraft(j,steps[at].lead,kNativeBar);
         if (action!=DraftAction::Discard) w.input[w.count++]=steps[at].token;
         if (action!=DraftAction::Continue) break;
         at+=count[j];

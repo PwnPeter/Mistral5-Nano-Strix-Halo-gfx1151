@@ -36,12 +36,23 @@ __global__ void __launch_bounds__(512) PackIndexedRoute(
 }
 
 // C1 has one mapping for every branch, so the launch can carry it by
-// value. Index pairs share key loads only. Each query keeps its own
+// value. Index runs share key loads only. Each query keeps its own
 // causal limit. Mask siblings before selection, as in Cache::Attend.
 struct IndexPairs : k::DsaBatch {
+  static constexpr int kMaxWidth = kLookupRows;
+  static_assert(kMaxWidth<=8);
   uint8_t runs[(kLookupRows+1)/2];
+  int Group(int rows) {
+    if constexpr (wave12::multi_index) {
+      runs[0]=uint8_t((rows-1)<<5);
+      return 1;
+    }
+    for (int r=0;r<rows;r+=2) runs[r/2]=uint8_t(r | (r+1<rows ? 128 : 0));
+    return (rows+1)/2;
+  }
 };
-inline void AttendIndexed(AttentionScratch* a,CacheRow cache,const float* q,float* out,int rows,TreeFork fork) {
+inline void AttendIndexed(AttentionScratch* a,CacheRow cache,const float* q,float* out,int rows,TreeFork fork,
+                          AttentionQueue queue={}) {
   using namespace k::dsa_detail;
   constexpr int splits=AttentionScratch::kSplits, count=k::kDsaTopK;
   const int context=cache.pos+rows;
@@ -50,8 +61,8 @@ inline void AttendIndexed(AttentionScratch* a,CacheRow cache,const float* q,floa
   const k::DsaBatch batch{rows,context,cache.pos,cache.page_ids,cache.kv_segs,cache.idx_segs};
   if (wave8::decode && rows>=2 && context>=kMwgMinContext) {
     IndexPairs plan{batch,{}};
-    for (int r=0;r<rows;r+=2) plan.runs[r/2]=uint8_t(r | (r+1<rows ? 128 : 0));
-    index_scores<6,IndexPairs><<<dim3((context+63)/64,(rows+1)/2),128>>>(a->queries,cache.pages,a->scores,plan);
+    const int groups=plan.Group(rows);
+    index_scores<6,IndexPairs><<<dim3((context+63)/64,groups),128>>>(a->queries,cache.pages,a->scores,plan);
     HIP_OK(hipGetLastError());
   } else HIP_OK((k::launch_dsa_index_scores<6,false>(a->queries,cache.pages,a->scores,batch,nullptr)));
   if (fork.Branched()) {
@@ -60,9 +71,7 @@ inline void AttendIndexed(AttentionScratch* a,CacheRow cache,const float* q,floa
   }
   HIP_OK(k::launch_dsa_select_fast(a->scores,a->ids,batch,rows,count,a->retained,sizeof(a->retained),nullptr));
   auto* partials=reinterpret_cast<Partial*>(a->partials);
-  mqa<k::DsaKvRow,false><<<dim3(splits,rows),512>>>(q,static_cast<const k::DsaKvRow*>(cache.kv),a->ids,
-                                                     out,nullptr,batch,count,splits,partials);
-  HIP_OK(hipGetLastError());
+  TargetAttention(q,static_cast<const k::DsaKvRow*>(cache.kv),a->ids,out,batch,count,splits,rows,partials,queue);
   merge<PrepareMx><<<rows*16,256>>>(partials,out,nullptr,splits);
   HIP_OK(hipGetLastError());
 }
@@ -103,7 +112,7 @@ __global__ void __launch_bounds__(512) PackRoute(CacheRows cache,const float* ke
 template<bool Draft,class RouteArg=Routing>
 inline void DecodeAttention(AttentionScratch* a,CacheRows cache,const float* q,const float* key,
                             const float* value,vector_ops::Normalize index,float* out,
-                            int rows,int context,RouteArg route,TreeFork fork={}) {
+                            int rows,int context,RouteArg route,TreeFork fork={},AttentionQueue queue={}) {
   using namespace k::dsa_detail;
   int* ids=fork.Branched() ? a->ids : nullptr;
   PackRoute<Draft,RouteArg><<<route.down ? 2*rows : rows,512>>>(cache,key,value,index,rows,route,ids,fork);
@@ -116,11 +125,13 @@ inline void DecodeAttention(AttentionScratch* a,CacheRows cache,const float* q,c
   const dim3 grid(splits,rows);
   if (cache.batch) {
     AttentionView view{cache.batch,context};
-    mqa<Row,false><<<grid,512>>>(q,nullptr,nullptr,out,nullptr,view,context,splits,partials);
+    if constexpr (Draft) mqa<Row,false><<<grid,512>>>(q,nullptr,nullptr,out,nullptr,view,context,splits,partials);
+    else TargetAttention(q,nullptr,nullptr,out,view,context,splits,rows,partials,queue);
   } else {
     k::DsaBatch batch{rows,context,cache.first.pos,cache.first.page_ids,cache.first.kv_segs,cache.first.idx_segs};
-    mqa<Row,false><<<grid,512>>>(q,static_cast<const Row*>(cache.first.kv),ids,out,nullptr,
-                                 batch,context,splits,partials);
+    const auto* kv=static_cast<const Row*>(cache.first.kv);
+    if constexpr (Draft) mqa<Row,false><<<grid,512>>>(q,kv,ids,out,nullptr,batch,context,splits,partials);
+    else TargetAttention(q,kv,ids,out,batch,context,splits,rows,partials,queue);
   }
   HIP_OK(hipGetLastError());
   if (splits>1) merge<PrepareMx><<<rows*16,256>>>(partials,out,nullptr,splits);

@@ -21,6 +21,8 @@
 #include "kernels/native_wide.h"
 #endif
 
+#include "workspace.h"
+
 namespace crucible::nemochonk {
 #ifdef NEMOCHONK_TRUNK_CAPTURE
 // Only the offline calibration TU observes exact pre-projection buffers.
@@ -101,52 +103,6 @@ inline RoutedPlan MakeRoutedPlan(int remaining,int capacity,RouteAt route_at,con
   return plan;
 }
 
-struct Workspace {
-#ifdef __HIPCC__
-  // Each sidecar pair joins before the next use of an alias. Readout
-  // replaces the last shortcut. Teacher forcing keeps that hidden row live
-  // until it copies the next anchor, but does not use the target streams.
-  union {
-    // FP32 streams only exist during exact passes and short verification.
-    float streams[std::max(kExactChunk,gpu::kBatchRows)*3*kWidth];
-    uint16_t packed_streams[kChunk*3*kWidth];
-    float residual[kChunk*kWidth];
-  };
-  union { float shortcut[kChunk*kWidth]; float hidden[kChunk*kWidth]; };
-  float x[kChunk*kWidth], update[kChunk*kWidth], anchor[kWidth], feedback[kWidth];
-  union { float heads[kChunk*4096]; float routed[kChunk*kWidth]; float temp[kChunk*kWidth]; };
-  // W1 writes BF16 for prefill. Decode and the exact path fit their FP32
-  // intermediates in the same bytes. The fused GDP input also fits here.
-  union {
-    float expert_mid[kChunk*kTop*kInner/2];
-    float mid[kChunk*kDenseWidth];
-    float q[kChunk*4096];
-    float concat[kChunk*2*kWidth];
-  };
-  // Exact GDP and panel attention reuse K/V at different row widths.
-  float k[std::max(kExactChunk*9216,kChunk*256)], v[std::max(kExactChunk*4608,kChunk*256)];
-  static_assert(kExactChunk<=kChunk/2);
-  float gate[kExactChunk*1536], decay[kExactChunk*24], beta[kExactChunk*72];
-  float iq[kChunk*512], ik[kChunk*128], iw[kChunk*4];
-  float routing[kChunk*kExperts], down[kChunk*kLatent], mixture[kChunk*kLatent];
-  gpu::Scratch gpu;
-#else
-  // The target hidden rows survive draft teacher forcing. Proposal rows never replace the anchor.
-  float streams[kChunk*3*kWidth], hidden[kChunk*kWidth], anchor[kWidth], feedback[kWidth];
-  float concat[kChunk*2*kWidth], residual[kChunk*kWidth];
-  float x[kChunk*kWidth], shortcut[kChunk*kWidth], update[kChunk*kWidth];
-  float q[kChunk*4096], k[kChunk*9216], v[kChunk*4608], heads[kChunk*4096];
-  float gate[kChunk*1536], decay[kChunk*24], beta[kChunk*72];
-  float temp[kChunk*kWidth], iq[kChunk*512], ik[kChunk*128], iw[kChunk*4];
-  float mid[kChunk*kDenseWidth], routing[kChunk*kExperts], down[kChunk*kLatent];
-  float mixture[kChunk*kLatent], routed[kChunk*kWidth];
-  float expert_mid[kMaxRouteK*kInner], expert_out[kMaxRouteK*kLatent];
-#endif
-  float weights[kChunk*kTop];
-  int indices[kChunk*kTop];
-  static constexpr int kLogitRows=kLookupRows;
-  float logits[kLogitRows*kVocab];
-};
 inline constexpr size_t kBank = kGdp * gdp_state_bytes();
 static_assert(gdp_scratch_bytes() == 0 && kBank == 31653888);
 #ifdef __HIPCC__
@@ -157,8 +113,13 @@ static_assert(kChunk!=16384 || sizeof(Workspace) <= kWorkspaceBudget - (576ULL<<
 // Padding is local to transposed BF16 scratch. Q/O share the tile
 // allocation with the expanded matrix, not with the live K/V input.
 static_assert(kernels::g64::PanelRows(kChunk)==kChunk);
-static_assert(sizeof(gpu::Scratch::prepared)>=size_t(kChunk)*kDenseWidth*sizeof(uint16_t));
-static_assert(sizeof(gpu::Scratch::prepared)>=4*size_t(kChunk)*kWidth*sizeof(uint16_t));
+static_assert(sizeof(gpu::Scratch::prepared)>=size_t(kChunk)*4096*sizeof(float));
+static_assert(sizeof(Workspace::concat)>=2*size_t(kChunk)*kWidth*sizeof(float));
+static_assert(sizeof(Workspace::expert_mid)>=size_t(kChunk)*kernels::kGdpInput*sizeof(uint16_t));
+static_assert(sizeof(Workspace::expert_mid)>=size_t(kChunk)*kTop*(kInner+kInner/32));
+static_assert(sizeof(Workspace::expert_mid)>=size_t(kernels::linear::kShortPass)*kTop*kInner*sizeof(uint16_t));
+static_assert(sizeof(gpu::Scratch::expert_out)>=size_t(kChunk)*kTop*kLatent*sizeof(uint16_t));
+static_assert(sizeof(Workspace::mid)>=4*size_t(kChunk)*kWidth*sizeof(uint16_t));
 static_assert(sizeof(Workspace::mid)>=size_t(kChunk)*kDenseWidth*sizeof(uint16_t));
 // The stock Q and O projections put their packed input behind the expanded matrix.
 // The preceding FFN can expand a 12,288 x 3,072 matrix at the front.
@@ -883,12 +844,12 @@ class Network final : public Model {
     if (pass_) Require(m>0 && m<=gpu::kBatchRows && rows==m,"invalid packed target");
     else
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 &&
-            rows <= std::min(m, dflash_active_ ? dflash::kBlockRows : Workspace::kLogitRows),
+            rows <= std::min(m, dflash_active_ ? dflash::kBlockRows : Workspace::kTargetLogitRows),
             "invalid target span");
     pass_wait_.Begin(m > kernels::linear::kShortPass);
 #else
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 &&
-            rows <= std::min(m, dflash_active_ ? dflash::kBlockRows : Workspace::kLogitRows),
+            rows <= std::min(m, dflash_active_ ? dflash::kBlockRows : Workspace::kTargetLogitRows),
             "invalid target span");
     if (dflash_active_) {
       dflash_cpu_taps_.assign(size_t(m) * size_t(dflash_geom_.FeatureWidth()), 0.0f);
@@ -1296,16 +1257,17 @@ class Network final : public Model {
     constexpr int slots=sizeof(Workspace::expert_mid)/sizeof(float)/kInner;
     return {a_->gpu.tiles,a_->gpu.perm,a_->gpu.ordinal,a_->indices+slots};
   }
-  // Keep the existing workspace. FP32 W1 fits half as many routes as the
-  // BF16 panels. Split only expert work, never attention or recurrent state.
+  // Split only fallback expert work, never attention or recurrent state.
+  // Each FP32 result and its route ID still cover the same complete row.
   void RoutedMixture(const ExpertWeights& w,int m,kernels::routed::Shared shared={}) {
     const bool panel=!exact_ && prefill_;
     constexpr int slots=sizeof(Workspace::expert_mid)/sizeof(float)/kInner;
     static_assert(kTreeMaxRows<=gpu::kBatchRows && gpu::kBatchRows*kMaxRouteK<=slots);
-    static_assert(2*slots==kChunk*kTop);
+    constexpr int panel_slots=gpu::kExpertPanelRows*kTop;
+    static_assert(panel_slots<=2*slots && slots<=panel_slots);
     static_assert(sizeof(Workspace::indices)>=2*slots*sizeof(int) && sizeof(Workspace::weights)>=2*slots*sizeof(float));
-    static_assert(sizeof(gpu::Scratch::expert_out)>=2*slots*kLatent*sizeof(float));
-    const int capacity=panel ? 2*slots : slots;
+    static_assert(sizeof(gpu::Scratch::expert_out)>=panel_slots*kLatent*sizeof(float));
+    const int capacity=panel ? panel_slots : slots;
     std::vector<int32_t> dumped_ids;
     const bool dump=RouteDumpActive();
     const float* alt_bias=ThinkingBias(w);
@@ -1351,6 +1313,23 @@ class Network final : public Model {
     Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
   }
 
+  // Only used outside the full native BF16 prompt path. IDs and weights
+  // stay in token order. Grouping and W2 scratch restart at each panel.
+  void ProjectAndMix(const ExpertWeights& w,int m) {
+    for (int first=0;first<m;first+=gpu::kExpertPanelRows) {
+      const int rows=std::min(m-first,gpu::kExpertPanelRows);
+      auto* out=a_->gpu.expert_out;
+      auto* mix=a_->mixture+first*kLatent;
+      const auto* weights=a_->weights+first*kTop;
+      gpu::Experts(&a_->gpu,w.table,a_->indices+first*kTop,a_->down+first*kLatent,
+                   a_->expert_mid,out,rows,exact_,prefill_,pass_!=nullptr);
+      if (exact_) {
+        Ops::Mix(mix,out,weights,kLatent,rows);
+        Norm(mix,mix,w.norm,rows,kLatent);
+      } else gpu::MixAndNormalize(mix,out,weights,w.norm,rows);
+    }
+  }
+
   void MaterializeLive(SlotState& s) {
     if (s.gdp_map.Canonical()) return;
     gpu::Materialize(s.live.Data(), s.saved.Data(), s.gdp_map);
@@ -1359,7 +1338,7 @@ class Network final : public Model {
   void FinishDense(const DenseWeights&,int,size_t);
   void DecodeGdp(const RecurrentWeights&,int,int,const ExpertWeights*);
   // The fused passes over the checkpoint weights. native_fused.h has the grids.
-  template<int K> void NativeUpdate(const gpu::nd::Strands&,int,const ExpertWeights*);
+  template<int K> void NativeUpdate(const gpu::nd::Strands&,int,const ExpertWeights*,bool grouped=false);
   void NativeGdpInputs(const RecurrentWeights&,int,const ExpertWeights*);
   void NativeRoute(const ExpertWeights&,int);
   void NativeDecodeAttention(const AttentionWeights&,int,int,int,const ExpertWeights&);
@@ -1505,7 +1484,7 @@ class Network final : public Model {
       return BatchHead(h,m);
     }
     compacted_=false;
-    if (m > Workspace::kLogitRows || dflash_wide_verify_) {
+    if (m > Workspace::kTargetLogitRows || dflash_wide_verify_) {
       dflash_wide_logits_ = true;
       host_.clear();
       logit_rows_ = m;
@@ -1537,7 +1516,7 @@ class Network final : public Model {
 #else
     host_.resize(size_t(m) * size_t(kVocab));
     Linear(host_.data(),h,plan_.head,nullptr,m,kVocab,kWidth);
-    if (m <= Workspace::kLogitRows) {
+    if (m <= Workspace::kTargetLogitRows) {
       std::memcpy(a_->logits, host_.data(), host_.size() * sizeof(float));
     }
     logit_rows_ = m;
@@ -1573,6 +1552,11 @@ class Network final : public Model {
   }
   const float* Prepare(const float* x, int count) {
 #ifdef __HIPCC__
+    if (gpu::kCompactWork && x==a_->concat && size_t(count)>std::size(a_->gpu.prepared)) {
+      Require(size_t(count)<=std::size(a_->concat),"MTP concatenation capacity exceeded");
+      HIP_OK(kernels::PrepareInput(x,a_->concat,count,!w_.RawBf16(),nullptr));
+      return a_->concat;
+    }
     Require(size_t(count)<=std::size(a_->gpu.prepared),"prepared input capacity exceeded");
     HIP_OK(kernels::PrepareInput(x,a_->gpu.prepared,count,!w_.RawBf16(),nullptr));
     return a_->gpu.prepared;
@@ -1943,7 +1927,7 @@ class Network final : public Model {
       Bf(a_->routing,a_->shortcut,w.gate,m,kExperts,kWidth,false);
       Bf(a_->down,a_->shortcut,w.down,m,kLatent,kWidth,false);
     }
-    auto table = w.table;
+    [[maybe_unused]] auto table = w.table;
 #ifdef __HIPCC__
     if (!draft && DynamicRouted(m)) RoutedMixture(w,m);
     else {
@@ -1951,11 +1935,7 @@ class Network final : public Model {
       if (exact_) Ops::Route(a_->indices,a_->weights,a_->routing,bptr,m);
       else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,bptr,a_->down,m);
       if (!draft && RouteDumpActive()) DumpGpuIndices(w.moe_index,m,false);
-      gpu::Experts(&a_->gpu,table,a_->indices,a_->down,a_->expert_mid,a_->gpu.expert_out,m,exact_,prefill_,pass_!=nullptr);
-      if (exact_) {
-        Ops::Mix(a_->mixture,a_->gpu.expert_out,a_->weights,kLatent,m);
-        Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
-      } else gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m);
+      ProjectAndMix(w,m);
     }
 #else
     std::vector<int32_t> dumped_ids;
