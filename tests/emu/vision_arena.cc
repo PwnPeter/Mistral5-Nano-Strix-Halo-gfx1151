@@ -26,6 +26,28 @@ void CheckPipeline() {
     source.Bind(key,t,file,size_t(i++)*extent*2);
     return nullptr;
   });
+  // Alternate a failing helper with a failing caller. A new generation
+  // must never inherit an error, a write or a completion from the old one.
+  {
+    VisionIoPool pool;
+    std::array<uint16_t,4> data{};
+    VisionIoPool::Read jobs[4];
+    for (int j=0;j<4;++j) jobs[j]={file.get(),size_t(j)*extent*2,reinterpret_cast<uint8_t*>(&data[j]),2};
+    for (int failing:{3,0,1,2}) {
+      const auto offset=jobs[failing].offset;
+      jobs[failing].offset=file->size;
+      bool caught=false;
+      try { pool.Run(jobs); } catch (const std::runtime_error&) { caught=true; }
+      Require(caught,"vision read error swallowed");
+      jobs[failing].offset=offset;
+      data.fill(0);
+      pool.Run({jobs,1});
+      pool.Run({jobs,3});
+      pool.Run(jobs);
+      for (int j=0;j<4;++j) Require(data[j]==0x7000+j,"stale vision worker");
+    }
+    std::puts("PASS vision helper and caller failure, drain and pool reuse");
+  }
   tmp.reset();
   file.reset();
   auto ahead=source.ReadAhead(0,5);
@@ -83,6 +105,42 @@ void CheckPipeline() {
     const auto again=pipeline.Prime(source,1).get();
     Require(again[0].wq==other[0].wq && again[1].w3==other[1].w3 &&
             *again[1].w3==0x7011 && *next[1].w3==0x7008,"second lease lost a slot");
+  }
+  if (wave14::fast_vision_pool && count==2) {
+    // The extra advice excludes the two initial slots. Run the entire
+    // ring twice and cancel both a cold and a partially consumed request.
+    auto tail=source.ReadAhead(2,5);
+    for (int n:{0,1,5,5}) {
+      pipeline.Fetched();
+      gpu::vision_detail::VisionPrefetcher reader(pipeline,source,0,5);
+      bool rejected=false;
+      try { reader.Take(0,true); } catch (const std::runtime_error&) { rejected=true; }
+      Require(rejected,"out-of-order reader accepted");
+      for (int l=0;l<n;++l) {
+        const auto a=reader.Take(l,false);
+        const int base=0x7000+9*l;
+        Require(a.wq==(l%2 ? other : ready)[0].wq && *a.attention_norm==base &&
+                *a.wq==base+2 && a.wo[extent-1]==base+5,"pooled attention mismatch");
+        reader.Retire(l,false);
+        const auto f=reader.Take(l,true);
+        Require(f.w3==(l%2 ? other : ready)[1].w3 && *f.ffn_norm==base+1 &&
+                *f.w1==base+6 && f.w3[extent-1]==base+8,"pooled FFN mismatch");
+        reader.Retire(l,true);
+      }
+    }
+    if (tail.valid()) Require(tail.get()==3ULL*(7*extent+2)*2,"unexpected pooled advice range");
+    // A missing phase must propagate its exception and join a blocked producer.
+    bool failed=false;
+    try {
+      pipeline.Fetched();
+      gpu::vision_detail::VisionPrefetcher reader(pipeline,source,4,6);
+      for (int l=4;l<6;++l) for (bool ffn:{false,true}) {
+        reader.Take(l,ffn);
+        reader.Retire(l,ffn);
+      }
+    } catch (const std::out_of_range&) { failed=true; }
+    Require(failed,"missing pooled phase accepted");
+    std::puts("PASS pooled Pixtral ring, wrap, cancellation, repeat and producer failure");
   }
   // Force the actual HIP error path, independently of compile-time masks.
   // A single mapped layer must never prime two readers into the same bytes.

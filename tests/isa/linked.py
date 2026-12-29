@@ -100,7 +100,7 @@ def vgpr_count(bundle, m):
     return value
 
 
-def verify_index_scans(bundle, mask, wave12):
+def verify_index_scans(bundle, mask, wave12, wave14=0):
     """Distinguish both paired index specializations from the scalar scan."""
     name = (rb"\xa5\.name\xd9._ZN8crucible9nemochonk7kernels10dsa_detail12index_scores"
             rb"ILi6ENS0_3gpu(9IndexRuns|10IndexPairs)ELb0EEE")
@@ -110,7 +110,7 @@ def verify_index_scans(bundle, mask, wave12):
     counts = {}
     for m in scans:
         ragged = m[1] == b"9IndexRuns"
-        size = 8256 if ragged else 16512
+        size = (8192 if wave14 & 64 else 8256) * (1 if ragged else 2)
         check_lds(bundle, m.start(), size if wave12 & 1 else 0, m[1])
         value = vgpr_count(bundle, m)
         limit = (73 if ragged else 69) if wave12 & 1 else (170 if ragged else 166)
@@ -134,6 +134,31 @@ def verify_outputs(bundle, wave13):
         records[width] = value
     assert records.keys() == caps.keys(), records
     return records
+
+
+def verify_selection(bundle, wave13, wave14):
+    """Match the actual panel and vocabulary kernels, independently of labels."""
+    extra = 3 * 257 * 4 if wave14 & 128 else 0
+    shapes = [
+        (b"10dsa_detailL17CachedIndexScoresE", 16640, 116),
+        (b"10dsa_detailL13RegisterMergeE", 1064 + 18 * 32 + extra, 126 if extra else 128),
+        # The link build allocates 63 VGPRs here. Standalone clang emits 62.
+        (b"6screen7RescoreINS2_10NativeHeadE", 4112 if wave14 & 8 else 4096, 63 if wave14 & 8 else 64),
+    ]
+    for blocks, limit in ((16, 104 if extra else 103), (32, 198)):
+        size = 1064 + (blocks * 32 if wave13 & 64 else 0) + extra
+        shapes.append((f"13native_select6detailL9SelectRowILi{blocks}E".encode(), size, limit))
+    counts = {}
+    for symbol, size, limit in shapes:
+        pattern = rb"\xa5\.name\xd9._ZN8crucible9nemochonk7kernels" + symbol
+        matches = list(re.finditer(pattern, bundle, re.S))
+        assert len(matches) == 1, (symbol, "missing or duplicate")
+        m = matches[0]
+        check_lds(bundle, m.start(), size, symbol)
+        value = vgpr_count(bundle, m)
+        assert value <= limit, (symbol, value, limit)
+        counts[symbol.decode()] = value
+    return counts
 
 
 def verify_queues(bundle):
@@ -166,6 +191,7 @@ def verify(build):
     w11 = read_mask(11, 255)
     w12 = read_mask(12, 255)
     w13 = read_mask(13, 255)
+    w14 = read_mask(14, 255)
     # ROCm 10.2 emits all 13 ten-row specializations and both by-value
     # staging kernels even when W9=0 selects the old host launch policy.
     expected = 915 + int(bool(w8 & 32)) + 13 + 2 + 1 + 2
@@ -193,15 +219,16 @@ def verify(build):
         if target == plugin:
             assert count == expected, (count, expected)
             verify_updates(data[offset:offset + size], w9, w10)
-            counts = verify_index_scans(data[offset:offset + size], w8, w12)
+            counts = verify_index_scans(data[offset:offset + size], w8, w12, w14)
             print("Linked index .vgpr_count", counts)
             verify_queues(data[offset:offset + size])
             if (read_mask(7, 239), w8, w9, w10, w11, w12) == (239, 255, 255, 255, 255, 255):
+                print("Linked selection .vgpr_count", verify_selection(data[offset:offset + size], w13, w14))
                 print("Linked Outputs .vgpr_count", verify_outputs(data[offset:offset + size], w13))
         else:
             kernels += count
     assert b"crucible_plugin_v1" in subprocess.check_output(["readelf", "--dyn-syms", "-W", plugin])
-    print(f"Verified plugin ({expected} kernels, W11={w11}, W12={w12}, W13={w13}), CPU reference and {len(tests)} gfx1151 binaries "
+    print(f"Verified plugin ({expected} kernels, W11={w11}, W12={w12}, W13={w13}, W14={w14}), CPU reference and {len(tests)} gfx1151 binaries "
           f"({kernels} test kernel records including duplicates), zero scratch and spills")
 
 

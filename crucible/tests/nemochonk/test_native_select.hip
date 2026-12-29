@@ -126,8 +126,7 @@ bool CheckSelect(int queries, int context, int first, Scores kind, bool bench = 
 // Independent scalar ranking for the split decoder. Include a misaligned
 // score base, non-vector ID strides, and an odd final slice. Protect both
 // sides of the output and the minimum-size scratch allocation.
-bool CheckSplit(int context, int first, int top, int shift) {
-  constexpr int rows=5;
+bool CheckSplit(int context, int first, int top, int shift, int rows=5, bool unique=false) {
   const k::DsaBatch batch{rows,context,first};
   const auto bytes=k::dsa_detail::dsa_mwg_select_bytes(rows,context,top);
   if (!bytes) return false;
@@ -146,6 +145,9 @@ bool CheckSplit(int context, int first, int top, int shift) {
         case 3: row[i]=1.f+float((i*37)%509)*0x1p-23f; break;
         default: row[i]=i%137==0 ? 2.f : (i%7==0 ? INFINITY : -1.f); break;
       }
+      // Permutation at power-of-two lengths. Full-width ranks spread
+      // survivors across the entire set of split owners.
+      if (unique) row[i]=float((i*65537u+12345u)%unsigned(context));
       if (i<batch.visible(r) && std::isfinite(row[i])) order.push_back(i);
     }
     std::stable_sort(order.begin(),order.end(),[&](int a,int b) { return row[a]>row[b]; });
@@ -254,7 +256,7 @@ bool CheckCausalScores(int context, int kPass=1536, int kBatch=512, bool landmar
         batch = ns::CausalBatch(batch);
         // The register selector accepts <=32K. Test every bit of the
         // cached scores at 100K as well as the production streaming IDs.
-        if (context>ns::kSelectContext) {
+        if (context>ns::kSelectContext || context==1027) {
           const auto got=scores.Get();
           const auto& full=reference.at(r/kBatch);
           for (int i=0;i<kBatch;++i)
@@ -279,7 +281,7 @@ bool CheckCausalScores(int context, int kPass=1536, int kBatch=512, bool landmar
           ok &= ranked[ties]==site[i];
           if (r) ok &= ranked.back()==first+i+1;
         }
-        if (context>ns::kSelectContext) reference.push_back(scores.Get());
+        if (context>ns::kSelectContext || context==1027) reference.push_back(scores.Get());
       }
     }
   // Cross a real packed-window boundary, then reuse the retained keys for
@@ -312,9 +314,16 @@ int main(int argc, char** argv) {
   ok &= CheckSplit(100003,99998,257,1);
   ok &= CheckSplit(16385,2045,2048,1);
   ok &= CheckSplit(16384,-1,1,1);
+  // A 32-split wave, a 33-split fallback, a sparse ragged tail and
+  // a 25-split all-tie cutoff that must discard duplicates in order.
+  ok &= CheckSplit(131072,131071,2048,0,1,true);
+  ok &= CheckSplit(131073,131072,2048,1,1,true);
+  ok &= CheckSplit(100003,100002,2048,1,1);
+  ok &= CheckSplit(100003,2102,257,1,4,true);
   ok &= CheckCausalScores(32767,38,19);
   ok &= CheckCausalScores(100003,8,4);
   ok &= CheckCausalScores(100003,8,4,true);
+  ok &= CheckCausalScores(1027,1026,513);  // Fully masked 256-key blocks and partial edge.
   for (int context : {8192, 5001, 3000}) ok &= CheckCausalScores(context);
   for (const auto kind : {Scores::kPlain, Scores::kTies, Scores::kSomeInvalid, Scores::kFewValid}) {
     for (int n : {16385, 32771, 100003}) ok &= CheckStream(n, kind);

@@ -8,6 +8,9 @@
 #include "kernels/expert_scales.h"
 #include <array>
 #include <chrono>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
 #include <cmath>
 #include <cstdio>
 #include <deque>
@@ -16,6 +19,9 @@
 #include <new>
 #include <optional>
 #include <thread>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #ifdef __HIPCC__
 #include "../../gfx1151/common.h"
 #include "../../gfx1151/pinned_allocator.h"
@@ -121,6 +127,79 @@ VisionLayerWeights VisionLayer(int layer, Lookup lookup) {
           lookup(prefix+"feed_forward.w3.weight")};
 }
 
+// One producer owns each batch. Helpers persist for the image, including
+// across the alternating four-matrix attention and three-matrix FFN reads.
+class VisionIoPool {
+ public:
+  struct Read {
+    const File* file;
+    uint64_t offset;
+    uint8_t* dst;
+    size_t bytes;
+    void operator()() const { file->Read(offset,dst,bytes); }
+  };
+  VisionIoPool() {
+    try {
+      for (size_t i=0;i<workers_.size();++i)
+        workers_[i]=std::thread([this,i] { Worker(i); });
+    } catch (...) {
+      Stop();
+      throw;
+    }
+  }
+  ~VisionIoPool() { Stop(); }
+  void Run(std::span<const Read> jobs) {
+    if (jobs.empty()) return;
+    Require(jobs.size()<=workers_.size()+1,"too many vision matrices");
+    {
+      std::lock_guard lock(mu_);
+      batch_=jobs.subspan(1);
+      remaining_=batch_.size();
+      error_=nullptr;
+      ++generation_;
+    }
+    start_.notify_all();
+    std::exception_ptr error;
+    try { jobs.front()(); } catch (...) { error=std::current_exception(); }
+    // Even a failed foreground read must drain the other destinations.
+    std::unique_lock lock(mu_);
+    done_.wait(lock,[&] { return !remaining_; });
+    batch_={};
+    if (error) std::rethrow_exception(error);
+    if (error_) std::rethrow_exception(error_);
+  }
+ private:
+  std::array<std::thread,3> workers_;
+  std::mutex mu_;
+  std::condition_variable start_,done_;
+  std::span<const Read> batch_;
+  size_t generation_=0, remaining_=0;
+  bool stop_=false;
+  std::exception_ptr error_;
+  void Stop() {
+    { std::lock_guard lock(mu_); stop_=true; }
+    start_.notify_all();
+    for (auto& worker:workers_) if (worker.joinable()) worker.join();
+  }
+  void Worker(size_t i) {
+    size_t seen=0;
+    std::unique_lock lock(mu_);
+    for (;;) {
+      start_.wait(lock,[&] { return stop_ || generation_!=seen; });
+      if (stop_) return;
+      seen=generation_;
+      if (i>=batch_.size()) continue;
+      const auto read=batch_[i];
+      lock.unlock();
+      std::exception_ptr error;
+      try { read(); } catch (...) { error=std::current_exception(); }
+      lock.lock();
+      if (error && !error_) error_=error;
+      if (!--remaining_) done_.notify_one();
+    }
+  }
+};
+
 // A text request never reads the image transformer. Retain the validated descriptors so a rename of
 // the checkpoint cannot mix two models. Only the image encoder needs these bytes, one layer at a time.
 class VisionStream {
@@ -169,7 +248,9 @@ class VisionStream {
   }
   // The mapped path reads directly into disjoint destinations. At most four
   // matrix reads run concurrently. Norms are small and stay on this thread.
-  VisionLayerWeights ReadPhase(int layer, bool ffn, std::span<uint8_t> host, uint8_t* device) const {
+  VisionLayerWeights ReadPhase(int layer, bool ffn, std::span<uint8_t> host, uint8_t* device,
+                               VisionIoPool* pool=nullptr) const {
+    std::array<VisionIoPool::Read,4> jobs;
     std::array<std::future<void>,4> tasks;
     size_t count = 0;
     auto weights = VisionLayer(layer, [&](const std::string& name) -> const uint16_t* {
@@ -177,16 +258,18 @@ class VisionStream {
       if (mlp != ffn) return nullptr;
       const auto& s = slices_.at(name);
       Require(s.bytes <= host.size(), "vision phase workspace overflow");
-      auto read = [s, dst=host.data()] { s.file->Read(s.offset,dst,s.bytes); };
-      if (s.bytes >= 1048576 && count < tasks.size())
-        tasks[count++] = std::async(std::launch::async,read);
-      else read();
+      const VisionIoPool::Read read{s.file.get(),s.offset,host.data(),s.bytes};
+      if (s.bytes >= 1048576 && count < tasks.size()) {
+        if (pool) jobs[count++]=read;
+        else tasks[count++]=std::async(std::launch::async,read);
+      } else read();
       const auto* p = reinterpret_cast<const uint16_t*>(device);
       host = host.subspan(s.bytes);
       device += s.bytes;
       return p;
     });
-    for (size_t i = 0; i < count; ++i) tasks[i].get();
+    if (pool) pool->Run({jobs.data(),count});
+    else for (size_t i = 0; i < count; ++i) tasks[i].get();
     return weights;
   }
   VisionLayerWeights Load(int layer, std::span<uint8_t> device, std::vector<uint8_t>& staging) const {
@@ -459,6 +542,11 @@ class Weights {
       HIP_OK(hipGetLastError());
     } else ReorderW2();
     StackFilters();
+#ifdef __GLIBC__
+    // All packers and upload readers have retired. Release unused arena
+    // pages once, outside the per-request path, including draft staging.
+    if (wave14::trim_heap && Native()) (void)malloc_trim(0);
+#endif
 #endif
   }
   const uint16_t* Bf(const std::string& key) const {

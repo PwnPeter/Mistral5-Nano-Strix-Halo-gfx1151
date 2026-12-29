@@ -100,3 +100,17 @@ inline constexpr bool radix_scan = NEMOCHONK_WAVE13 & 32;
 inline constexpr bool panel_offsets = NEMOCHONK_WAVE13 & 64;
 inline constexpr bool run_visibility = NEMOCHONK_WAVE13 & 128;
 }  // namespace crucible::nemochonk::wave13
+
+#ifndef NEMOCHONK_WAVE14
+#define NEMOCHONK_WAVE14 255
+#endif
+namespace crucible::nemochonk::wave14 {
+inline constexpr bool fast_vision_pool = NEMOCHONK_WAVE14 & 1;
+inline constexpr bool trim_heap = NEMOCHONK_WAVE14 & 2;
+inline constexpr bool fast_boot_pack = NEMOCHONK_WAVE14 & 4;
+inline constexpr bool sparse_rescore = NEMOCHONK_WAVE14 & 8;
+inline constexpr bool causal_tiles = NEMOCHONK_WAVE14 & 16;
+inline constexpr bool parallel_merge = NEMOCHONK_WAVE14 & 32;
+inline constexpr bool index_weights = NEMOCHONK_WAVE14 & 64;
+inline constexpr bool striped_bins = NEMOCHONK_WAVE14 & 128;
+}  // namespace crucible::nemochonk::wave14

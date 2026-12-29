@@ -51,11 +51,11 @@ class Container(unittest.TestCase):
         for command in self.of("RUN"):
             self.assertEqual(syntax(command, "sh"), "", command)
 
-    def test_wave13_image_labels(self):
+    def test_wave14_image_labels(self):
         titles = [re.search(r'org.opencontainers.image.title="([^"]+)"', v)[1] for v in self.of("LABEL")]
-        self.assertEqual(titles, ["mistral5-nano-astra-wave13-tests", "mistral5-nano-astra-wave13"])
+        self.assertEqual(titles, ["mistral5-nano-astra-wave14-tests", "mistral5-nano-astra-wave14"])
         header = (ROOT / "crucible/engine/model/nemochonk/kernels/wave7.h").read_text()
-        for wave, mask in ((7, 239), (8, 255), (9, 255), (10, 255), (11, 255), (12, 255), (13, 255)):
+        for wave, mask in ((7, 239), (8, 255), (9, 255), (10, 255), (11, 255), (12, 255), (13, 255), (14, 255)):
             name = f"NEMOCHONK_WAVE{wave}"
             self.assertIn(f"{name}={mask}", self.of("ARG"))
             self.assertIn(f"#define {name} {mask}\n", header)
@@ -138,7 +138,7 @@ class Container(unittest.TestCase):
         self.assertEqual((ROOT / ".containerignore").read_text().split(), ["*", "!crucible"])
         self.assertEqual({v.split()[0] for v in self.of("COPY") if not v.startswith("--from")}, {"crucible"})
 
-    def test_wave13_preserves_c4_floors(self):
+    def test_wave14_preserves_c4_floors(self):
         policy = (ROOT / "crucible/engine/model/nemochonk/c4.h").read_text()
         self.assertIn("static constexpr float second=1.734602f, third=2.197225f;", policy)
         self.assertIn("l.weakest=std::min(l.weakest,lead);", policy)
@@ -147,7 +147,7 @@ class Container(unittest.TestCase):
 
 class BuildScript(unittest.TestCase):
     def build(self, *args, root=ROOT, rootless=True, mask="239", new="255", wave9="255", wave10="255",
-              wave11="255", wave12="255", wave13="255", jobs="4", corrupt=None):
+              wave11="255", wave12="255", wave13="255", wave14="255", jobs="4", corrupt=None):
         """The podman commands of the script. A shell script that prints its arguments takes the place of podman."""
         with tempfile.TemporaryDirectory() as folder:
             podman = pathlib.Path(folder, "podman")
@@ -164,19 +164,21 @@ class BuildScript(unittest.TestCase):
                                   env={**os.environ, "NEMOCHONK_WAVE7": mask, "NEMOCHONK_WAVE8": new,
                                        "NEMOCHONK_WAVE9": wave9, "NEMOCHONK_WAVE10": wave10,
                                        "NEMOCHONK_WAVE11": wave11, "NEMOCHONK_WAVE12": wave12,
-                                       "NEMOCHONK_WAVE13": wave13, "BUILD_JOBS": jobs, "TAG": "",
+                                       "NEMOCHONK_WAVE13": wave13, "NEMOCHONK_WAVE14": wave14,
+                                       "BUILD_JOBS": jobs, "TAG": "",
                                        "PATH": f"{folder}:{os.environ['PATH']}"})
             calls = pathlib.Path(folder, "calls")
             self.printed = done.stdout.splitlines()
             return done.returncode, calls.read_text().splitlines() if calls.exists() else []
 
     def test_commands(self):
-        tag = f"{REPO}:wave13"
-        build = (r"build --network=none --pull=never --layers --force-rm --jobs=1 --cpu-shares=128 "
+        tag = f"{REPO}:wave14"
+        build = (r"build --network=none --pull=never --layers --force-rm --jobs=1 --cpu-shares=128 --memory=6g --memory-swap=6g "
                  r"--build-arg SOURCE_ID=[0-9a-f]{40} --build-arg BUILD_JOBS=4 --build-arg NEMOCHONK_WAVE7=239 "
                  r"--build-arg NEMOCHONK_WAVE8=255 --build-arg NEMOCHONK_WAVE9=255 "
                  r"--build-arg NEMOCHONK_WAVE10=255 --build-arg NEMOCHONK_WAVE11=255 "
-                 r"--build-arg NEMOCHONK_WAVE12=255 --build-arg NEMOCHONK_WAVE13=255 ")
+                 r"--build-arg NEMOCHONK_WAVE12=255 --build-arg NEMOCHONK_WAVE13=255 "
+                 r"--build-arg NEMOCHONK_WAVE14=255 ")
         inspect = "image inspect --format {{.Id}} {{.Digest}} "
         checks = ["info --format {{.Host.Security.Rootless}}", inspect + BASE]
         for name, (identifier, digest) in BUILDERS.items():
@@ -224,8 +226,8 @@ class BuildScript(unittest.TestCase):
         for mask in ("", "-1", "025", "256", "0xff", "1 2"):
             self.assertEqual(self.build("--tests", mask=mask), (2, []))
 
-    def test_wave8_to_wave13_controls(self):
-        for wave, key in ((8, "new"), (9, "wave9"), (10, "wave10"), (11, "wave11"), (12, "wave12"), (13, "wave13")):
+    def test_wave8_to_wave14_controls(self):
+        for wave, key in ((8, "new"), (9, "wave9"), (10, "wave10"), (11, "wave11"), (12, "wave12"), (13, "wave13"), (14, "wave14")):
             for mask in ("0", "31", "63", "64", "128", "255", *(str(255 ^ (1 << bit)) for bit in range(8))):
                 status, calls = self.build("--tests", **{key: mask})
                 self.assertEqual((status, len(calls)), (0, 10))
@@ -366,6 +368,39 @@ class LinkedKernels(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     check(stale, 255, mask)
 
+        compact = record(ragged, 8192, 73) + record(single, 16384, 69)
+        self.assertEqual(check(compact, 255, 255, 255), {"IndexRuns": 73, "IndexPairs": 69})
+        for mask, wrong in ((255, runs + pairs), (0, compact)):
+            with self.assertRaises(AssertionError):
+                check(wrong, 255, 255, mask)
+
+    def test_wave14_selection_notes(self):
+        check = runpy.run_path(str(ROOT / "tests/isa/linked.py"))["verify_selection"]
+
+        def record(name, size, vgprs):
+            return (b"\xb9.group_segment_fixed_size\xcd" + struct.pack(">H", size)
+                    + b"\xa5.name\xd9\x89_ZN8crucible9nemochonk7kernels" + name
+                    + b"\xab.vgpr_count" + (b"\xcc" if vgprs >= 128 else b"") + bytes([vgprs])
+                    + b"\xaf.wavefront_size\x20")
+
+        notes = [
+            record(b"10dsa_detailL17CachedIndexScoresE", 16640, 116),
+            record(b"10dsa_detailL13RegisterMergeE", 4724, 126),
+            record(b"6screen7RescoreINS2_10NativeHeadE", 4112, 63),
+            record(b"13native_select6detailL9SelectRowILi16E", 4660, 104),
+            record(b"13native_select6detailL9SelectRowILi32E", 5172, 198),
+        ]
+        image = b"".join(notes)
+        self.assertEqual(len(check(image, 255, 255)), 5)
+        with self.assertRaises(AssertionError):
+            check(image.replace(notes[2], record(b"6screen7RescoreINS2_10NativeHeadE", 4112, 64)), 255, 255)
+        for bad in (image + notes[0], image[len(notes[0]):], image.replace(b"\xcd\x10\x10", b"\xcd\x10\x00"),
+                    image.replace(b"\xab.vgpr_count\x74", b"\xab.vgpr_count\x75")):
+            with self.assertRaises(AssertionError):
+                check(bad, 255, 255)
+        with self.assertRaises(AssertionError):
+            check(image, 255, 0)
+
     def test_c1_disjoint_queue_barriers(self):
         check = runpy.run_path(str(ROOT / "tests/isa/check.py"))["check_queue_paths"]
         # Three common MQA sites and one independent queue on each side.
@@ -412,6 +447,30 @@ class LinkedKernels(unittest.TestCase):
                     "vision_ahead", "radix_scan", "panel_offsets", "run_visibility")
         self.assertEqual(flags, [(name, str(1 << i)) for i, name in enumerate(expected)])
         self.assertIn("static_assert(tiles == 4)", (kernels / "dsa_select.h").read_text())
+
+    def test_wave14_offline_controls(self):
+        runner = (ROOT / "tests/offline_fedora.sh").read_text()
+        self.assertIn("c1-wave14|c4-wave14", runner)
+        self.assertRegex(runner, r"flag=NEMOCHONK_WAVE14\s+control=0")
+        for path in ("emu/build.sh", "isa/check.py"):
+            self.assertIn("NEMOCHONK_WAVE14", (ROOT / "tests" / path).read_text())
+        self.assertIn("read_mask(14, 255)", (ROOT / "tests/isa/linked.py").read_text())
+        model = ROOT / "crucible/engine/model/nemochonk"
+        header = (model / "kernels/wave7.h").read_text()
+        flags = re.findall(r"constexpr bool (\w+) = NEMOCHONK_WAVE14 & (\d+);", header)
+        expected = ("fast_vision_pool", "trim_heap", "fast_boot_pack", "sparse_rescore",
+                    "causal_tiles", "parallel_merge", "index_weights", "striped_bins")
+        self.assertEqual(flags, [(name, str(1 << i)) for i, name in enumerate(expected)])
+        code = "\n".join(p.read_text() for p in model.rglob("*.h"))
+        for name in expected:
+            self.assertIn("wave14::" + name, code)
+        weights = (model / "weights.h").read_text()
+        self.assertIn("std::make_unique_for_overwrite<float[]>(count/32)", weights)
+        self.assertIn("std::make_unique_for_overwrite<uint16_t[]>(count)", weights)
+        self.assertLess(weights.index("StackFilters();"), weights.index("malloc_trim(0)"))
+        vision = (model / "vision_gpu.h").read_text()
+        self.assertIn("wave14::fast_vision_pool && count==2", vision)
+        self.assertLess(vision.index("pipeline_.Retire(layer,ffn)"), vision.index("++released_"))
 
     def test_gpu_program_inventory(self):
         programs = runpy.run_path(str(ROOT / "tests/isa/linked.py"))["GPU_PROGRAMS"]
@@ -475,22 +534,30 @@ class Documents(unittest.TestCase):
         self.assertEqual(hashlib.sha256(previous).hexdigest(),
                          "4c0827599194c930c81a20726fe491e72057bfeed76bc878ed4568be869633af")
 
+        archive = b"".join(manifest.splitlines(keepends=True)[:16])
+        self.assertEqual(hashlib.sha256(archive).hexdigest(),
+                         "125f9efdab3684febb76054226a74b2e1dd82ec1de7e39296795919c3441059e")
+
+        frozen = b"".join(manifest.splitlines(keepends=True)[:18])
+        self.assertEqual(hashlib.sha256(frozen).hexdigest(),
+                         "b12520e957bcfac3eb78494c9a0cc4591dfcff712bdd6ef9546b5d770fd2447a")
+
     def test_wave_archive(self):
         manifest = ROOT / "docs/waves/SHA256SUMS"
-        expected = {f"docs/waves/WAVE_{i}_{name}.md" for i in range(6, 14)
+        expected = {f"docs/waves/WAVE_{i}_{name}.md" for i in range(6, 15)
                     for name in ("ARCHITECTURE", "FINAL_SUMMARY")}
         lines = [line.split("  ") for line in manifest.read_text().splitlines()]
         self.assertEqual(sorted(path for _, path in lines), sorted(expected))
         for digest, path in lines:
             self.assertEqual(digest, hashlib.sha256((ROOT / path).read_bytes()).hexdigest(), path)
 
-    def test_wave12_and_wave13_snapshots(self):
+    def test_wave13_and_wave14_snapshots(self):
         for name in ("ARCHITECTURE.md", "FINAL_SUMMARY.md"):
-            path = ROOT / "docs" / "waves" / f"WAVE_12_{name}"
-            current = ROOT / "docs" / "waves" / f"WAVE_13_{name}"
+            path = ROOT / "docs" / "waves" / f"WAVE_13_{name}"
+            current = ROOT / "docs" / "waves" / f"WAVE_14_{name}"
             self.assertEqual(current.read_bytes(), (ROOT / name).read_bytes())
-            self.assertIn("NEMOCHONK_WAVE13", DOCUMENTS[name])
-            for phrase in ("Pourquoi", "Comment", "Transférabilité", "SM121a", "SM120a", "NEMOCHONK_WAVE7", "NEMOCHONK_WAVE8", "NEMOCHONK_WAVE9", "NEMOCHONK_WAVE10", "NEMOCHONK_WAVE11", "NEMOCHONK_WAVE12"):
+            self.assertIn("NEMOCHONK_WAVE14", DOCUMENTS[name])
+            for phrase in ("Pourquoi", "Comment", "Transférabilité", "SM121a", "SM120a", "NEMOCHONK_WAVE7", "NEMOCHONK_WAVE8", "NEMOCHONK_WAVE9", "NEMOCHONK_WAVE10", "NEMOCHONK_WAVE11", "NEMOCHONK_WAVE12", "NEMOCHONK_WAVE13"):
                 self.assertIn(phrase, path.read_text())
                 self.assertIn(phrase, DOCUMENTS[name])
 

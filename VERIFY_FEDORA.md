@@ -1,4 +1,4 @@
-# Build & Verification Guide — Mistral 5 Nano 95B (`gfx1151`, v1.1.0)
+# Build & Verification Guide — Mistral 5 Nano 95B (`gfx1151`, v1.2.0)
 
 ## 1. Prerequisites
 
@@ -13,7 +13,7 @@
 ./build_fedora.sh --plan --tests
 
 # Build release serving image + GPU verification image (cap BUILD_JOBS to protect host RAM)
-TAG=localhost/mistral5-nano-gfx1151:v1.1.0 BUILD_JOBS=4 ./build_fedora.sh --tests
+TAG=localhost/mistral5-nano-gfx1151:v1.2.0 BUILD_JOBS=4 ./build_fedora.sh --tests
 ```
 
 Verify static repository invariants without touching any GPU:
@@ -34,7 +34,7 @@ podman run --rm --network=none \
   --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --security-opt seccomp=unconfined \
   -v /path/to/model:/models:ro \
-  localhost/mistral5-nano-gfx1151:v1.1.0-tests \
+  localhost/mistral5-nano-gfx1151:v1.2.0-tests \
   bash -lc '
     ./nemochonk_gpu_tests && \
     ./nemochonk_dflash2_gpu && \
@@ -44,7 +44,7 @@ podman run --rm --network=none \
   '
 ```
 
-Expected v1.1.0 gates: `0` GPU test failures, `0` VGPR/SGPR spills across `934` Wave32 kernels, exact 262,144-vocab PPL `11.13486` (prose) / `2.62746` (code).
+Expected v1.2.0 gates: `0` GPU test failures, `0` VGPR/SGPR spills across `934` Wave32 kernels, exact 262,144-vocab PPL `11.13486` (prose) / `2.62746` (code).
 
 ## 4. Launch Isolated Serving Container
 
@@ -54,7 +54,7 @@ podman run --rm --name mistral5-nano \
   --security-opt seccomp=unconfined \
   -p 127.0.0.1:18028:18028 \
   -v /path/to/model:/models:ro \
-  localhost/mistral5-nano-gfx1151:v1.1.0 \
+  localhost/mistral5-nano-gfx1151:v1.2.0 \
   /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
   --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check
 ```

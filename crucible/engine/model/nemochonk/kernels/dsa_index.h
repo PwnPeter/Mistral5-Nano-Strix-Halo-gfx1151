@@ -96,7 +96,7 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
 #pragma unroll
       for (int i = 0; i < 4; ++i) qh_lds[j][h][i][l] = index_group(qraw[i]);
     }
-    if (int(threadIdx.x) < run_count * 4) {
+    if (!wave14::index_weights && int(threadIdx.x) < run_count * 4) {
       const int j = int(threadIdx.x) >> 2, h = int(threadIdx.x) & 3;
       qw_lds[j][h] = query[r + j].weight[h];
     }
@@ -137,7 +137,10 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
             dot[h] += index_peer<4>(dot[h]);
             dot[h] += index_peer<2>(dot[h]);
             dot[h] += index_peer<1>(dot[h]);
-            score += fmaxf(0.0f, index_dot(dot[h])) * qw_lds[j][h];
+            // The four coefficients have a uniform address across the wave.
+            // Keep the widened query in LDS exactly at the 8/16 KiB boundary.
+            const float weight=wave14::index_weights ? query[r+j].weight[h] : qw_lds[j][h];
+            score += fmaxf(0.0f, index_dot(dot[h])) * weight;
           }
           score *= kscale;
         }

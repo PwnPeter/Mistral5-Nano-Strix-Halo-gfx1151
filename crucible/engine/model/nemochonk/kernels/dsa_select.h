@@ -123,6 +123,17 @@ static __global__ void __launch_bounds__(256)
   const int t = threadIdx.x, first = blockIdx.x * tiles;
   const int lane = t & 15, key = int(blockIdx.y) * 16 + (t >> 5) * 2;
   const int last = (end - start - 1) / 16;
+  if constexpr (wave14::causal_tiles) {
+    // The uniform test precedes the barrier. A rejected tile defines
+    // every score in its rectangle, including the last partial stripe.
+    const int row0=first*4, col0=int(blockIdx.y)*256;
+    if (start+col0>=batch.visible(min(row0+15,batch.queries-1))) {
+      if (start+col0+t<end)
+        for (int r=row0;r<min(row0+16,batch.queries);++r)
+          scores[size_t(r)*stride+col0+t]=-inf;
+      return;
+    }
+  }
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
     const int panel = i * 2 + t / 128, j = (t / 16) & 7;
@@ -158,6 +169,8 @@ static __global__ void __launch_bounds__(256)
       const auto x = __builtin_bit_cast(F16x16, halves);
       dot[0][i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x, a, dot[0][i]);
       dot[1][i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x, b, dot[1][i]);
+      // Keep successive fragment pairs out of each other's live ranges.
+      if constexpr (wave14::causal_tiles) __builtin_amdgcn_sched_barrier(0);
     }
   }
 #pragma unroll
@@ -179,6 +192,11 @@ static __global__ void __launch_bounds__(256)
   }
 }
 
+// Replicate hot high-byte bins across four banks. A 257-word pitch
+// rotates equal-bin atomics while keeping clear and reduction contiguous.
+inline constexpr int kBinCopies=wave14::striped_bins ? 4 : 1;
+inline constexpr int kRegisterBins=(kBinCopies-1)*257+256;
+
 // The row selector and the streaming merge use identical cutoff semantics.
 // The current window and the inherited winners stay live through every radix pass.
 template<int Blocks, class Column>
@@ -189,7 +207,8 @@ __device__ __forceinline__ RadixCut RegisterCut(const Column (&keys)[4], unsigne
   unsigned pivot = 0, mask = 0;
 #pragma unroll 1
   for (int shift = 24; shift >= 0 && need; shift -= 8) {
-    bins[tid] = 0;
+#pragma unroll
+    for (int i=0;i<kBinCopies;++i) bins[i*257+tid]=0;
     __syncthreads();
     // One range test for a valid key with the prefix 'pivot'. Key 0 is an excluded position.
     const unsigned first = pivot ? pivot : 1u, range = (pivot | ~mask) - first;
@@ -198,10 +217,13 @@ __device__ __forceinline__ RadixCut RegisterCut(const Column (&keys)[4], unsigne
 #pragma unroll
       for (int z = 0; z < 4; ++z) {
         const unsigned key = keys[z][b];
-        if (key - first <= range) atomicAdd(&bins[255 - ((key >> shift) & 255)], 1u);
+        if (key - first <= range)
+          atomicAdd(&bins[(tid % kBinCopies)*257 + 255 - ((key >> shift) & 255)], 1u);
       }
     __syncthreads();
-    const unsigned count = bins[tid];
+    unsigned count=0;
+#pragma unroll
+    for (int i=0;i<kBinCopies;++i) count+=bins[i*257+tid];
     unsigned total;
     const unsigned prior = exclusive(count, tails, total);
     if (__builtin_amdgcn_readfirstlane(total) < need) {
@@ -293,7 +315,7 @@ static __global__ void __launch_bounds__(256)
       keys[z][b] = at + z < n && key > floor ? key : 0;
     }
   }
-  __shared__ unsigned bins[256], tails[8];
+  __shared__ unsigned bins[kRegisterBins], tails[8];
   __shared__ RadixCut cut;
   const auto [pivot, need] = RegisterCut<blocks>(keys, kDsaTopK, bins, tails, cut);
   const bool last = end == batch.visible(batch.queries - 1);
@@ -849,6 +871,31 @@ __global__ void __launch_bounds__(256)
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 
   int* out_ids = ids + size_t(r) * size_t(k);
+  if constexpr (wave14::parallel_merge) {
+    // Every split saved all strict winners and up to need equal keys.
+    // When the combined list fits, none of those ties needs trimming.
+    // Each wave computes the same prefix and copies disjoint splits.
+    if (splits<=32) {
+      const int lane=tid&31, wave=tid>>5;
+      unsigned end=lane<splits ? st.block_saved[lane] : 0u;
+#pragma unroll
+      for (int d=1;d<32;d*=2) {
+        const unsigned prior=__shfl_up(end,d,32);
+        if (lane>=d) end+=prior;
+      }
+      if (__shfl(end,31,32)<=unsigned(k)) {
+        for (int b=wave;b<splits;b+=8) {
+          const unsigned begin=b ? __shfl(end,b-1,32) : 0u;
+          const unsigned stop=__shfl(end,b,32);
+          const auto* src=cand_base+(size_t(r)*splits+b)*k;
+          for (unsigned i=lane;i<stop-begin;i+=32)
+            out_ids[begin+i]=int(src[i]&0x7fffffffu);
+        }
+        return;
+      }
+    }
+  }
+  // More than k candidates means a boundary tie crosses split ownership.
   unsigned out_pos = 0u, eq_used = 0u;
   for (int b = 0; b < splits && out_pos < unsigned(k); ++b) {
     const unsigned cnt = st.block_saved[b];

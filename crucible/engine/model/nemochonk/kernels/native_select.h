@@ -22,7 +22,7 @@ using dsa_detail::LoadScores;
 template <int Blocks>
 static __global__ void __launch_bounds__(256)
     SelectRow(const float* __restrict__ scores, int* __restrict__ ids, DsaBatch batch, int k) {
-  __shared__ unsigned bins[256], tails[8];
+  __shared__ unsigned bins[dsa_detail::kRegisterBins], tails[8];
   __shared__ dsa_detail::RadixCut cut;
   const int tid = threadIdx.x, r = blockIdx.x, n = batch.visible(r);
   scores += size_t(r) * batch.context;

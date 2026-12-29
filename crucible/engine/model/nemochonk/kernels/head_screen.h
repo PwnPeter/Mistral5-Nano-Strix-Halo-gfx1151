@@ -246,6 +246,16 @@ __global__ void Rescore(Head head,const float* x,const float* rough,float* y,con
   // Keep ties and invalid candidates. The ordinary sampler handles them.
   unsigned mask=__ballot(MayWin(rough[r*vocab+i],bound.x,bound.y,table->radius[i],margin));
   float v=-INFINITY;
+  if constexpr (wave14::sparse_rescore && std::is_same_v<Head,NativeHead>) {
+    // All four waves must agree before bypassing StageTable's barrier.
+    __shared__ unsigned hits[4];
+    if (!lane) hits[threadIdx.x/32]=mask;
+    __syncthreads();
+    if (!(hits[0] | hits[1] | hits[2] | hits[3])) {
+      y[r*vocab+i]=v;
+      return;
+    }
+  }
   head.Open();
   while (mask) {
     const int j=__ffs(mask)-1;

@@ -413,10 +413,10 @@ class LayerPipeline {
   hipEvent_t done_[2*kSlots]{};
   bool busy_[2*kSlots]{};
   int Region(int layer,bool ffn) const { return (layer % slots_)*2 + int(ffn); }
-  VisionLayerWeights Fill(const VisionStream& source, int layer, bool ffn) {
+  VisionLayerWeights Fill(const VisionStream& source, int layer, bool ffn, VisionIoPool* pool=nullptr) {
     const size_t start = (layer % slots_)*VisionStream::kLayerBytes + (ffn ? kAttention : 0);
     const size_t size = ffn ? VisionStream::kLayerBytes - kAttention : kAttention;
-    return source.ReadPhase(layer,ffn,{host_+start,size},device_+start);
+    return source.ReadPhase(layer,ffn,{host_+start,size},device_+start,pool);
   }
  public:
   LayerPipeline() = default;
@@ -465,15 +465,76 @@ class LayerPipeline {
       return Pair{Fill(source,layer,false),Fill(source,layer,true)};
     });
   }
-  VisionLayerWeights Read(const VisionStream& source, int layer, bool ffn) {
+  VisionLayerWeights Read(const VisionStream& source, int layer, bool ffn, VisionIoPool* pool=nullptr) {
     const int r=Region(layer,ffn);
     if (busy_[r]) HIP_OK(hipEventSynchronize(done_[r]));
-    return Fill(source,layer,ffn);
+    return Fill(source,layer,ffn,pool);
   }
   void Retire(int layer,bool ffn) {
     const int r=Region(layer,ffn);
     HIP_OK(hipEventRecord(done_[r],nullptr));
     busy_[r]=true;
+  }
+};
+
+// Two mapped slots, two independently retired phases per slot. The
+// producer receives credit for phase p+4 only after event p was recorded.
+// Publishing the credit under the mutex orders the busy flag and event.
+class VisionPrefetcher {
+  LayerPipeline& pipeline_;
+  const VisionStream& source_;
+  const int first_, phases_;
+  VisionIoPool io_;
+  std::array<VisionLayerWeights,4> ready_{};
+  std::mutex mu_;
+  std::condition_variable cv_;
+  int released_=4, completed_=0, taken_=0;
+  bool stop_=false;
+  std::exception_ptr error_;
+  std::thread producer_;
+  void Produce() {
+    try {
+      for (int p=0;p<phases_;++p) {
+        std::unique_lock lock(mu_);
+        cv_.wait(lock,[&] { return stop_ || p<released_; });
+        if (stop_) return;
+        lock.unlock();
+        const auto weights=pipeline_.Read(source_,first_+p/2,p%2,&io_);
+        lock.lock();
+        ready_[p%4]=weights;
+        ++completed_;
+        cv_.notify_one();
+      }
+    } catch (...) {
+      std::lock_guard lock(mu_);
+      error_=std::current_exception();
+      cv_.notify_one();
+    }
+  }
+ public:
+  VisionPrefetcher(LayerPipeline& pipeline,const VisionStream& source,int first,int end)
+      : pipeline_(pipeline), source_(source), first_(first), phases_(2*(end-first)) {
+    Require(pipeline_.WarmSlots()==2 && phases_>=4,"invalid vision ring");
+    producer_=std::thread([this] { Produce(); });
+  }
+  ~VisionPrefetcher() {
+    { std::lock_guard lock(mu_); stop_=true; }
+    cv_.notify_one();
+    producer_.join();
+  }
+  VisionLayerWeights Take(int layer,bool ffn) {
+    std::unique_lock lock(mu_);
+    Require(taken_<phases_ && taken_==2*(layer-first_)+int(ffn) && taken_==released_-4,
+            "vision phase out of order");
+    cv_.wait(lock,[&] { return error_ || taken_<completed_; });
+    if (error_) std::rethrow_exception(error_);
+    return ready_[taken_++%4];
+  }
+  void Retire(int layer,bool ffn) {
+    Require(taken_==released_-3 && taken_==2*(layer-first_)+int(ffn)+1,"vision phase not consumed");
+    pipeline_.Retire(layer,ffn);
+    { std::lock_guard lock(mu_); ++released_; }
+    cv_.notify_one();
   }
 };
 
@@ -586,10 +647,10 @@ inline std::vector<float> GpuEncodeVisionImage(
   const int gw = pw / kVisionMerge;
   const int n_merged = gh * gw;
 
-  // Hide cold file reads under mapping and the resident prefix. The
-  // future joins on every exit. The two slot readers still own all writes.
+  // The control advises the whole stream before mapping. The pool
+  // advises only the unprimed tail and owns both slots until drained.
   std::future<uint64_t> advice;
-  if (ws.source) advice=ws.source->ReadAhead(VisionStream::kPrefix,num_layers);
+  if (ws.source && !wave14::fast_vision_pool) advice=ws.source->ReadAhead(VisionStream::kPrefix,num_layers);
 
   // Keep the mapping lazy. Ownership stays local until every consumer
   // has completed, including the async reader on an exceptional return.
@@ -603,8 +664,14 @@ inline std::vector<float> GpuEncodeVisionImage(
   // Never prime the same storage twice if HIP could map only one layer.
   std::array<std::future<vision_detail::LayerPipeline::Pair>,2> warm;
   const int count = mapped ? std::min(pipeline.WarmSlots(),num_layers-VisionStream::kPrefix) : 0;
+  std::unique_ptr<vision_detail::VisionPrefetcher> reader;
   auto prime = [&] {
-    for (int i=0;i<count;++i) warm[i]=pipeline.Prime(*ws.source,VisionStream::kPrefix+i);
+    const bool pooled=wave14::fast_vision_pool && count==2;
+    if (ws.source && wave14::fast_vision_pool)
+      advice=ws.source->ReadAhead(VisionStream::kPrefix+(pooled ? 2 : 0),num_layers);
+    if (pooled)
+      reader=std::make_unique<vision_detail::VisionPrefetcher>(pipeline,*ws.source,VisionStream::kPrefix,num_layers);
+    else for (int i=0;i<count;++i) warm[i]=pipeline.Prime(*ws.source,VisionStream::kPrefix+i);
   };
   if constexpr (wave12::early_vision) prime();
 
@@ -628,11 +695,11 @@ inline std::vector<float> GpuEncodeVisionImage(
   if constexpr (!wave12::early_vision) prime();
   for (int l = 0; l < num_layers; ++l) {
     const bool streamed = ws.source && l >= VisionStream::kPrefix;
-    const bool primed = streamed && l-VisionStream::kPrefix<count;
+    const bool primed = streamed && !reader && l-VisionStream::kPrefix<count;
     vision_detail::LayerPipeline::Pair ready{};
     if (primed) ready = warm[l-VisionStream::kPrefix].get();
-    auto lw = !streamed ? w.layers[l] : primed ? ready[0] : mapped ? pipeline.Read(*ws.source,l,false)
-                                                                  : ws.source->Load(l,ws.layer,staging);
+    auto lw = !streamed ? w.layers[l] : reader ? reader->Take(l,false) : primed ? ready[0]
+              : mapped ? pipeline.Read(*ws.source,l,false) : ws.source->Load(l,ws.layer,staging);
     vision_detail::VisionRmsNormKernel<<<n_patches, 256>>>(ws.x, lw.attention_norm, hidden, ws.buf_h);
     HIP_OK(hipGetLastError());
 
@@ -673,8 +740,13 @@ inline std::vector<float> GpuEncodeVisionImage(
     HIP_OK(hipGetLastError());
 
     if (mapped && streamed) {
-      pipeline.Retire(l,false);
-      lw = primed ? ready[1] : pipeline.Read(*ws.source,l,true);
+      if (reader) {
+        reader->Retire(l,false);
+        lw=reader->Take(l,true);
+      } else {
+        pipeline.Retire(l,false);
+        lw=primed ? ready[1] : pipeline.Read(*ws.source,l,true);
+      }
     }
     // FFN: tiled in chunks of kMlpTile rows to bound scratch memory
     vision_detail::VisionRmsNormKernel<<<n_patches, 256>>>(ws.x, lw.ffn_norm, hidden, ws.buf_h);
@@ -694,7 +766,8 @@ inline std::vector<float> GpuEncodeVisionImage(
       vision_detail::VisionResidualAddKernel<<<(tile_h + 255) / 256, 256>>>(x_ptr, ws.mlp_up, tile_h);
       HIP_OK(hipGetLastError());
     }
-    if (mapped && streamed) pipeline.Retire(l,true);
+    if (reader && streamed) reader->Retire(l,true);
+    else if (mapped && streamed) pipeline.Retire(l,true);
   }
 
   // 4. pre_mm_projector_norm BEFORE patch_merger

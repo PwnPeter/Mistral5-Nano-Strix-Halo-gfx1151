@@ -210,14 +210,21 @@ inline void RoundGroups(std::span<const uint16_t> w,std::span<const float> scale
     const size_t count=Fixed ? 32 : std::min<size_t>(32,w.size()-base);
     const auto* src=w.data()+base;
     auto* out=dst+base;
-    for (size_t i=0;i<count;++i) {
-      const auto v=src[i];
+    // A group shares its scale. Split the fixed-size path at the
+    // group boundary so its inner loop need only handle value outliers.
+    const auto scalar=[&](uint16_t v) {
+      return format::Bfloat(values[format::EncodeE4(format::Expand(v)/s)]*s);
+    };
+    const auto normal=[&](uint16_t v) {
       const unsigned mag=v&0x7fffu;
-      if (direct && mag>=lower && mag<0x7f80u) {
-        const unsigned rounded=(mag+7u+((mag>>4)&1u))&~15u;
-        out[i]=uint16_t((v&0x8000u)|std::min(rounded,upper));
-      } else out[i]=format::Bfloat(values[format::EncodeE4(format::Expand(v)/s)]*s);
-    }
+      if (mag<lower || mag>=0x7f80u) return scalar(v);
+      const unsigned rounded=(mag+7u+((mag>>4)&1u))&~15u;
+      return uint16_t((v&0x8000u)|std::min(rounded,upper));
+    };
+    if constexpr (wave14::fast_boot_pack && Fixed) {
+      if (direct) for (size_t i=0;i<32;++i) out[i]=normal(src[i]);
+      else for (size_t i=0;i<32;++i) out[i]=scalar(src[i]);
+    } else for (size_t i=0;i<count;++i) out[i]=direct ? normal(src[i]) : scalar(src[i]);
     // Count before this 64-byte line leaves the producer's cache.
     if constexpr (Count)
       for (size_t i=0;i<count;i+=2) ++counts[detail::Symbol(out+i,true)];

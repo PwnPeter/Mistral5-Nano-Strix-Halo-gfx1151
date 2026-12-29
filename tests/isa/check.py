@@ -16,6 +16,7 @@ W10 = int(os.getenv("NEMOCHONK_WAVE10", "255"))
 W11 = int(os.getenv("NEMOCHONK_WAVE11", "255"))
 W12 = int(os.getenv("NEMOCHONK_WAVE12", "255"))
 W13 = int(os.getenv("NEMOCHONK_WAVE13", "255"))
+W14 = int(os.getenv("NEMOCHONK_WAVE14", "255"))
 # HIP instantiates the ten-row launch even when the host never dispatches
 # it. Audit all generated kernels. Check the fused and control bodies below.
 ROWS = {1, 2, 3, 4, 5, 6, 8, 10, 12, 16}
@@ -158,7 +159,7 @@ def main(*paths):
     w8 = int(os.getenv("NEMOCHONK_WAVE8", "255"))
 
     if (w7, w8, W9, W10, W11) == (239, 255, 255, 255, 255):
-        assert len(found) == 934, "unexpected Wave 13 release kernel inventory"
+        assert len(found) == 934, "unexpected Wave 14 release kernel inventory"
 
     def matching(part):
         hits = [(code, int(meta["group_segment_fixed_size"]))
@@ -183,10 +184,20 @@ def main(*paths):
             assert lds == (12288 if width == 10 else 8192) and body.count("s_barrier") == 2
             outputs[width] = used
         print("TEST OK four query tiles, 116 VGPRs, 16640 B LDS. Outputs VGPRs", outputs)
-        for blocks, limit in ((16, 103), (32, 198)):
+        assert score.count("s_barrier") == 1
+        assert score.count("global_store_b32") == (17 if W14 & 16 else 16)
+        # One extra live address on the 16K path stays in the same
+        # allocation granule. Charge every byte of the replicated bins.
+        extra = 3 * 257 * 4 if W14 & 128 else 0
+        merge, merge_regs, merge_lds = shape("dsa_detail::RegisterMerge(")
+        assert merge_lds == 1064 + 18 * 32 + extra and merge.count("s_barrier") == 9
+        if extra:
+            assert merge_regs <= 126
+        print(f"TEST OK RegisterMerge {merge_regs} VGPRs, {merge_lds} B LDS")
+        for blocks, limit in ((16, 104 if extra else 103), (32, 198)):
             body, used, lds = shape(f"native_select::detail::SelectRow<{blocks}>")
             assert used <= limit and body.count("global_load_b128") == blocks, (blocks, used)
-            assert lds == 1064 + (32 * blocks if W13 & 64 else 0)
+            assert lds == 1064 + (32 * blocks if W13 & 64 else 0) + extra
             assert body.count("s_barrier") == (9 if W13 & 64 else 7)
             print(f"TEST OK SelectRow<{blocks}> {used} VGPRs, {lds} B LDS")
         init, _, _ = shape("dsa_detail::select_mwg_init(")
@@ -206,6 +217,14 @@ def main(*paths):
         for body, lds in scatter:
             assert lds == 36 and body.count("s_barrier") == 6
             assert body.count("global_load_b128") == int(bool(W13 & 2))
+            if W14 & 32 and W13 & 2:
+                assert body.count("ds_bpermute_b32") == 13
+        rescore, head_regs, head_lds = shape("screen::Rescore<crucible::nemochonk::kernels::screen::NativeHead>")
+        assert head_lds == (4112 if W14 & 8 else 4096)
+        assert rescore.count("s_barrier") == (2 if W14 & 8 else 1)
+        if W14 & 8:
+            assert head_regs <= 62 and rescore.count("global_store_b32") == 2
+        print(f"TEST OK native rescore {head_regs} VGPRs, {head_lds} B LDS")
         runs, _, _ = shape("gpu::IndexRuns, false>")
         assert len(re.findall(r"\bs_load_b32\b", runs)) == (2 if W13 & 128 else 3)
         print("TEST OK split top-k initialization, six histogram and two scatter bodies, ragged position loads")
@@ -227,7 +246,8 @@ def main(*paths):
                 if bit == 16:
                     assert "global_load_b128" in code, symbol
     # W8 gates ragged instantiation. The C1 kernel is always emitted.
-    for scan, size, limit in (("IndexRuns", 8256, 73), ("IndexPairs", 16512, 193)):
+    for scan, size, limit in (("IndexRuns", 8192 if W14 & 64 else 8256, 73),
+                              ("IndexPairs", 16384 if W14 & 64 else 16512, 169 if W14 & 64 else 193)):
         if scan == "IndexRuns" and not w8 & 32:
             continue
         part = f"gpu::{scan}, false>"
@@ -295,7 +315,7 @@ def main(*paths):
     for kernel in ("gpu::StageTarget(", "gpu::StageDraft("):
         [(code, lds)] = matching(kernel)
         assert lds == 0 and "s_barrier" not in code
-    print(f"TEST OK panel, gather, expert and decode shapes for masks {w7}/{w8}/{W9}/{W10}/{W11}/{W12}/{W13}")
+    print(f"TEST OK panel, gather, expert and decode shapes for masks {w7}/{w8}/{W9}/{W10}/{W11}/{W12}/{W13}/{W14}")
 
     rows, others = {name: [] for name in BY_ROWS}, set()
     for name, (_, code, meta) in zip(names, found):
