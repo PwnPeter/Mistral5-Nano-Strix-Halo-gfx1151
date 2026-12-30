@@ -17,6 +17,8 @@ W11 = int(os.getenv("NEMOCHONK_WAVE11", "255"))
 W12 = int(os.getenv("NEMOCHONK_WAVE12", "255"))
 W13 = int(os.getenv("NEMOCHONK_WAVE13", "255"))
 W14 = int(os.getenv("NEMOCHONK_WAVE14", "255"))
+W15 = int(os.getenv("NEMOCHONK_WAVE15", "255"))
+W16 = int(os.getenv("NEMOCHONK_WAVE16", "255"))
 # HIP instantiates the ten-row launch even when the host never dispatches
 # it. Audit all generated kernels. Check the fused and control bodies below.
 ROWS = {1, 2, 3, 4, 5, 6, 8, 10, 12, 16}
@@ -44,11 +46,11 @@ def control_flow(code):
     return blocks, next_pc, labels
 
 
-def check_queue_paths(code):
+def check_queue_paths(code, splits=64):
     """Check all six sites for *each* dispatch and reject any cross-path route work."""
     blocks, edges, labels = control_flow(code)
     assert code.count("s_barrier") == 9, "expected three attention and two sets of three route sites"
-    assert re.search(r"s_cmp_lg_u32 s\d+, 64\s+s_cbranch_scc0 ", blocks[0]) and len(edges[0]) == 2
+    assert re.search(rf"s_cmp_lg_u32 s\d+, {splits}\s+s_cbranch_scc0 ", blocks[0]) and len(edges[0]) == 2
     # ROCm 10.2 predicates the flat queue after a common exit from attention.
     # Recognize its flag by data flow. It must start at zero and the only
     # nonzero definition must be exclusive to the 64-split dispatch.
@@ -159,7 +161,8 @@ def main(*paths):
     w8 = int(os.getenv("NEMOCHONK_WAVE8", "255"))
 
     if (w7, w8, W9, W10, W11) == (239, 255, 255, 255, 255):
-        assert len(found) == 934, "unexpected Wave 14 release kernel inventory"
+        expected = 934 + 4 + 28 + (3 if W16 & 1 else 0) - (4 if W16 & 2 else 0)
+        assert len(found) == expected, f"unexpected Wave 16 release kernel inventory: {len(found)} != {expected}"
 
     def matching(part):
         hits = [(code, int(meta["group_segment_fixed_size"]))
@@ -176,7 +179,19 @@ def main(*paths):
         # also compile without any scratch or spills.
         score, used, lds = shape("dsa_detail::CachedIndexScores(")
         assert (used, lds, score.count("v_wmma_f32_16x16x16_f16")) == (116, 16640, 8)
+        drafts = matching("dsa_detail::mqa<crucible::nemochonk::kernels::DsaDraftRow,")
+        draft_bytes = 9248 if W15 & 8 else 17440
+        assert len(drafts) == 2 and all(size == draft_bytes for _, size in drafts)
+        _, merge_regs, merge_lds = shape("::TopKMergeKernel(")
+        if W15 & 32:
+            assert merge_lds == 12864 and merge_regs <= 24
+        print(f"TEST OK draft attention {draft_bytes} B LDS, DFlash merge {merge_regs} VGPRs, {merge_lds} B LDS")
         outputs = {}
+        for width, cap, control in ((4, 97, 136), (5, 107, 145)):
+            body, used, lds = shape(f"native_decode::Outputs<{width}>")
+            assert lds == 8192 and body.count("s_barrier") == 2
+            assert used <= (cap if W15 & 4 else control), (width, used)
+            outputs[width] = used
         for width, compact, control in ((6, 116, 169), (8, 144, 157), (10, 165, 174),
                                         (12, 183, 189), (16, 214, 225)):
             body, used, lds = shape(f"native_decode::Outputs<{width}>")
@@ -190,7 +205,7 @@ def main(*paths):
         # allocation granule. Charge every byte of the replicated bins.
         extra = 3 * 257 * 4 if W14 & 128 else 0
         merge, merge_regs, merge_lds = shape("dsa_detail::RegisterMerge(")
-        assert merge_lds == 1064 + 18 * 32 + extra and merge.count("s_barrier") == 9
+        assert merge_lds == 1064 + 18 * 32 + extra and merge.count("s_barrier") == (12 if W16 & 32 else 9)
         if extra:
             assert merge_regs <= 126
         print(f"TEST OK RegisterMerge {merge_regs} VGPRs, {merge_lds} B LDS")
@@ -200,34 +215,74 @@ def main(*paths):
             assert lds == 1064 + (32 * blocks if W13 & 64 else 0) + extra
             assert body.count("s_barrier") == (9 if W13 & 64 else 7)
             print(f"TEST OK SelectRow<{blocks}> {used} VGPRs, {lds} B LDS")
-        init, _, _ = shape("dsa_detail::select_mwg_init(")
-        assert init.count("global_store_b128") == (2 if W13 & 2 else 0)
-        for stage in range(3):
-            passes = matching(f"dsa_detail::select_mwg_radix<{stage},")
-            assert len(passes) == 2
-            for body, lds in passes:
-                bins = 1024 if stage == 2 else 2048
-                assert lds == 4 * bins + 36
-                hist = bins // 1024 if W13 & 32 else 0
-                assert body.count("global_load_b128") == hist + int(bool(W13 & 2))
-                if W13 & 32:
-                    assert body.count("s_barrier") == 6
-        scatter = matching("dsa_detail::select_mwg_scatter<")
-        assert len(scatter) == 2
-        for body, lds in scatter:
-            assert lds == 36 and body.count("s_barrier") == 6
-            assert body.count("global_load_b128") == int(bool(W13 & 2))
-            if W14 & 32 and W13 & 2:
-                assert body.count("ds_bpermute_b32") == 13
+        if W16 & 2:
+            _, fast_init_regs, fast_init_lds = shape("dsa_detail::select_mwg_init_fast(")
+            assert fast_init_lds == 0 and fast_init_regs <= 12
+            coarse = matching("dsa_detail::select_mwg_coarse<")
+            assert len(coarse) == 2 and all(lds == 16384 and body.count("s_barrier") == 7 for body, lds in coarse)
+            finish = matching("dsa_detail::select_mwg_compact_finish<")
+            assert len(finish) == 2 and all(lds == 4096 for _, lds in finish)
+            assert not any("dsa_detail::select_mwg_radix<" in n or "dsa_detail::select_mwg_scatter<" in n for n in names)
+        else:
+            init, _, _ = shape("dsa_detail::select_mwg_init(")
+            assert init.count("global_store_b128") == (2 if W13 & 2 else 0)
+            for stage in range(3):
+                passes = matching(f"dsa_detail::select_mwg_radix<{stage},")
+                assert len(passes) == 2
+                for body, lds in passes:
+                    bins = 1024 if stage == 2 else 2048
+                    assert lds == 4 * bins + 36
+                    hist = bins // 1024 if W13 & 32 else 0
+                    assert body.count("global_load_b128") == hist + int(bool(W13 & 2))
+                    if W13 & 32:
+                        assert body.count("s_barrier") == 6
+            scatter = matching("dsa_detail::select_mwg_scatter<")
+            assert len(scatter) == 2
+            for body, lds in scatter:
+                assert lds == 36 and body.count("s_barrier") == 6
+                assert body.count("global_load_b128") == int(bool(W13 & 2))
+                if W14 & 32 and W13 & 2:
+                    assert body.count("ds_bpermute_b32") == 13
         rescore, head_regs, head_lds = shape("screen::Rescore<crucible::nemochonk::kernels::screen::NativeHead>")
         assert head_lds == (4112 if W14 & 8 else 4096)
         assert rescore.count("s_barrier") == (2 if W14 & 8 else 1)
         if W14 & 8:
             assert head_regs <= 62 and rescore.count("global_store_b32") == 2
         print(f"TEST OK native rescore {head_regs} VGPRs, {head_lds} B LDS")
-        runs, _, _ = shape("gpu::IndexRuns, false>")
-        assert len(re.findall(r"\bs_load_b32\b", runs)) == (2 if W13 & 128 else 3)
-        print("TEST OK split top-k initialization, six histogram and two scatter bodies, ragged position loads")
+        if not (W16 & 1):
+            runs, _, _ = shape("gpu::IndexRuns, false>")
+            assert len(re.findall(r"\bs_load_b32\b", runs)) == (2 if W13 & 128 else 3)
+        _, mx8_regs, mx8_lds = shape("native_prefill::ExpandMx8AttentionTile(")
+        assert mx8_lds == 8192 and mx8_regs <= 32
+        _, pair_regs, pair_lds = shape("huffman::ExpandRowsPairKernel(")
+        assert pair_lds == 4096 and pair_regs <= 72
+        _, route_bf16_regs, route_bf16_lds = shape("native_route::RouteRows<true>(")
+        assert route_bf16_lds == 0 and route_bf16_regs <= 72
+        if W16 & 8:
+            q2n_c, q2n_v, q2n_lds = shape("draft_q2::FusedQ2ScreenTopKChunkKernel<true>(")
+            q2w_c, q2w_v, q2w_lds = shape("draft_q2::FusedQ2ScreenTopKChunkKernel<false>(")
+            _, rsn_v, rsn_lds = shape("draft_q2::RescoreTopK32NativeKernel(")
+            assert q2n_lds == 8192 and q2w_lds == 8192 and rsn_lds == 4096
+            assert q2n_v <= 96 and q2w_v <= 96 and rsn_v <= 128
+            assert q2n_c.count("v_wmma_f32_16x16x16_bf16") == 8 and q2w_c.count("v_wmma_f32_16x16x16_bf16") == 8
+            print(f"TEST OK Wave 16 Q2 Screen Narrow={q2n_v}/Wide={q2w_v} VGPR (8192B), NativeRescore={rsn_v} VGPR (4096B)")
+        if W16 & 32:
+            _, sw_v, sw_lds = shape("draft_q4::Q4BlockSwiGLUKernel<1, unsigned short>(")
+            assert sw_v <= 176 and sw_lds == 32768
+        if W16 & 64:
+            _, bsb_v, bsb_lds = shape("BlockAttnSplitBf16Kernel(")
+            _, bmb_v, bmb_lds = shape("BlockAttnMergeBf16Kernel(")
+            assert bsb_v <= 52 and bsb_lds == 8192 and bmb_v <= 24 and bmb_lds == 0
+        if W16 & 128:
+            _, bas_v, bas_lds = shape("BlockAttnSplitKernel(")
+            _, bam_v, bam_lds = shape("BlockAttnMergeKernel(")
+            assert bas_v <= 52 and bas_lds == 8192 and bam_v <= 24 and bam_lds == 0
+            _, sp4_v, sp4_lds = shape("draft_q4::Q4BlockSplitKernel<4, unsigned short>(")
+            _, sp8_v, sp8_lds = shape("draft_q4::Q4BlockSplitKernel<8, unsigned short>(")
+            _, sr_v, sr_lds = shape("draft_q4::Q4SplitReduceKernel<unsigned short>(")
+            assert sp4_v <= 176 and sp4_lds == 16384 and sp8_v <= 176 and sp8_lds == 32768 and sr_v <= 24 and sr_lds == 0
+            print(f"TEST OK Wave 16 Split-K Attn={bas_v}/{bam_v} VGPR, 40-CU SplitK W4={sp4_v}/W8={sp8_v}/Red={sr_v} VGPR")
+        print("TEST OK split top-k, Wave 16 fused prefill & drafter kernels, ragged position loads")
 
     for bit, symbol, size, barriers in (
             (4, "native_decode::ExpandGdp<true>", 24576, 1),
@@ -246,28 +301,38 @@ def main(*paths):
                 if bit == 16:
                     assert "global_load_b128" in code, symbol
     # W8 gates ragged instantiation. The C1 kernel is always emitted.
-    for scan, size, limit in (("IndexRuns", 8192 if W14 & 64 else 8256, 73),
-                              ("IndexPairs", 16384 if W14 & 64 else 16512, 169 if W14 & 64 else 193)):
-        if scan == "IndexRuns" and not w8 & 32:
-            continue
-        part = f"gpu::{scan}, false>"
-        [(code, lds)] = matching(part)
-        assert lds == (size if W12 & 1 else 0), (scan, lds)
-        assert code.count("buffer_load_b128") == 2 and "v_mad_i64_i32" in code, scan
-        if W12 & 1:
-            [used] = [int(meta["next_free_vgpr"]) for name, (_, _, meta) in zip(names, found) if part in name]
-            assert used <= limit and code.count("s_barrier") == 1, (scan, used)
-            assert code.count("ds_load_b128") >= 16, scan
-            assert code.count("v_cvt_i32_f32") == 32 and code.count("v_mad_i64_i32") == 64, scan
-            # LDS can raise the allocation directive above the last register operand.
-            regs = [int(x) for x in re.findall(r"\bv(\d+)\b", code)]
-            regs += [int(x) for x in re.findall(r"\bv\[\d+:(\d+)\]", code)]
-            last = max(regs)
-            assert last < used and last < (73 if scan == "IndexRuns" else 69)
-            print(f"TEST OK {scan} next_free_vgpr={used}, last v{last}, {lds} B LDS, one barrier, shared key conversion")
-        elif (w7, w8, W9, W10) == (239, 255, 255, 255):
-            assert code.count("v_cvt_i32_f32") == (144 if W11 & 4 else 160), scan
-            assert code.count("v_mad_i64_i32") == 128, scan
+    if W16 & 1:
+        for scan, size, shift in (("IndexRuns", 4096, "false"), ("IndexPairs", 8192, "false"), ("DraftPairs", 2048, "true")):
+            if scan == "IndexRuns" and not w8 & 32:
+                continue
+            part = f"index_scores_f16<6, crucible::nemochonk::gpu::{scan}, {shift}>"
+            code, used, lds = shape(part)
+            assert lds == size and used <= 64 and code.count("s_barrier") == 1, (scan, used, lds)
+            assert len(re.findall(r"dot2acc_f32_f16", code)) == 32 and "v_mad_i64_i32" not in code, scan
+            print(f"TEST OK {scan} fdot2 next_free_vgpr={used}, {lds} B LDS, 32 dot2acc_f32_f16")
+    else:
+        for scan, size, limit in (("IndexRuns", 8192 if W14 & 64 else 8256, 73),
+                                  ("IndexPairs", 16384 if W14 & 64 else 16512, 169 if W14 & 64 else 193)):
+            if scan == "IndexRuns" and not w8 & 32:
+                continue
+            part = f"gpu::{scan}, false>"
+            [(code, lds)] = matching(part)
+            assert lds == (size if W12 & 1 else 0), (scan, lds)
+            assert code.count("buffer_load_b128") == 2 and "v_mad_i64_i32" in code, scan
+            if W12 & 1:
+                [used] = [int(meta["next_free_vgpr"]) for name, (_, _, meta) in zip(names, found) if part in name]
+                assert used <= limit and code.count("s_barrier") == 1, (scan, used)
+                assert code.count("ds_load_b128") >= 16, scan
+                assert code.count("v_cvt_i32_f32") == 32 and code.count("v_mad_i64_i32") == 64, scan
+                # LDS can raise the allocation directive above the last register operand.
+                regs = [int(x) for x in re.findall(r"\bv(\d+)\b", code)]
+                regs += [int(x) for x in re.findall(r"\bv\[\d+:(\d+)\]", code)]
+                last = max(regs)
+                assert last < used and last < (73 if scan == "IndexRuns" else 69)
+                print(f"TEST OK {scan} next_free_vgpr={used}, last v{last}, {lds} B LDS, one barrier, shared key conversion")
+            elif (w7, w8, W9, W10) == (239, 255, 255, 255):
+                assert code.count("v_cvt_i32_f32") == (144 if W11 & 4 else 160), scan
+                assert code.count("v_mad_i64_i32") == 128, scan
     if W11 & 64:
         queues = [(name, code, meta) for name, (_, code, meta) in zip(names, found)
                   if "dsa_detail::mqa<" in name and "gpu::AttentionQueue>" in name]
@@ -275,9 +340,9 @@ def main(*paths):
         assert sum("DsaBatch" in name for name, _, _ in queues) == 1
         for name, code, meta in queues:
             assert int(meta["group_segment_fixed_size"]) == 17440
-            assert int(meta["next_free_vgpr"]) <= 97
+            assert int(meta["next_free_vgpr"]) <= (96 if W16 & 4 else 97)
             if W12 & 64 and "DsaBatch" in name:
-                check_queue_paths(code)
+                check_queue_paths(code, 32 if W16 & 4 else 64)
                 print("TEST OK C1 short and flat grids each reach 6 barrier sites, 3 shared and 3 exclusive")
             else:
                 assert code.count("s_barrier") == 6
@@ -315,7 +380,7 @@ def main(*paths):
     for kernel in ("gpu::StageTarget(", "gpu::StageDraft("):
         [(code, lds)] = matching(kernel)
         assert lds == 0 and "s_barrier" not in code
-    print(f"TEST OK panel, gather, expert and decode shapes for masks {w7}/{w8}/{W9}/{W10}/{W11}/{W12}/{W13}/{W14}")
+    print(f"TEST OK panel, gather, expert and decode shapes for masks {w7}/{w8}/{W9}/{W10}/{W11}/{W12}/{W13}/{W14}/{W15}/{W16}")
 
     rows, others = {name: [] for name in BY_ROWS}, set()
     for name, (_, code, meta) in zip(names, found):

@@ -369,10 +369,10 @@ void test_long_select_helpers() {
   CHECK(kd::dsa_mwg_splits(1, 32768) == 8);
   CHECK(kd::dsa_mwg_splits(1, 65536) == 16);
   CHECK(kd::dsa_mwg_splits(1, 262144) == 40);
-  CHECK(kd::dsa_mwg_splits(8, 262144) == 8);
-  CHECK(kd::dsa_mwg_splits(9, 262144) == 7);
-  CHECK(kd::dsa_mwg_splits(12, 100000) == 5);
-  CHECK(kd::dsa_mwg_splits(16, 100000) == 4);
+  CHECK(kd::dsa_mwg_splits(8, 262144) == (wave16::fast_select_100k ? 10 : 8));
+  CHECK(kd::dsa_mwg_splits(9, 262144) == (wave16::fast_select_100k ? 8 : 7));
+  CHECK(kd::dsa_mwg_splits(12, 100000) == (wave16::fast_select_100k ? 6 : 5));
+  CHECK(kd::dsa_mwg_splits(16, 100000) == (wave16::fast_select_100k ? 5 : 4));
   CHECK(kd::dsa_mwg_splits(17, 262144) == 1);
   CHECK(kd::dsa_mwg_select_bytes(1, 16383) == 0);
   const size_t mwg1 = kd::dsa_mwg_select_bytes(1, 262144, kernels::kDsaTopK);

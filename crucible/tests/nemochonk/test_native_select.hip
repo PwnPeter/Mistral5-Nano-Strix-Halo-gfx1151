@@ -336,6 +336,33 @@ int main(int argc, char** argv) {
     ok &= CheckSelect(16, 16387, 16371, kind);
     ok &= CheckSelect(70, 5000, 0, kind);
   }
+  // Exercise Wave 16 RegisterMerge zero-survivor windows (both even and odd window counts).
+  for (int context : {32773, 49159, 65543}) {
+    constexpr int rows = 5, width = k::dsa_detail::kStreamWindowF16;
+    const k::DsaBatch batch{rows, context, context - rows};
+    std::vector<float> host(size_t(rows) * context, -10.f);
+    for (int r = 0; r < rows; ++r) {
+      for (int p = 0; p < k::kDsaTopK; ++p) host[size_t(r) * context + p] = 100.f + float(p);
+      // Query 2 gets one late needle in the final window; other queries have zero survivors after window 0.
+      if (r == 2) host[size_t(r) * context + context - 3] = 5000.f;
+    }
+    Buffer<float> scores(host);
+    Buffer<int> want(rows * k::kDsaTopK), ids(2 * want.n + kPad);
+    Buffer<uint32_t> keys(2 * want.n);
+    Buffer<k::dsa_detail::StreamSelectMeta> meta(rows);
+    NK_CHECK(hipMemset(ids.ptr, kCanary, ids.n * sizeof(int)));
+    NK_CHECK(k::launch_dsa_select(scores.ptr, want.ptr, batch, k::kDsaTopK, nullptr));
+    for (int start = 0; start < context; start += width) {
+      k::dsa_detail::RegisterMerge<<<rows, 256>>>(scores.ptr + start, context, start, std::min(context, start + width),
+                                                 batch, keys.ptr, ids.ptr, meta.ptr);
+      NK_CHECK(hipGetLastError());
+    }
+    const auto a = want.Get(), b = ids.Get();
+    bool zok = std::equal(a.begin(), a.end(), b.begin());
+    for (size_t i = 2 * want.n; i < b.size(); ++i) zok &= unsigned(b[i]) == 0xa5a5a5a5u;
+    std::printf("CASE streaming_zero_survivor context=%d %s\n", context, zok ? "identical" : "DIFFER");
+    ok &= zok;
+  }
   ok &= CheckSelect(512, 8192, 7680, Scores::kPlain, bench);
   ok &= CheckSelect(512, 16384, 15872, Scores::kPlain, bench);
   std::printf(ok ? "ALL SELECT CHECKS PASSED\n" : "SELECT CHECKS FAILED\n");

@@ -4,10 +4,10 @@
 #   --plan   checks the source and prints the commands, without running them
 #   --tests  also builds $TAG-tests with the GPU kernel tests and exact 262K PPL gate
 #   --sums   writes SHA256SUMS after an intended change under crucible/ or tests/live/
-# environment: TAG (default localhost/mistral5-nano-gfx1151:v1.2.0), BUILD_JOBS (default 4)
+# environment: TAG (default localhost/mistral5-nano-gfx1151:v1.3.0), BUILD_JOBS (default 4)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
-TAG=${TAG:-localhost/mistral5-nano-gfx1151:v1.2.0}
+TAG=${TAG:-localhost/mistral5-nano-gfx1151:v1.3.0}
 BUILD_JOBS=${BUILD_JOBS:-4}
 if ! [[ "$BUILD_JOBS" =~ ^[1-9][0-9]?$ ]]; then
   echo "BUILD_JOBS must be a positive integer (1..99)" >&2
@@ -15,7 +15,7 @@ if ! [[ "$BUILD_JOBS" =~ ^[1-9][0-9]?$ ]]; then
 fi
 
 masks=()
-for idx in 7 8 9 10 11 12 13 14; do
+for idx in 7 8 9 10 11 12 13 14 15 16; do
   name=NEMOCHONK_WAVE$idx
   default=255
   if [[ $idx == 7 ]]; then default=239; fi

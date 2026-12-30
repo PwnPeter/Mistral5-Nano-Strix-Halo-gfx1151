@@ -42,6 +42,7 @@ struct IndexPairs : k::DsaBatch {
   static constexpr int kMaxWidth = kLookupRows;
   static_assert(kMaxWidth<=8);
   uint8_t runs[(kLookupRows+1)/2];
+  TreeFork fork{};
   int Group(int rows) {
     if constexpr (wave12::multi_index) {
       runs[0]=uint8_t((rows-1)<<5);
@@ -54,18 +55,28 @@ struct IndexPairs : k::DsaBatch {
 inline void AttendIndexed(AttentionScratch* a,CacheRow cache,const float* q,float* out,int rows,TreeFork fork,
                           AttentionQueue queue={}) {
   using namespace k::dsa_detail;
-  constexpr int splits=AttentionScratch::kSplits, count=k::kDsaTopK;
+  constexpr int splits=AttentionScratch::kDecodeSplits, count=k::kDsaTopK;
   const int context=cache.pos+rows;
   Require(rows>0 && rows<=kLookupRows && context>count && context<=kNemoContext,"invalid indexed C1 pass");
   static_assert(kLookupRows*kNemoContext<=AttentionScratch::kScoreCount);
   const k::DsaBatch batch{rows,context,cache.pos,cache.page_ids,cache.kv_segs,cache.idx_segs};
+  bool masked_inline = false;
   if (wave8::decode && rows>=2 && context>=kMwgMinContext) {
-    IndexPairs plan{batch,{}};
+    IndexPairs plan{batch,{},fork};
     const int groups=plan.Group(rows);
-    index_scores<6,IndexPairs><<<dim3((context+63)/64,groups),128>>>(a->queries,cache.pages,a->scores,plan);
+    if constexpr (wave16::fast_index_100k) {
+      index_scores_f16<6,IndexPairs><<<dim3((context+63)/64,groups),128>>>(a->queries,cache.pages,a->scores,plan);
+      masked_inline = wave12::multi_index;
+    } else {
+      index_scores<6,IndexPairs><<<dim3((context+63)/64,groups),128>>>(a->queries,cache.pages,a->scores,plan);
+    }
     HIP_OK(hipGetLastError());
-  } else HIP_OK((k::launch_dsa_index_scores<6,false>(a->queries,cache.pages,a->scores,batch,nullptr)));
-  if (fork.Branched()) {
+  } else if constexpr (wave16::fast_index_100k) {
+    HIP_OK((k::launch_dsa_index_scores_f16<6,false>(a->queries,cache.pages,a->scores,batch,nullptr)));
+  } else {
+    HIP_OK((k::launch_dsa_index_scores<6,false>(a->queries,cache.pages,a->scores,batch,nullptr)));
+  }
+  if (fork.Branched() && !masked_inline) {
     MaskSiblings<<<rows,32>>>(a->scores,context,cache.pos,fork);
     HIP_OK(hipGetLastError());
   }
@@ -121,7 +132,7 @@ inline void DecodeAttention(AttentionScratch* a,CacheRows cache,const float* q,c
   // nonempty splits and merge tree as the separate attention kernels.
   using Row=std::conditional_t<Draft,k::DsaDraftRow,k::DsaKvRow>;
   auto* partials=reinterpret_cast<Partial*>(a->partials);
-  const int splits=std::max(1,std::min(AttentionScratch::kSplits,(context+7)/8));
+  const int splits=std::max(1,std::min(AttentionScratch::kDecodeSplits,(context+7)/8));
   const dim3 grid(splits,rows);
   if (cache.batch) {
     AttentionView view{cache.batch,context};

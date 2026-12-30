@@ -11,6 +11,7 @@
 #include "../runtime/kv_segment_controller.h"
 #include "../runtime/prefill_checkpoints.h"
 #include "nemochonk_sampling.h"
+#include "nemochonk_phase.h"
 #include "../runtime/draft_policy.h"
 #include "../serve/serve_limits.h"
 #include "../gfx1151/runtime_memory_policy.h"
@@ -33,9 +34,6 @@
 #include <utility>
 
 namespace crucible::nemochonk {
-inline constexpr int kEos = 2, kEndInst = 4, kEndToolResults = 8;
-inline constexpr int kToolCalls = 9, kArgs = 32, kThinkStart = 34, kThinkEnd = 35;
-
 inline bool FitsNano(uint64_t need, uint64_t available, int reserve_mib) {
   return reserve_mib >= 0 && available >= need && available-need >= (uint64_t(reserve_mib) << 20);
 }
@@ -273,6 +271,7 @@ class NemoSession final : public ffi::SessionBackend {
     std::vector<StagedImage> staged_images;
     std::vector<EncodedImageSpan> encoded_images;
     DFlashLineage dflash_lineage;
+    DFlashPhase dflash_phase;
   };
   // The device calls of the shared segment controller.
   struct SegmentOps {
@@ -296,7 +295,7 @@ class NemoSession final : public ffi::SessionBackend {
  public:
   NemoSession(Model& model, int capacity, bool draft, int cache_mib=0, bool resume=false, int slots=1,
               ConstraintFactory constraints={}, NemoPagedOptions paged_opts={})
-      : model_(model), cache_(model,cache_mib,resume,draft), capacity_(capacity), draft_(draft),
+      : model_(model), cache_(model,cache_mib,resume,draft), capacity_(capacity), draft_(draft), hybrid_(draft && model.DFlashHybrid()),
         cache_budget_bytes_(size_t(std::max(0, cache_mib)) << 20), resume_(resume),
         constraints_(std::move(constraints)),
         prefill_checkpoint_interval_(paged_opts.prefill_checkpoint_interval) {
@@ -907,6 +906,7 @@ class NemoSession final : public ffi::SessionBackend {
     s.request = r;
     s.options = in.options;
     s.phase = r.phases.InitialState();
+    if (hybrid_) s.dflash_phase.Prompt(r.ids);
     s.grammar = std::move(in.grammar);
     s.dead_end = false;
     s.held = false;
@@ -1432,6 +1432,7 @@ class NemoSession final : public ffi::SessionBackend {
         (s.request.ids.back()==kEndInst || s.request.ids.back()==kEndToolResults))
       s.phase={sampling::Phase::Output,0};
     s.phase = s.request.phases.Step(s.phase,s.last);
+    if (hybrid_) s.dflash_phase.Emit(s.last);
     auto& stops = s.request.stop_ids;
     s.progress.stopped = (s.request.default_stop && s.last == kEos) ||
                          std::find(stops.begin(),stops.end(),s.last) != stops.end();
@@ -1488,6 +1489,7 @@ class NemoSession final : public ffi::SessionBackend {
     }
     const auto& phases=s.request.phases;
     const auto start_phase=s.phase.phase;
+    const bool start_thinking=s.dflash_phase.thinking;
     const bool bias_on=model_.HasRouterBias();
     const auto start_route=RouteFor(phases,start_phase,bias_on);
     const auto& start_active=phases.Active(s.options,start_phase);
@@ -1495,6 +1497,7 @@ class NemoSession final : public ffi::SessionBackend {
     for (;;) {
       Emit(s,out,offset+row);
       if (s.dead_end) break;
+      if (hybrid_ && s.dflash_phase.thinking!=start_thinking) break;
       // This row predicted the delimiter under the old policy. Its child would
       // consume it under that same policy. Leave it as the next pass's root.
       if (s.phase.phase!=start_phase && (RouteFor(phases,s.phase.phase,bias_on)!=start_route ||
@@ -1542,6 +1545,13 @@ class NemoSession final : public ffi::SessionBackend {
       std::array<std::vector<int>,kMaxSlots> committed;
       const int limit=model_.DecodeRows()/int(ids.size())-1;
       std::array<Events,kMaxSlots> events;
+#ifdef __HIPCC__
+      const bool exact_batch = NumericsExact();
+#else
+      const bool exact_batch = true;  // The CPU model keeps the exact MTP path.
+#endif
+      const bool df_turn =
+          UseDFlashTurn(model_.HasDFlash(), exact_batch, draft_, model_.DFlashBatchMtpMin(), int(ids.size()));
       for (size_t i=0;i<ids.size();++i) {
         auto& s = *batch[i];
         // Even a thinking-only decode can later switch widths. A legacy live
@@ -1558,12 +1568,7 @@ class NemoSession final : public ffi::SessionBackend {
           model_.Select(s.index);
           model_.SetRace(RaceFor(s));
         }
-#ifdef __HIPCC__
-        const bool exact_batch = NumericsExact();
-#else
-        const bool exact_batch = true;  // The CPU model keeps the exact MTP path.
-#endif
-        const int slot_depth = model_.HasDFlash()
+        const int slot_depth = df_turn
             ? (ids.size() == 1 ? model_.DFlashMaxSpec() : BatchDFlashDepth(int(ids.size()), model_.DecodeRows()))
             : (ids.size() == 1 ? kTreeDepth : BatchDraftDepth(int(ids.size()), exact_batch, model_.DecodeRows()));
         const int depth = verify ? std::min({s.request.spec,remaining-1,slot_depth}) : 0;
@@ -1573,8 +1578,12 @@ class NemoSession final : public ffi::SessionBackend {
         }
         rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
                    draft_ && (s.request.spec || s.cache.live),matches[i],route,
-                   s.phase.phase == sampling::Phase::Thinking};
-        s.stats.Plan(rows[i],int(ids.size()),model_.DecodeRows(),!exact_batch && !model_.HasDFlash() && TuneNemoRows());
+                   s.phase.phase == sampling::Phase::Thinking || (hybrid_ && s.dflash_phase.thinking)};
+        if (hybrid_ && ids.size()==1 && s.dflash_phase.thinking && rows[i].depth>0) {
+          rows[i].use_mtp_draft=true;
+          rows[i].depth=std::min(kTreeDepth,rows[i].depth);
+        }
+        s.stats.Plan(rows[i],int(ids.size()),model_.DecodeRows(),!exact_batch && !df_turn && TuneNemoRows());
       }
       auto handle_accept = [&](int i, int offset, std::span<const int> input, auto fork) {
         auto& s=*batch[i];
@@ -1589,7 +1598,7 @@ class NemoSession final : public ffi::SessionBackend {
         s.stats.Record(rows[i],int(input.size()),kept,int(s.progress.draft_accepted-before),spec_stats_);
         return kept;
       };
-      if (model_.HasDFlash()) {
+      if (df_turn) {
         model_.DecodeBatchWide(std::span(rows).first(ids.size()),
                                [&](int i, int offset, std::span<const int> input, DFlashTreeFork fork) {
                                  return handle_accept(i, offset, input, fork);
@@ -2247,6 +2256,7 @@ class NemoSession final : public ffi::SessionBackend {
   PrefixCache cache_;
   int capacity_;
   bool draft_, poisoned_ = false, paged_ = false;
+  const bool hybrid_;
   size_t cache_budget_bytes_ = 0;
   bool resume_ = false;
   ConstraintFactory constraints_;
@@ -2358,6 +2368,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
       if (!cfg.draft_overlay.empty())
         throw ffi::Failure(CRUCIBLE_E_CONFIG,"NemoChonk: --dflash cannot be combined with --draft-overlay");
       network_.LoadDFlash(cfg.dflash_dir, cfg.dflash_tree);
+      draft_ = network_.DFlashHybrid() && cfg.mtp_window != 0;
     }
   }
   ffi::EngineInfo Info() const override {

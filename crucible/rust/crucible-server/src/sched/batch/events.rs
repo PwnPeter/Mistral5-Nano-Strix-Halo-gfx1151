@@ -321,7 +321,14 @@ impl Batch {
                     let depth = entry.job.spec();
                     let proposals = if nano_dflash {
                         if tokens.len() == 1 {
-                            depth.min(nano_dflash_max_spec)
+                            // A thinking span can select MTP with an explicit low spec and
+                            // no lookup. Its two lateral nodes consume rows, never extra depth.
+                            let native = match depth {
+                                3..=5 => depth + 2,
+                                6 => 7,
+                                _ => depth,
+                            };
+                            native.min(nano_dflash_max_spec)
                         } else {
                             depth.min(lookup_limit.min(nano_dflash_max_spec))
                         }

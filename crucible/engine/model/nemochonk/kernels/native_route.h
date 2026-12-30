@@ -50,8 +50,29 @@ __device__ __forceinline__ void StoreInputs(const U32x4 (&x)[kLatent / kBlock], 
   }
 }
 
+__device__ __forceinline__ void StoreInputsBf16(const uint64_t (&x)[kLatent / kBlock], uint16_t* y, int lane) {
+#pragma unroll
+  for (int b = 0; b < kLatent / kBlock; ++b) {
+    uint16_t v[kEach];
+    int peak = 0;
+#pragma unroll
+    for (int z = 0; z < kEach; ++z) {
+      v[z] = uint16_t(x[b] >> (16 * z));
+      peak = max(peak, int(v[z] & 0x7fff));
+    }
+#pragma unroll
+    for (int d = 4; d; d /= 2) peak = max(peak, __shfl_xor(peak, d, 32));
+#pragma unroll
+    for (int z = 0; z < kEach; ++z) v[z] = linear::PrepareAtPeak(v[z], peak);
+    *reinterpret_cast<uint64_t*>(y + b * kBlock + lane * kEach) =
+        uint64_t(v[2] | uint32_t(v[3]) << 16) << 32 | (v[0] | uint32_t(v[1]) << 16);
+  }
+}
+
+template <bool Bf16Down = false>
 static __global__ void __launch_bounds__(128)
-    RouteRows(const float* __restrict__ logits, const float* __restrict__ bias, const float* __restrict__ down,
+    RouteRows(const float* __restrict__ logits, const float* __restrict__ bias,
+              const std::conditional_t<Bf16Down, uint16_t, float>* __restrict__ down,
               int* __restrict__ ids, float* __restrict__ weights, uint16_t* __restrict__ inputs, int rows) {
   constexpr int kScores = kExperts / 32, kBlocks = kExperts / kBlock;
   static_assert(kLatent % kBlock == 0 && kExperts % kBlock == 0 && kTop <= 32);
@@ -59,15 +80,28 @@ static __global__ void __launch_bounds__(128)
   if (row >= rows) return;
   logits += size_t(row) * kExperts;
   down += size_t(row) * kLatent;
-  U32x4 x[kLatent / kBlock], raw[kBlocks], offset[kBlocks];
+  U32x4 raw[kBlocks], offset[kBlocks];
+  if constexpr (Bf16Down) {
+    uint64_t x[kLatent / kBlock];
 #pragma unroll
-  for (int b = 0; b < kLatent / kBlock; ++b) x[b] = reinterpret_cast<const U32x4*>(down)[b * 32 + lane];
+    for (int b = 0; b < kLatent / kBlock; ++b) x[b] = reinterpret_cast<const uint64_t*>(down)[b * 32 + lane];
 #pragma unroll
-  for (int b = 0; b < kBlocks; ++b) {
-    raw[b] = reinterpret_cast<const U32x4*>(logits)[b * 32 + lane];
-    offset[b] = reinterpret_cast<const U32x4*>(bias)[b * 32 + lane];
+    for (int b = 0; b < kBlocks; ++b) {
+      raw[b] = reinterpret_cast<const U32x4*>(logits)[b * 32 + lane];
+      offset[b] = reinterpret_cast<const U32x4*>(bias)[b * 32 + lane];
+    }
+    StoreInputsBf16(x, inputs + size_t(row) * kLatent, lane);
+  } else {
+    U32x4 x[kLatent / kBlock];
+#pragma unroll
+    for (int b = 0; b < kLatent / kBlock; ++b) x[b] = reinterpret_cast<const U32x4*>(down)[b * 32 + lane];
+#pragma unroll
+    for (int b = 0; b < kBlocks; ++b) {
+      raw[b] = reinterpret_cast<const U32x4*>(logits)[b * 32 + lane];
+      offset[b] = reinterpret_cast<const U32x4*>(bias)[b * 32 + lane];
+    }
+    StoreInputs(x, inputs + size_t(row) * kLatent, lane);
   }
-  StoreInputs(x, inputs + size_t(row) * kLatent, lane);
 
   float score[kScores];
 #pragma unroll
@@ -111,7 +145,14 @@ static __global__ void __launch_bounds__(128)
 inline hipError_t Launch(const float* logits, const float* bias, const float* down, int* ids, float* weights,
                          uint16_t* inputs, int rows, hipStream_t stream = nullptr) {
   if (!logits || !bias || !down || !ids || !weights || !inputs || rows < 1) return hipErrorInvalidValue;
-  RouteRows<<<(rows + 3) / 4, 128, 0, stream>>>(logits, bias, down, ids, weights, inputs, rows);
+  RouteRows<false><<<(rows + 3) / 4, 128, 0, stream>>>(logits, bias, down, ids, weights, inputs, rows);
+  return hipGetLastError();
+}
+
+inline hipError_t LaunchBf16(const float* logits, const float* bias, const uint16_t* down, int* ids, float* weights,
+                             uint16_t* inputs, int rows, hipStream_t stream = nullptr) {
+  if (!logits || !bias || !down || !ids || !weights || !inputs || rows < 1) return hipErrorInvalidValue;
+  RouteRows<true><<<(rows + 3) / 4, 128, 0, stream>>>(logits, bias, down, ids, weights, inputs, rows);
   return hipGetLastError();
 }
 

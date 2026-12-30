@@ -715,6 +715,15 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
   // 2. End-to-end NemoSession with FakeDFlashModel: M=16 linear + M=16 tree + C=4 batched + tenant isolation.
   struct FakeDFlashModel final : Model {
     bool tree_mode = false;
+    bool dflash = true, hybrid = false, parity = false;
+    int mtp_calls = 0, df_calls = 0;
+    bool DFlashHybrid() const override { return hybrid; }
+    static int Oracle(int pos) {
+      // Include a high vocabulary ID and both delimiters inside accepted windows.
+      if (pos % 73 == 12) return kThinkStart;
+      if (pos % 73 == 42) return kThinkEnd;
+      return pos % 17 ? 100 + pos % 239 : kVocab - 1;
+    }
     int selected = 0;
     bool allow_routed_reuse = false;
     bool vision_enabled = false;
@@ -728,7 +737,7 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
     std::vector<float> logits_buf = std::vector<float>(size_t(kPackedRows) * size_t(kVocab), -10.0f);
     int logit_rows = 0;
 
-    bool HasDFlash() const override { return true; }
+    bool HasDFlash() const override { return dflash; }
     int DFlashMaxSpec() const override { return 15; }
     bool DFlashTreeEnabled() const override { return tree_mode; }
     bool ReusesRoutedReply() const override { return allow_routed_reuse; }
@@ -794,6 +803,7 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
       dst[base + 1] = 4.6f;
       dst[base + 2] = 4.2f;
       dst[base + 3] = 3.5f;
+      if (parity) dst[Oracle(pos)] = 20.0f;
     }
     void Readout() override {
       const auto& h = slot_hist[size_t(selected)];
@@ -815,12 +825,27 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
       h.insert(h.end(), tokens.begin(), tokens.end());
       df_end[size_t(selected)] = int(h.size());
     }
-    std::vector<int> Propose(int, int, int) override { return {}; }
+    std::vector<int> Propose(int, int pos, int count) override {
+      CHECK(parity);
+      ++mtp_calls;
+      std::vector<int> result;
+      for (int d=0; d<count; ++d) result.push_back((pos+d)%11 ? Oracle(pos+d) : 999);
+      return result;
+    }
     std::span<const float> Logits(int row) override {
       CHECK(row >= 0 && row < logit_rows);
       return {logits_buf.data() + size_t(row) * size_t(kVocab), size_t(kVocab)};
     }
     void DecodeBatchWide(std::span<const DecodeRow> rows, const AcceptWideRows& accept) override {
+      if (parity && rows[0].use_mtp_draft) {
+        CHECK(hybrid && rows.size()==1 && rows[0].depth<=kTreeDepth && rows[0].mtp);
+        CHECK((rows[0].pos-1)%73 >= 12 && (rows[0].pos-1)%73 < 42);
+        return Model::DecodeBatchWide(rows,accept);
+      }
+      if (parity && rows[0].depth>0) {
+        ++df_calls;
+        if (hybrid) CHECK((rows[0].pos-1)%73 < 12 || (rows[0].pos-1)%73 >= 42);
+      }
       int offset = 0;
       std::vector<std::vector<int>> inputs(rows.size());
       std::vector<DFlashTreeFork> forks(rows.size());
@@ -831,7 +856,10 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
         std::vector<int> inp{r.token};
         DFlashTreeFork fk{};
         if (r.depth > 0) {
-          if (tree_mode && rows.size() == 1 && r.depth >= 4) {
+          if (parity) {
+            for (int d=0; d<r.depth; ++d)
+              inp.push_back((r.pos+d)%19 ? Oracle(r.pos+d) : 999);
+          } else if (tree_mode && rows.size() == 1 && r.depth >= 4) {
             // Build a 16-node (or 1+depth) tree with lateral siblings at depth 1 and depth 2!
             const int target_n = std::min(1 + r.depth, crucible::dflash::kBlockRows);
             crucible::dflash::TreeWindow<crucible::dflash::kBlockRows, crucible::dflash::kBlockRows - 1> tw;
@@ -885,6 +913,46 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
       }
     }
   };
+
+  // Same real session verifier, four synthetic proposers/policies.
+  // Never emit the deliberately wrong mask token. Delimiters in rejected
+  // suffixes must not change the active policy.
+  DFlashPhase phase;
+  phase.Prompt(std::array{1,kThinkStart,65});
+  CHECK(phase.thinking);
+  phase.Prompt(std::array{kThinkStart,65,kEndInst});
+  CHECK(!phase.thinking);
+  auto parity = [](bool df, bool mtp) {
+    FakeDFlashModel model;
+    model.dflash=df;
+    model.hybrid=df && mtp;
+    model.parity=true;
+    NemoSession session(model,1024,mtp);
+    OpenRequest r;
+    r.ids={11,22,33,44};
+    r.max_tokens=512;
+    r.spec=df ? 15 : mtp ? 3 : 0;
+    r.temperature=0;
+    r.default_stop=false;
+    session.Open(1,r);
+    std::vector<int> result;
+    auto collect = [&](const Events& events) {
+      for (const auto& e:events) if (e.kind==CRUCIBLE_EVENT_TOKEN) {
+        CHECK(e.token==FakeDFlashModel::Oracle(3+int(result.size())));
+        result.push_back(e.token);
+      }
+    };
+    collect(session.Prefill(1,{},0,{}));
+    for (int i=0; i<512 && result.size()<512; ++i)
+      collect(r.spec ? session.SpecStep(1) : session.Step({1}));
+    CHECK(result.size()==512 && (model.mtp_calls>0)==mtp && (model.df_calls>0)==df);
+    return result;
+  };
+  const auto baseline=parity(false,false);
+  CHECK(parity(false,true)==baseline);
+  CHECK(parity(true,false)==baseline);
+  CHECK(parity(true,true)==baseline);
+  std::puts("PASS synthetic EXACT_512 AR/MTP/DFlash2/hybrid with mask rejection and thinking boundaries");
 
   auto run_one = [](bool tree_mode, int spec, double temp) -> std::vector<int> {
     FakeDFlashModel model;
@@ -1252,7 +1320,16 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc==2) {
+    const std::string dir(argv[1]);
+    const auto geo=ParseNemoDFlashConfigJson(dir+"/config.json");
+    CHECK(geo==kNemoDFlashBlockReadout);
+    const auto pack=ValidateNemoDFlashPack(dir+"/model.safetensors",geo);
+    CHECK(pack.tensor_count==81 && pack.exl3_linears.empty());
+    CHECK(NemoDFlashReservationBytes(dir,4)-NemoDFlashReservationBytes(dir,1)==3*geo.RingKvBytesPerSlot());
+    std::puts("PASS TensorFold config, all 81 tensor descriptors and C1/C4 ring admission");
+  }
   const fs::path tmp = fs::temp_directory_path() / "crucible-nemochonk-dflash2-test";
   std::error_code ec;
   fs::remove_all(tmp, ec);
@@ -1263,6 +1340,264 @@ int main() {
   TestCausalBidirectionalRopeAndStateFuzz(tmp);
   TestSelectorTreeAndLosslessVerify(tmp);
   TestCoupledGumbelPositionAndNemoSessionDFlash2();
+
+  // Wave 15: verify DFlashHybridArbiter ([THINK]/[/THINK] zero-tax switch, 8-cycle probation, 24-cycle cooldown,
+  // 3-burst early recovery, and zero-regression Reset).
+  {
+    DFlashHybridArbiter arb;
+    CHECK(!arb.UseMtp() && !arb.thinking);
+    // Immediate switch to native MTP on [THINK] (34)
+    arb.ObservePhase(DFlashHybridArbiter::kThinkOpen, false);
+    CHECK(arb.thinking && arb.UseMtp());
+    // Observations inside [THINK] do not mutate probation or cooldown
+    arb.ObserveOutcome(false, 2);
+    CHECK(arb.thinking && arb.UseMtp() && arb.cooldown == 0);
+    // Immediate switch back to DFlash-2 on [/THINK] (35)
+    arb.ObservePhase(DFlashHybridArbiter::kThinkClose, false);
+    CHECK(!arb.thinking && !arb.UseMtp());
+    // Phase transition sync when anchor token is regular text
+    arb.ObservePhase(42, true);
+    CHECK(arb.thinking && arb.UseMtp());
+    arb.ObservePhase(42, false);
+    CHECK(!arb.thinking && !arb.UseMtp());
+    // High-yield code burst stays on DFlash-2
+    for (int i = 0; i < 12; ++i) arb.ObserveOutcome(true, 4);
+    CHECK(!arb.UseMtp() && arb.yield > 3.0f);
+    // Low-yield hard prose drops EMA below 2.25 after probation -> triggers 24-cycle MTP cooldown
+    arb.Reset();
+    for (int i = 0; i < 8; ++i) arb.ObserveOutcome(true, 1);
+    CHECK(arb.UseMtp() && arb.cooldown == 24);
+    // Three consecutive full MTP-3+ bursts exit cooldown early
+    arb.ObserveOutcome(false, 4);
+    CHECK(arb.UseMtp() && arb.strong == 1);
+    arb.ObserveOutcome(false, 4);
+    CHECK(arb.UseMtp() && arb.strong == 2);
+    arb.ObserveOutcome(false, 4);
+    CHECK(!arb.UseMtp() && arb.cooldown == 0 && arb.samples == 0);
+    // Full 24-cycle cooldown expiry when MTP bursts are smaller
+    arb.Reset();
+    for (int i = 0; i < 8; ++i) arb.ObserveOutcome(true, 1);
+    CHECK(arb.cooldown == 24);
+    for (int i = 0; i < 23; ++i) {
+      arb.ObserveOutcome(false, 2);
+      CHECK(arb.UseMtp());
+    }
+    arb.ObserveOutcome(false, 2);
+    CHECK(!arb.UseMtp());
+  }
+
+  // Wave 16: ArbiterV2 live EWMA code/prose auto-switching, 3% hysteresis, probe backoff, 2-cycle entropy escape,
+  // C >= 2 concurrency gate + BudgetC4/TuneNemoRows unlock, C4->C1 dynamic contraction parity, and Q2 bit-math.
+  {
+    // 1. ArbiterV2: Prompt() detection, EWMA code-mode switch, 3% hysteresis, probe backoff 32->64->128, fast escape.
+    ArbiterV2 a;
+    const int p_think[] = {1, 2, ArbiterV2::kThinkOpen, 42};
+    a.Prompt(p_think, 4);
+    CHECK(a.thinking && a.regime == ArbiterV2::Regime::kMtpThink && a.UseMtp());
+    const int p_closed[] = {1, 2, ArbiterV2::kThinkOpen, 42, ArbiterV2::kThinkClose, 99};
+    a.Prompt(p_closed, 6);
+    CHECK(!a.thinking && a.regime == ArbiterV2::Regime::kDFlash && !a.UseMtp());
+    const int p_inst[] = {1, 2, ArbiterV2::kThinkOpen, 42, ArbiterV2::kEndInst};
+    a.Prompt(p_inst, 5);
+    CHECK(!a.thinking && a.regime == ArbiterV2::Regime::kDFlash && !a.UseMtp());
+
+    // High-predictability code where MTP-3 is >3% faster than DFlash-2 enters MtpHighPredict after full_streak >= 3!
+    // (Units: tok/ms -> 8 tok / 60 ms = 0.1333 tok/ms vs ema_mtp_tps = 0.150 tok/ms!)
+    a.Reset();
+    a.ema_mtp_tps = 0.150f;
+    for (int i = 0; i < 6; ++i) a.ObserveTimed(/*used_dflash=*/true, /*proposed=*/7, /*accepted=*/7, /*emitted=*/8,
+                                               /*dt_ms=*/60.0f, /*ewma_on=*/true);
+    CHECK(a.regime == ArbiterV2::Regime::kMtpHighPredict && a.UseMtp());
+    CHECK(a.probe_int == 32u && a.dwell == 0u);
+
+    // 3% hysteresis: jitter within ±2% around equal TPS must NOT oscillate out of DFlash!
+    ArbiterV2 hys;
+    hys.ema_mtp_tps = 0.140f;
+    for (int i = 0; i < 20; ++i) {
+      const float dt = (i & 1) ? 58.0f : 56.5f;  // ~0.138..0.1416 tok/ms -> always within ±1.5% of 0.140
+      hys.ObserveTimed(true, 7, 7, 8, dt, true);
+      CHECK(hys.regime == ArbiterV2::Regime::kDFlash && !hys.UseMtp());
+    }
+
+    // Probe backoff: 32 MTP steps trigger 2-cycle DFlash probe; if DFlash is still slower, probe_int doubles 32->64->128!
+    ArbiterV2 pb;
+    pb.ema_mtp_tps = 0.160f;
+    for (int i = 0; i < 6; ++i) pb.ObserveTimed(true, 7, 7, 8, 60.0f, true);  // Enter MtpHighPredict (probe_int=32)
+    CHECK(pb.regime == ArbiterV2::Regime::kMtpHighPredict && pb.probe_int == 32u);
+    for (int i = 0; i < 32; ++i) pb.ObserveTimed(false, 3, 3, 4, 25.0f, true);  // 0.160 tok/ms; dwell==32 -> kProbeDFlash!
+    CHECK(pb.regime == ArbiterV2::Regime::kProbeDFlash && !pb.UseMtp() && pb.probe_rem == 2u);
+    pb.ObserveTimed(true, 7, 7, 8, 60.0f, true);
+    pb.ObserveTimed(true, 7, 7, 8, 60.0f, true);  // Probe confirms DFlash still slower (0.133 < 0.160)
+    CHECK(pb.regime == ArbiterV2::Regime::kMtpHighPredict && pb.probe_int == 64u && pb.dwell == 0u);
+    for (int i = 0; i < 64; ++i) pb.ObserveTimed(false, 3, 3, 4, 25.0f, true);
+    CHECK(pb.regime == ArbiterV2::Regime::kProbeDFlash && !pb.UseMtp());
+    pb.ObserveTimed(true, 7, 7, 8, 60.0f, true);
+    pb.ObserveTimed(true, 7, 7, 8, 60.0f, true);
+    CHECK(pb.regime == ArbiterV2::Regime::kMtpHighPredict && pb.probe_int == 128u && pb.dwell == 0u);
+
+    // 2-cycle entropy fast-escape: two low-acceptance MTP steps (emitted <= 2) immediately exit MtpHighPredict -> DFlash!
+    pb.ObserveTimed(false, 3, 0, 1, 25.0f, true);
+    CHECK(pb.regime == ArbiterV2::Regime::kMtpHighPredict && pb.low_mtp_streak == 1u);
+    pb.ObserveTimed(false, 3, 1, 2, 25.0f, true);
+    CHECK(pb.regime == ArbiterV2::Regime::kDFlash && !pb.UseMtp() && pb.probe_int == 32u);
+
+    // 2. Concurrency gate (UseDFlashTurn) + BudgetC4 + BatchDraftDepth unlock when --dflash is loaded!
+    CHECK(UseDFlashTurn(/*has_dflash=*/true, /*exact=*/false, /*draft=*/true, /*batch_mtp_min=*/2, /*active=*/1));
+    CHECK(!UseDFlashTurn(/*has_dflash=*/true, /*exact=*/false, /*draft=*/true, /*batch_mtp_min=*/2, /*active=*/2));
+    CHECK(!UseDFlashTurn(/*has_dflash=*/true, /*exact=*/false, /*draft=*/true, /*batch_mtp_min=*/2, /*active=*/4));
+    CHECK(!UseDFlashTurn(/*has_dflash=*/true, /*exact=*/false, /*draft=*/true, /*batch_mtp_min=*/2, /*active=*/8));
+    CHECK(UseDFlashTurn(/*has_dflash=*/true, /*exact=*/true, /*draft=*/true, /*batch_mtp_min=*/2, /*active=*/4));
+    CHECK(UseDFlashTurn(/*has_dflash=*/true, /*exact=*/false, /*draft=*/false, /*batch_mtp_min=*/2, /*active=*/4));
+    CHECK(UseDFlashTurn(/*has_dflash=*/true, /*exact=*/false, /*draft=*/true, /*batch_mtp_min=*/0, /*active=*/4));
+    CHECK(BudgetC4(4, 16, /*enabled=*/true));
+    CHECK(!BudgetC4(4, 16, /*enabled=*/false));
+    CHECK(!BudgetC4(2, 16, /*enabled=*/true));
+    CHECK(BatchDraftDepth(4, /*exact=*/false, 16) == 3);
+    CHECK(BatchDraftDepth(2, /*exact=*/false, 16) == 3);
+
+    // 3. C=4 -> C=1 dynamic contraction & [THINK]/[/THINK] Accept boundary exactness through NemoSession!
+    struct ThinkContractModel final : Model {
+      int selected = 0;
+      std::array<std::vector<int>, kMaxSlots> hist{};
+      std::array<int, kMaxSlots> df_end{};
+      std::vector<float> logits_buf = std::vector<float>(size_t(kPackedRows) * size_t(kVocab), -20.0f);
+      int logit_rows = 0;
+      int next_tok(int pos, int tok) const {
+        if (pos == 6) return ArbiterV2::kThinkOpen;
+        if (pos == 10) return ArbiterV2::kThinkClose;
+        return 100 + ((pos * 17 + tok * 5) % 60);
+      }
+      void fill(int row, int pos, int tok) {
+        float* dst = logits_buf.data() + size_t(row) * size_t(kVocab);
+        std::fill(dst, dst + kVocab, -20.0f);
+        dst[next_tok(pos, tok)] = 6.0f;
+      }
+      bool HasDFlash() const override { return true; }
+      int DFlashMaxSpec() const override { return 7; }
+      bool DFlashHybrid() const override { return true; }
+      int DFlashBatchMtpMin() const override { return 2; }
+      int DecodeRows() const override { return 16; }
+      void Select(int s) override { selected = s; }
+      void Reset() override { hist[size_t(selected)].clear(); df_end[size_t(selected)] = 0; }
+      void ResetDFlash(int s) override { df_end[size_t(s)] = 0; }
+      void Synchronize() override {}
+      void Save() override {}
+      void Rollback(std::span<const int>, int) override {}
+      size_t SnapshotBytes(int, bool) const override { return sizeof(int); }
+      void Transfer(int, uint8_t*, bool, bool) override {}
+      void Readout() override {
+        const auto& h = hist[size_t(selected)];
+        fill(0, int(h.size()) - 1, h.empty() ? 0 : h.back());
+        logit_rows = 1;
+      }
+      void Target(std::span<const int> toks, int pos, int rows) override {
+        const int m = int(toks.size());
+        for (int r = 0; r < rows; ++r) fill(r, pos + m - rows + r, toks[size_t(m - rows + r)]);
+        logit_rows = rows;
+      }
+      void Commit(std::span<const int> toks, int pos, bool) override {
+        auto& h = hist[size_t(selected)];
+        h.resize(size_t(pos));
+        h.insert(h.end(), toks.begin(), toks.end());
+        df_end[size_t(selected)] = int(h.size());
+      }
+      std::vector<int> Propose(int, int, int) override { return {}; }
+      std::span<const float> Logits(int row) override {
+        CHECK(row >= 0 && row < logit_rows);
+        return {logits_buf.data() + size_t(row) * size_t(kVocab), size_t(kVocab)};
+      }
+      void DecodeBatchWide(std::span<const DecodeRow> rows, const AcceptWideRows& accept) override {
+        int off = 0;
+        std::vector<std::vector<int>> inps(rows.size());
+        std::vector<int> offs(rows.size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+          offs[i] = off;
+          inps[i].push_back(rows[i].token);
+          int cur = rows[i].token;
+          for (int d = 0; d < rows[i].depth; ++d) {
+            cur = next_tok(rows[i].pos + d, cur);
+            inps[i].push_back(cur);
+          }
+          for (int j = 0; j < int(inps[i].size()); ++j) fill(off + j, rows[i].pos + j, inps[i][size_t(j)]);
+          off += int(inps[i].size());
+        }
+        logit_rows = off;
+        for (size_t i = 0; i < rows.size(); ++i) {
+          const int kept = accept(int(i), offs[i], inps[i], {});
+          Select(rows[i].slot);
+          Commit(std::span<const int>(inps[i]).first(size_t(kept)), rows[i].pos, false);
+        }
+      }
+    };
+    ThinkContractModel m_ar, m_c4;
+    NemoSession s_ar(m_ar, 128, false, 0, false, 1);
+    NemoSession s_c4(m_c4, 128, true, 0, false, 4);
+    const std::array<int, 4> lens = {4, 6, 8, 20};
+    std::array<std::vector<int>, 4> ref_out, bat_out;
+    for (int i = 0; i < 4; ++i) {
+      crucible::ffi::OpenRequest r;
+      r.ids = {10 + i, 20 + i, 30 + i, 40 + i};
+      r.max_tokens = lens[size_t(i)];
+      r.spec = 0;
+      r.default_stop = false;
+      r.phases.think_end_id = ArbiterV2::kThinkClose;
+      s_ar.Open(uint64_t(i + 1), r);
+      for (const auto& e : s_ar.Prefill(uint64_t(i + 1), {}, 0, {}))
+        if (e.kind == CRUCIBLE_EVENT_TOKEN) ref_out[size_t(i)].push_back(e.token);
+      while (int(ref_out[size_t(i)].size()) < lens[size_t(i)]) {
+        for (const auto& e : s_ar.Step({uint64_t(i + 1)}))
+          if (e.kind == CRUCIBLE_EVENT_TOKEN) ref_out[size_t(i)].push_back(e.token);
+      }
+
+      r.spec = 7;
+      s_c4.Open(uint64_t(i + 1), r);
+      for (const auto& e : s_c4.Prefill(uint64_t(i + 1), {}, 0, {}))
+        if (e.kind == CRUCIBLE_EVENT_TOKEN) bat_out[size_t(i)].push_back(e.token);
+    }
+    // Step active requests as C=4 -> C=3 -> C=2 -> C=1, verifying [THINK]/[/THINK] break + bit-exact parity!
+    bool saw_think_break = false;
+    for (int iter = 0; iter < 64; ++iter) {
+      std::vector<uint64_t> active;
+      for (int i = 0; i < 4; ++i)
+        if (int(bat_out[size_t(i)].size()) < lens[size_t(i)]) active.push_back(uint64_t(i + 1));
+      if (active.empty()) break;
+      const auto evs = (active.size() == 1) ? s_c4.SpecStep(active[0]) : s_c4.Step(active);
+      int emitted_s4 = 0;
+      bool s4_got_think = false;
+      for (const auto& e : evs) {
+        if (e.kind == CRUCIBLE_EVENT_TOKEN) {
+          bat_out[size_t(e.request_id - 1)].push_back(e.token);
+          if (e.request_id == 4) {
+            ++emitted_s4;
+            if (e.token == ArbiterV2::kThinkOpen || e.token == ArbiterV2::kThinkClose) s4_got_think = true;
+          }
+        }
+      }
+      // When [THINK]/[/THINK] is emitted inside a speculative window, Accept breaks right after it!
+      if (s4_got_think && bat_out[3].back() == ArbiterV2::kThinkOpen) saw_think_break = true;
+    }
+    for (int i = 0; i < 4; ++i) CHECK(bat_out[size_t(i)] == ref_out[size_t(i)]);
+    CHECK(saw_think_break);
+
+    // 4. Exhaustive Q2 2-bit BF16 bit-unpack proof (zero cross-half bleed across all j=0..7 and qx,qy in 0..3)!
+    for (int j = 0; j < 8; ++j) {
+      for (uint32_t qx = 0; qx < 4; ++qx) {
+        for (uint32_t qy = 0; qy < 4; ++qy) {
+          // Fill all other bit pairs with 0b11 to prove ZERO cross-lane or cross-half bleed!
+          uint32_t w = 0xFFFFFFFFu;
+          w &= ~(3u << (2 * j));
+          w &= ~(3u << (16 + 2 * j));
+          w |= (qx << (2 * j)) | (qy << (16 + 2 * j));
+          const uint32_t shifted = (j < 3) ? (w << (5 - 2 * j)) : (w >> (2 * j - 5));
+          const uint32_t pair = (shifted & 0x00600060u) | 0x40804080u;
+          const float fx = NemoDFlashBf16ToF32(uint16_t(pair)) - 5.5f;
+          const float fy = NemoDFlashBf16ToF32(uint16_t(pair >> 16)) - 5.5f;
+          CHECK(fx == float(qx) - 1.5f);
+          CHECK(fy == float(qy) - 1.5f);
+        }
+      }
+    }
+  }
 
   fs::remove_all(tmp, ec);
   std::printf("nemochonk_dflash2_test: PASS\n");

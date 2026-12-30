@@ -48,6 +48,194 @@ inline constexpr int kDFlashMaxSelectorRank = 256;
 inline constexpr int kDFlashDefaultGlobalWindow = 4096;
 inline constexpr int kDFlashMaxGlobalWindow = 32768;
 
+// Wave 16 ArbiterV2 (extends Wave 15 DFlashHybridArbiter):
+//   - Signal 1 (Reasoning): immediate 0-tax switch to native MTP on [THINK] (34) or Thinking phase;
+//     immediate switch back to DFlash-2/dmtp on [/THINK] (35) or exit from Thinking phase.
+//   - Signal 2 (Concurrency): handled by NemoSession/Network (C >= batch_mtp_min routes to native DecodeBatch + BudgetC4).
+//   - Signal 3 (Live EWMA code/prose auto-switching): tracks ema_df_tps vs ema_mtp_tps (tok/ms, alpha=0.20, 0 GPU sync),
+//     enters MtpHighPredict on high-predictability code bursts (df_acc >= 0.88 & full_streak >= 3), uses 2-cycle fast
+//     entropy escape (emitted <= 2 twice -> immediate return to DFlash-2/dmtp) and exponential-backoff periodic probes
+//     (32 -> 64 -> 128 cycles, 3% hysteresis band) to prevent oscillation.
+struct DFlashHybridArbiter {
+  enum class Regime : uint8_t {
+    kDFlash = 0,
+    kMtpThink = 1,
+    kMtpLowYield = 2,
+    kMtpHighPredict = 3,
+    kProbeDFlash = 4,
+  };
+  static constexpr int kEndInst = 4;
+  static constexpr int kThinkOpen = 34;
+  static constexpr int kThinkClose = 35;
+  static constexpr unsigned kDefaultProbeInterval = 32u;
+  static constexpr unsigned kMaxProbeInterval = 128u;
+  static constexpr unsigned kMinDwell = 8u;
+  static constexpr unsigned kProbeCycles = 2u;
+
+  Regime regime = Regime::kDFlash;
+  bool thinking = false;
+  unsigned samples = 0;
+  unsigned cooldown = 0;
+  unsigned strong = 0;
+  unsigned dwell = 0;
+  unsigned probe_rem = 0;
+  unsigned probe_int = kDefaultProbeInterval;
+  unsigned full_streak = 0;
+  unsigned low_mtp_streak = 0;
+  float yield = 2.75f;
+  float df_acc = 0.65f;
+  float ema_df_tps = 0.0f;
+  float ema_mtp_tps = 0.0f;
+  float probe_tps_sum = 0.0f;
+
+  void Reset() noexcept { *this = {}; }
+
+  void Prompt(const int* tokens, size_t n) noexcept {
+    Reset();
+    for (size_t i = 0; i < n; ++i) {
+      if (tokens[i] == kThinkOpen) {
+        thinking = true;
+        regime = Regime::kMtpThink;
+      } else if (tokens[i] == kThinkClose || tokens[i] == kEndInst) {
+        thinking = false;
+        regime = Regime::kDFlash;
+      }
+    }
+  }
+
+  void OnMarker(int token) noexcept {
+    if (token != kThinkOpen && token != kThinkClose) return;
+    Reset();
+    thinking = (token == kThinkOpen);
+    regime = thinking ? Regime::kMtpThink : Regime::kDFlash;
+  }
+
+  void ObservePhase(int anchor_token, bool row_thinking) noexcept {
+    if (anchor_token == kThinkOpen || anchor_token == kThinkClose) {
+      OnMarker(anchor_token);
+      return;
+    }
+    if (row_thinking != thinking) {
+      Reset();
+      thinking = row_thinking;
+      regime = thinking ? Regime::kMtpThink : Regime::kDFlash;
+    }
+  }
+
+  bool UseMtp() const noexcept {
+    return thinking || regime == Regime::kMtpThink || regime == Regime::kMtpLowYield ||
+           regime == Regime::kMtpHighPredict || cooldown > 0u;
+  }
+
+  void ObserveOutcome(bool used_dflash, int emitted) noexcept {
+    if (emitted <= 0 || thinking) return;
+    if (used_dflash) {
+      yield += (float(emitted) - yield) * 0.125f;
+      if (++samples >= 8u && yield < 2.25f) {
+        regime = Regime::kMtpLowYield;
+        cooldown = 24u;
+        strong = 0u;
+      }
+    } else if (cooldown > 0u) {
+      strong = (emitted >= 4) ? (strong + 1u) : 0u;
+      if (--cooldown == 0u || strong >= 3u) Reset();
+    }
+  }
+
+  void ObserveTimed(bool used_dflash, int proposed, int accepted, int emitted, float dt_ms,
+                    bool ewma_enabled = true) noexcept {
+    if (emitted <= 0 || thinking) return;
+    const float tps = (dt_ms > 0.01f) ? (float(emitted) / dt_ms) : 0.0f;
+    if (tps > 0.0f) {
+      float& ema = used_dflash ? ema_df_tps : ema_mtp_tps;
+      ema = (ema <= 0.0f) ? tps : (ema + (tps - ema) * 0.20f);
+    }
+    if (!ewma_enabled) {
+      ObserveOutcome(used_dflash, emitted);
+      return;
+    }
+    if (regime == Regime::kProbeDFlash && used_dflash) {
+      probe_tps_sum += tps;
+      if (probe_rem > 0u) --probe_rem;
+      if (probe_rem == 0u) {
+        const float probe_avg = probe_tps_sum / float(kProbeCycles);
+        if (ema_mtp_tps <= 0.0f || probe_avg > ema_mtp_tps * 1.03f) {
+          regime = Regime::kDFlash;
+          probe_int = kDefaultProbeInterval;
+          samples = 0u;
+          full_streak = 0u;
+          dwell = 0u;
+        } else {
+          regime = Regime::kMtpHighPredict;
+          probe_int = std::min(probe_int * 2u, kMaxProbeInterval);
+          dwell = 0u;
+          low_mtp_streak = 0u;
+        }
+      }
+      return;
+    }
+    if (used_dflash) {
+      yield += (float(emitted) - yield) * 0.125f;
+      ++samples;
+      if (proposed > 0) {
+        const float acc_rate = float(std::clamp(accepted, 0, proposed)) / float(proposed);
+        df_acc += (acc_rate - df_acc) * 0.20f;
+        full_streak = (accepted >= proposed && proposed >= 4) ? (full_streak + 1u) : 0u;
+      } else {
+        full_streak = 0u;
+      }
+      if (samples >= 8u && yield < 2.10f) {
+        regime = Regime::kMtpLowYield;
+        cooldown = 24u;
+        dwell = 0u;
+        strong = 0u;
+        low_mtp_streak = 0u;
+      } else if (samples >= 6u && df_acc >= 0.88f && full_streak >= 3u &&
+                 (ema_mtp_tps <= 0.0f || ema_mtp_tps > ema_df_tps * 1.03f)) {
+        regime = Regime::kMtpHighPredict;
+        dwell = 0u;
+        low_mtp_streak = 0u;
+        probe_rem = 0u;
+      }
+      return;
+    }
+    // MTP turn outside [THINK]
+    ++dwell;
+    low_mtp_streak = (emitted <= 2) ? (low_mtp_streak + 1u) : 0u;
+    if (regime == Regime::kMtpHighPredict) {
+      if (low_mtp_streak >= 2u && dwell >= 2u) {
+        regime = Regime::kDFlash;
+        samples = 0u;
+        full_streak = 0u;
+        low_mtp_streak = 0u;
+        dwell = 0u;
+        probe_int = kDefaultProbeInterval;
+      } else if (dwell >= std::max(kMinDwell, probe_int)) {
+        regime = Regime::kProbeDFlash;
+        probe_rem = kProbeCycles;
+        probe_tps_sum = 0.0f;
+      }
+      return;
+    }
+    if (regime == Regime::kMtpLowYield) {
+      strong = (emitted >= 4) ? (strong + 1u) : 0u;
+      if (strong >= 3u && (ema_df_tps <= 0.0f || ema_mtp_tps >= ema_df_tps * 1.03f)) {
+        regime = Regime::kMtpHighPredict;
+        cooldown = 0u;
+        dwell = 0u;
+        low_mtp_streak = 0u;
+      } else if (cooldown > 0u && --cooldown == 0u) {
+        regime = Regime::kDFlash;
+        samples = 0u;
+        yield = 2.75f;
+        strong = 0u;
+        dwell = 0u;
+      }
+    }
+  }
+};
+using ArbiterV2 = DFlashHybridArbiter;
+
 enum class NemoDFlashTapMode {
   kReadout = 0,       // target_layer_ids index kPattern sublayers [0..71] or 72 (final readout)
   kBlockReadout = 1,  // target_layer_ids index logical blocks [0..39]; taps next block's mixer input or 72

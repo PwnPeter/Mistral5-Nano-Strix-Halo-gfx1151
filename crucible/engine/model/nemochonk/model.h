@@ -61,6 +61,11 @@ inline int BatchDFlashDepth(int active, int rows = kPackedRows) {
   return std::min(dflash::kBlockRows - 1, rows / active - 1);
 }
 
+// Wave 16 concurrency gate: route C >= batch_mtp_min (default 2 on Strix UMA) straight to native DecodeBatch.
+inline constexpr bool UseDFlashTurn(bool has_dflash, bool exact, bool draft, int batch_mtp_min, int active) {
+  return has_dflash && (exact || !draft || batch_mtp_min <= 0 || active < batch_mtp_min);
+}
+
 // With several streams, a rejected row also costs routed expert reads.
 // Require a larger lead on deeper steps, which depend on all prior draws.
 // The leads are for packed target weights. kNativeBar is their scale for a native pass, where a row costs relatively less.
@@ -101,6 +106,7 @@ struct DecodeRow {
   float first_ema = -1.f;  // A verified first draft can survive a rejected suffix.
   int tail_batch = 0;      // C2 and C3 histories are independent of each other and C4.
   float tail_ema = kDraftRateStart;
+  bool use_mtp_draft = false;  // Only for a thinking turn with both caches live.
 };
 
 // Price only MTP rows. Lookups own at most one row, unavailable slots
@@ -242,6 +248,10 @@ class Model {
   virtual bool HasDFlash() const { return false; }
   virtual int DFlashMaxSpec() const { return 0; }
   virtual bool DFlashTreeEnabled() const { return false; }
+  virtual bool DFlashHybrid() const { return false; }
+  virtual int DFlashBatchMtpMin() const { return 0; }
+  virtual void ObserveDFlashStep(int /*slot*/, double /*dt_ms*/, int /*proposed*/, int /*accepted*/, int /*emitted*/,
+                                 bool /*used_mtp*/) {}
   virtual uint64_t DFlashKvBytesPerSlot() const { return 0; }
   virtual size_t DFlashExpectedSnapshotBytes(int /*slot*/) const { return 0; }
   virtual void ResetDFlash(int /*slot*/) {}
@@ -252,6 +262,7 @@ class Model {
   virtual void DecodeBatchWide(std::span<const DecodeRow> rows, const AcceptWideRows& accept) {
     DecodeBatch(rows, [&](int idx, int offset, std::span<const int> input, TreeFork fork) {
       DFlashTreeFork wide{};
+      wide.branched = fork.Branched();
       for (int i = 0; i < kTreeMaxRows; ++i) wide.parent[i] = fork.parent[i];
       return accept(idx, offset, input, wide);
     });

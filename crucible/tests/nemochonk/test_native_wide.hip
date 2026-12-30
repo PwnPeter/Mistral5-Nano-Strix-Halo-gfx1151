@@ -4,6 +4,7 @@
 #include "kernel_fixture.h"
 #include "kernel_gdp_ref.h"
 #include "../../engine/model/nemochonk/ops.h"
+#include "../../engine/model/nemochonk/kernels/native_route.h"
 #include "../../engine/model/nemochonk/kernels/native_wide.h"
 #include "../../engine/model/nemochonk/weights.h"
 
@@ -692,10 +693,76 @@ void RunBench8192() {
   }
 }
 
+// Check Wave 16 fused ExpandMx8Attention, ExpandRowsPair, and BF16-down RouteRows.
+void CheckWave16WideFusions() {
+  {
+    PackedMx8 q(4096, 3072, false, 701), k(256, 3072, false, 702), v(256, 3072, false, 703);
+    constexpr size_t total = size_t(4608) * 3072;
+    Buffer<uint16_t> ref_tile(total), got_tile(total + 512);
+    Poison(got_tile);
+    NK_CHECK(np::ExpandMx8(q.view, ref_tile.ptr));
+    NK_CHECK(np::ExpandMx8(k.view, ref_tile.ptr + size_t(4096) * 3072));
+    NK_CHECK(np::ExpandMx8(v.view, ref_tile.ptr + size_t(4352) * 3072));
+    NK_CHECK(np::ExpandMx8Attention(q.view, k.view, v.view, got_tile.ptr));
+    NK_CHECK(hipDeviceSynchronize());
+    CheckBitwiseWithCanary(got_tile, ref_tile.Get(), total, "Wave16.ExpandMx8Attention");
+    std::printf("PASS Wave16 ExpandMx8Attention (4096+256+256 x 3072)\n");
+  }
+  {
+    std::mt19937 rng(709);
+    std::vector<uint16_t> decay_raw(24 * 3072), beta_raw(72 * 3072);
+    for (auto& w : decay_raw) w = format::Bfloat((int(rng() % 2049) - 1024) * 0x1p-10f);
+    for (auto& w : beta_raw) w = format::Bfloat((int(rng() % 2049) - 1024) * 0x1p-10f);
+    crucible::nemochonk::LosslessMatrix decay_dev, beta_dev;
+    decay_dev.Load(decay_raw);
+    beta_dev.Load(beta_raw);
+    constexpr size_t total = size_t(96) * 3072;
+    Buffer<uint16_t> ref_rows(total), got_rows(total + 512);
+    Poison(got_rows);
+    NK_CHECK(huffman::ExpandRows(decay_dev.view, 0, 24, ref_rows.ptr, nullptr));
+    NK_CHECK(huffman::ExpandRows(beta_dev.view, 0, 72, ref_rows.ptr + size_t(24) * 3072, nullptr));
+    NK_CHECK(huffman::ExpandRowsPair(decay_dev.view, beta_dev.view, got_rows.ptr, nullptr));
+    NK_CHECK(hipDeviceSynchronize());
+    CheckBitwiseWithCanary(got_rows, ref_rows.Get(), total, "Wave16.ExpandRowsPair");
+    std::printf("PASS Wave16 ExpandRowsPair (24+72 x 3072)\n");
+  }
+  {
+    std::mt19937 rng(719);
+    for (int rows : {1, 7, 128, 257}) {
+      std::vector<float> logits(size_t(rows) * 512), bias(512), down_f32(size_t(rows) * 768);
+      std::vector<uint16_t> down_bf16(size_t(rows) * 768);
+      for (size_t i = 0; i < logits.size(); ++i)
+        logits[i] = (i % 97 == 0) ? NAN : float(int(rng() % 41) - 20) * 0.125f;
+      for (float& b : bias) b = float(int(rng() % 17) - 8) * 0.0625f;
+      for (size_t i = 0; i < down_f32.size(); ++i) {
+        const uint16_t bf = format::Bfloat(float(int(rng() % 2049) - 1024) * 0x1p-7f);
+        down_bf16[i] = bf;
+        down_f32[i] = format::Expand(bf);
+      }
+      Buffer<float> d_logits(logits), d_bias(bias), d_down_f32(down_f32);
+      Buffer<uint16_t> d_down_bf16(down_bf16);
+      Buffer<int> ref_ids(size_t(rows) * 10), got_ids(size_t(rows) * 10 + 32);
+      Buffer<float> ref_w(size_t(rows) * 10), got_w(size_t(rows) * 10 + 32);
+      Buffer<uint16_t> ref_in(size_t(rows) * 768), got_in(size_t(rows) * 768 + 64);
+      Poison(got_ids);
+      Poison(got_w);
+      Poison(got_in);
+      NK_CHECK(native_route::Launch(d_logits.ptr, d_bias.ptr, d_down_f32.ptr, ref_ids.ptr, ref_w.ptr, ref_in.ptr, rows));
+      NK_CHECK(native_route::LaunchBf16(d_logits.ptr, d_bias.ptr, d_down_bf16.ptr, got_ids.ptr, got_w.ptr, got_in.ptr, rows));
+      NK_CHECK(hipDeviceSynchronize());
+      CheckBitwiseWithCanary(got_ids, ref_ids.Get(), size_t(rows) * 10, "Wave16.RouteBf16.ids");
+      CheckBitwiseWithCanary(got_w, ref_w.Get(), size_t(rows) * 10, "Wave16.RouteBf16.weights");
+      CheckBitwiseWithCanary(got_in, ref_in.Get(), size_t(rows) * 768, "Wave16.RouteBf16.inputs");
+    }
+    std::printf("PASS Wave16 native_route::LaunchBf16 (rows=1..257, ties/NaN/canaries)\n");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   CheckWrapperExpansion();
+  CheckWave16WideFusions();
   const bool bench = (argc == 2 && std::strcmp(argv[1], "--bench") == 0);
   if (argc == 2 && std::strcmp(argv[1], "--tails") == 0) {
     CheckAllWideFusions(true);

@@ -54,7 +54,12 @@ def check_lds(bundle, position, expected, shape):
     key = b"\xb9.group_segment_fixed_size"
     at = bundle.rfind(key, max(0, position - 256), position)
     assert at >= 0, shape
-    encoded = b"\xcd" + struct.pack(">H", expected) if expected else b"\0"
+    if expected < 128:
+        encoded = bytes([expected])
+    elif expected < 256:
+        encoded = b"\xcc" + bytes([expected])
+    else:
+        encoded = b"\xcd" + struct.pack(">H", expected)
     assert bundle.startswith(encoded, at + len(key)), (shape, "wrong LDS", expected)
 
 
@@ -100,8 +105,23 @@ def vgpr_count(bundle, m):
     return value
 
 
-def verify_index_scans(bundle, mask, wave12, wave14=0):
+def verify_index_scans(bundle, mask, wave12, wave14=0, wave16=0):
     """Distinguish both paired index specializations from the scalar scan."""
+    if wave16 & 1:
+        name = (rb"\xa5\.name\xd9._ZN8crucible9nemochonk7kernels10dsa_detail16index_scores_f16"
+                rb"ILi6ENS0_3gpu(9IndexRuns|10IndexPairs|10DraftPairs)ELb[01]EEE")
+        expected = [b"10DraftPairs", b"10IndexPairs", b"9IndexRuns"] if mask & 32 else [b"10DraftPairs", b"10IndexPairs"]
+        scans = list(re.finditer(name, bundle, re.S))
+        assert sorted(m[1] for m in scans) == expected, "wrong paired fdot2 index scans"
+        counts = {}
+        for m in scans:
+            tag = m[1]
+            size = 2048 if tag == b"10DraftPairs" else (4096 if tag == b"9IndexRuns" else 8192)
+            check_lds(bundle, m.start(), size, tag)
+            value = vgpr_count(bundle, m)
+            assert 0 < value <= 64, (tag, value)
+            counts[tag.decode()[2:] if tag.startswith(b"10") else tag.decode()[1:]] = value
+        return counts
     name = (rb"\xa5\.name\xd9._ZN8crucible9nemochonk7kernels10dsa_detail12index_scores"
             rb"ILi6ENS0_3gpu(9IndexRuns|10IndexPairs)ELb0EEE")
     expected = [b"10IndexPairs", b"9IndexRuns"] if mask & 32 else [b"10IndexPairs"]
@@ -119,14 +139,18 @@ def verify_index_scans(bundle, mask, wave12, wave14=0):
     return counts
 
 
-def verify_outputs(bundle, wave13):
+def verify_outputs(bundle, wave13, wave15=None):
     """Match the native output kernels in the linked plugin, including LDS and VGPR fields."""
-    name = rb"\xa5\.name\xd9._ZN8crucible9nemochonk7kernels13native_decode7OutputsILi(6|8|10|12|16)EEE"
+    name = rb"\xa5\.name\xd9._ZN8crucible9nemochonk7kernels13native_decode7OutputsILi(4|5|6|8|10|12|16)EEE"
     caps = {6: 116, 8: 144, 10: 165, 12: 183, 16: 214} if wave13 & 1 else {
         6: 169, 8: 157, 10: 174, 12: 189, 16: 225}
+    if wave15 is not None:
+        caps.update({4: 97, 5: 107} if wave15 & 4 else {4: 136, 5: 145})
     records = {}
     for m in re.finditer(name, bundle, re.S):
         width = int(m[1])
+        if wave15 is None and width < 6:
+            continue
         assert width not in records, width
         check_lds(bundle, m.start(), 12288 if width == 10 else 8192, width)
         value = vgpr_count(bundle, m)
@@ -134,6 +158,25 @@ def verify_outputs(bundle, wave13):
         records[width] = value
     assert records.keys() == caps.keys(), records
     return records
+
+
+def verify_draft_shapes(bundle, wave15):
+    """Both the queued and standalone MTP attention bodies must have the packed tile."""
+    prefix = rb"\xa5\.name\xd9._ZN8crucible9nemochonk"
+    shapes = (
+        (b"7kernels10dsa_detail3mqaINS1_11DsaDraftRow", 2, 9248 if wave15 & 8 else 17440),
+        (b"11dflash2_gpu12_GLOBAL__N_115TopKMergeKernel", 1, 12864 if wave15 & 32 else 64),
+    )
+    counts = []
+    for pattern, expected, size in shapes:
+        records = list(re.finditer(prefix + pattern, bundle, re.S))
+        assert len(records) == expected, (pattern, len(records))
+        for match in records:
+            check_lds(bundle, match.start(), size, pattern)
+            regs = vgpr_count(bundle, match)
+            assert 0 < regs <= (24 if expected == 1 else 128), (pattern, regs)
+            counts.append(regs)
+    return counts
 
 
 def verify_selection(bundle, wave13, wave14):
@@ -161,7 +204,7 @@ def verify_selection(bundle, wave13, wave14):
     return counts
 
 
-def verify_queues(bundle):
+def verify_queues(bundle, wave16=0):
     """Both the single-slot and ragged launch must contain the fused route block."""
     name = (rb"\xa5\.name\xd9._ZN8crucible9nemochonk7kernels10dsa_detail3mqaINS1_8DsaKvRowELb0E"
             rb"(NS1_8DsaBatchENS0_3gpu|NS0_3gpu13AttentionViewENS5_)14AttentionQueueEEE")
@@ -169,6 +212,36 @@ def verify_queues(bundle):
     assert len(queues) == len({m[1] for m in queues}) == 2, "missing or duplicate attention queue"
     for m in queues:
         check_lds(bundle, m.start(), 17440, "attention queue")
+        if wave16 & 4:
+            regs = vgpr_count(bundle, m)
+            assert 0 < regs <= 96, ("attention queue", regs)
+
+
+def verify_wave16(bundle, wave16):
+    """Verify Wave 16 2-sweep top-k and fused prefill kernels in the linked plugin."""
+    prefix = rb"\xa5\.name\xd9._ZN8crucible9nemochonk7kernels"
+    shapes = [
+        (b"14native_prefill22ExpandMx8AttentionTileE", 1, 8192, 32),
+        (b"7huffman20ExpandRowsPairKernelE", 1, 4096, 72),
+        (b"12native_routeL9RouteRowsILb1EE", 1, 0, 72),
+    ]
+    if wave16 & 2:
+        shapes.extend([
+            (b"10dsa_detail17select_mwg_coarseI", 2, 16384, 36),
+            (b"10dsa_detail25select_mwg_compact_finishI", 2, 4096, 40),
+        ])
+    counts = {}
+    for pattern, expected, size, limit in shapes:
+        records = list(re.finditer(prefix + pattern, bundle, re.S))
+        assert len(records) == expected, (pattern, len(records))
+        vals = []
+        for match in records:
+            check_lds(bundle, match.start(), size, pattern)
+            regs = vgpr_count(bundle, match)
+            assert 0 < regs <= limit, (pattern, regs, limit)
+            vals.append(regs)
+        counts[pattern.decode()] = vals
+    return counts
 
 
 def verify(build):
@@ -192,9 +265,11 @@ def verify(build):
     w12 = read_mask(12, 255)
     w13 = read_mask(13, 255)
     w14 = read_mask(14, 255)
-    # ROCm 10.2 emits all 13 ten-row specializations and both by-value
-    # staging kernels even when W9=0 selects the old host launch policy.
-    expected = 915 + int(bool(w8 & 32)) + 13 + 2 + 1 + 2
+    w15 = read_mask(15, 255)
+    w16 = read_mask(16, 255)
+    # ROCm 10.2 emits all 13 ten-row specializations, both by-value staging kernels
+    # and all 28 Wave 16 drafter kernels even when the host control mask is zero.
+    expected = 915 + int(bool(w8 & 32)) + 13 + 2 + 1 + 2 + 4 + 28 + (3 if w16 & 1 else 0) - (4 if w16 & 2 else 0)
     required = {f"nemochonk_{unit}_gpu" for unit in GPU_PROGRAMS}
     actual = {target.name for target in tests}
     assert len(tests) == len(required) == 28 and actual == required, (required - actual, actual - required)
@@ -219,16 +294,18 @@ def verify(build):
         if target == plugin:
             assert count == expected, (count, expected)
             verify_updates(data[offset:offset + size], w9, w10)
-            counts = verify_index_scans(data[offset:offset + size], w8, w12, w14)
+            counts = verify_index_scans(data[offset:offset + size], w8, w12, w14, w16)
             print("Linked index .vgpr_count", counts)
-            verify_queues(data[offset:offset + size])
+            verify_queues(data[offset:offset + size], w16)
+            print("Linked Wave 16 .vgpr_count", verify_wave16(data[offset:offset + size], w16))
             if (read_mask(7, 239), w8, w9, w10, w11, w12) == (239, 255, 255, 255, 255, 255):
                 print("Linked selection .vgpr_count", verify_selection(data[offset:offset + size], w13, w14))
-                print("Linked Outputs .vgpr_count", verify_outputs(data[offset:offset + size], w13))
+                print("Linked Outputs .vgpr_count", verify_outputs(data[offset:offset + size], w13, w15))
+                print("Linked draft MQA and top-k .vgpr_count", verify_draft_shapes(data[offset:offset + size], w15))
         else:
             kernels += count
     assert b"crucible_plugin_v1" in subprocess.check_output(["readelf", "--dyn-syms", "-W", plugin])
-    print(f"Verified plugin ({expected} kernels, W11={w11}, W12={w12}, W13={w13}, W14={w14}), CPU reference and {len(tests)} gfx1151 binaries "
+    print(f"Verified plugin ({expected} kernels, W11={w11}, W12={w12}, W13={w13}, W14={w14}, W15={w15}, W16={w16}), CPU reference and {len(tests)} gfx1151 binaries "
           f"({kernels} test kernel records including duplicates), zero scratch and spills")
 
 

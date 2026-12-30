@@ -91,6 +91,13 @@ class Buffer {
     std::memcpy(dst,src,bytes);
 #endif
   }
+  static void UploadAsync(void* dst, const void* src, size_t bytes) {
+#ifdef __HIPCC__
+    HIP_OK(hipMemcpyAsync(dst,src,bytes,hipMemcpyHostToDevice,nullptr));
+#else
+    std::memcpy(dst,src,bytes);
+#endif
+  }
   static void Fetch(void* dst, const void* src, size_t bytes) {
 #ifdef __HIPCC__
     HIP_OK(hipMemcpy(dst,src,bytes,hipMemcpyDeviceToHost));
@@ -151,6 +158,7 @@ class VisionIoPool {
   void Run(std::span<const Read> jobs) {
     if (jobs.empty()) return;
     Require(jobs.size()<=workers_.size()+1,"too many vision matrices");
+    std::lock_guard run_lock(run_mu_);
     {
       std::lock_guard lock(mu_);
       batch_=jobs.subspan(1);
@@ -169,8 +177,9 @@ class VisionIoPool {
     if (error_) std::rethrow_exception(error_);
   }
  private:
-  std::array<std::thread,3> workers_;
-  std::mutex mu_;
+  static constexpr size_t kWorkers = wave16::fast_vision_pool ? 5 : 3;
+  std::array<std::thread,kWorkers> workers_;
+  std::mutex run_mu_, mu_;
   std::condition_variable start_,done_;
   std::span<const Read> batch_;
   size_t generation_=0, remaining_=0;
@@ -246,11 +255,11 @@ class VisionStream {
       return bytes;
     });
   }
-  // The mapped path reads directly into disjoint destinations. At most four
-  // matrix reads run concurrently. Norms are small and stay on this thread.
+  // The mapped path reads directly into disjoint destinations. Up to six
+  // striped matrix reads run concurrently. Norms are small and stay on this thread.
   VisionLayerWeights ReadPhase(int layer, bool ffn, std::span<uint8_t> host, uint8_t* device,
                                VisionIoPool* pool=nullptr) const {
-    std::array<VisionIoPool::Read,4> jobs;
+    std::array<VisionIoPool::Read,6> jobs;
     std::array<std::future<void>,4> tasks;
     size_t count = 0;
     auto weights = VisionLayer(layer, [&](const std::string& name) -> const uint16_t* {
@@ -258,11 +267,17 @@ class VisionStream {
       if (mlp != ffn) return nullptr;
       const auto& s = slices_.at(name);
       Require(s.bytes <= host.size(), "vision phase workspace overflow");
-      const VisionIoPool::Read read{s.file.get(),s.offset,host.data(),s.bytes};
-      if (s.bytes >= 1048576 && count < tasks.size()) {
-        if (pool) jobs[count++]=read;
-        else tasks[count++]=std::async(std::launch::async,read);
-      } else read();
+      if (wave16::fast_vision_pool && pool && s.bytes >= (16u << 20) && count + 2 <= jobs.size()) {
+        const size_t half = (s.bytes / 2u) & ~size_t(4095u);
+        jobs[count++] = {s.file.get(), s.offset, host.data(), half};
+        jobs[count++] = {s.file.get(), s.offset + half, host.data() + half, s.bytes - half};
+      } else {
+        const VisionIoPool::Read read{s.file.get(),s.offset,host.data(),s.bytes};
+        if (s.bytes >= 1048576 && (pool ? count < jobs.size() : count < tasks.size())) {
+          if (pool) jobs[count++]=read;
+          else tasks[count++]=std::async(std::launch::async,read);
+        } else read();
+      }
       const auto* p = reinterpret_cast<const uint16_t*>(device);
       host = host.subspan(s.bytes);
       device += s.bytes;
@@ -341,6 +356,62 @@ inline bool LosslessProjection(std::string_view key, int width) {
 }
 
 #ifdef __HIPCC__
+// Uninitialized pinned host staging buffer: avoids 256 MiB zero-fill on Stream() startup.
+class NoFillPinnedBuffer {
+ public:
+  NoFillPinnedBuffer() = default;
+  NoFillPinnedBuffer(const NoFillPinnedBuffer&) = delete;
+  NoFillPinnedBuffer& operator=(const NoFillPinnedBuffer&) = delete;
+  ~NoFillPinnedBuffer() {
+    if (ptr_) HIP_OK_CLEANUP(hipHostFree(ptr_));
+  }
+  void resize(size_t n) {
+    if (n <= cap_) return;
+    if (ptr_) {
+      HIP_OK(hipHostFree(ptr_));
+      ptr_ = nullptr;
+      cap_ = 0;
+    }
+    if (!n) return;
+    if (hipHostMalloc(&ptr_, n) != hipSuccess) throw std::bad_alloc();
+    cap_ = n;
+  }
+  uint8_t* data() const noexcept { return ptr_; }
+ private:
+  uint8_t* ptr_ = nullptr;
+  size_t cap_ = 0;
+};
+
+// Pipelined event ring for kReadAhead staging slots: allows NVMe pread, CPU scale packing,
+// and async SDMA uploads to overlap without overwriting in-flight pinned slots.
+struct StreamSlotSync {
+  std::array<hipEvent_t, kReadAhead> events{};
+  std::array<bool, kReadAhead> pending{};
+  StreamSlotSync() {
+    for (auto& e : events) HIP_OK(hipEventCreateWithFlags(&e, hipEventDisableTiming));
+  }
+  StreamSlotSync(const StreamSlotSync&) = delete;
+  StreamSlotSync& operator=(const StreamSlotSync&) = delete;
+  ~StreamSlotSync() {
+    HIP_OK_CLEANUP(hipStreamSynchronize(nullptr));
+    for (auto& e : events) if (e) HIP_OK_CLEANUP(hipEventDestroy(e));
+  }
+  void Wait(size_t slot) {
+    if (pending[slot]) {
+      HIP_OK(hipEventSynchronize(events[slot]));
+      pending[slot] = false;
+    }
+  }
+  void Record(size_t slot) {
+    HIP_OK(hipEventRecord(events[slot], nullptr));
+    pending[slot] = true;
+  }
+  void Drain() {
+    HIP_OK(hipStreamSynchronize(nullptr));
+    pending.fill(false);
+  }
+};
+
 // Build these before allocating the expert arenas. The largest transient pair
 // (the BF16 head and its host encoding) never overlaps the full resident model.
 struct LosslessMatrix {
@@ -352,9 +423,16 @@ struct LosslessMatrix {
     words.Allocate(packed.words.size()*sizeof(uint32_t));
     rows.Allocate(packed.rows.size()*sizeof(kernels::huffman::Row));
     table.Allocate(sizeof(packed.table));
-    Buffer::Upload(words.Data(),packed.words.data(),packed.words.size()*sizeof(uint32_t));
-    Buffer::Upload(rows.Data(),packed.rows.data(),packed.rows.size()*sizeof(kernels::huffman::Row));
-    Buffer::Upload(table.Data(),packed.table.data(),sizeof(packed.table));
+    if constexpr (wave16::fast_boot_stream) {
+      Buffer::UploadAsync(words.Data(),packed.words.data(),packed.words.size()*sizeof(uint32_t));
+      Buffer::UploadAsync(rows.Data(),packed.rows.data(),packed.rows.size()*sizeof(kernels::huffman::Row));
+      Buffer::UploadAsync(table.Data(),packed.table.data(),sizeof(packed.table));
+      HIP_OK(hipStreamSynchronize(nullptr));
+    } else {
+      Buffer::Upload(words.Data(),packed.words.data(),packed.words.size()*sizeof(uint32_t));
+      Buffer::Upload(rows.Data(),packed.rows.data(),packed.rows.size()*sizeof(kernels::huffman::Row));
+      Buffer::Upload(table.Data(),packed.table.data(),sizeof(packed.table));
+    }
     view = {reinterpret_cast<const uint32_t*>(words.Data()),
             reinterpret_cast<const kernels::huffman::Row*>(rows.Data()),
             reinterpret_cast<const uint32_t*>(table.Data()),unsigned(packed.words.size()),
@@ -370,10 +448,14 @@ struct StrandMatrix {
   void Load(const kernels::strand::Packed& p) {
     const auto upload=[](Buffer& to,const auto& from) {
       to.Allocate(from.size()*sizeof(uint32_t));
-      Buffer::Upload(to.Data(),from.data(),from.size()*sizeof(uint32_t));
+      if constexpr (wave16::fast_boot_stream)
+        Buffer::UploadAsync(to.Data(),from.data(),from.size()*sizeof(uint32_t));
+      else
+        Buffer::Upload(to.Data(),from.data(),from.size()*sizeof(uint32_t));
       return reinterpret_cast<const uint32_t*>(to.Data());
     };
     view={upload(words,p.words),upload(starts,p.starts),upload(table,p.table),p.n,p.k,p.mx};
+    if constexpr (wave16::fast_boot_stream) HIP_OK(hipStreamSynchronize(nullptr));
   }
 };
 
@@ -497,9 +579,13 @@ class Weights {
 #endif
     Reserve(schema,index);
 #ifdef __HIPCC__
-    using Staging = PinnedVector<uint8_t>;  // An upload from pageable memory takes one more copy.
+    using Staging = std::conditional_t<wave16::fast_boot_stream, NoFillPinnedBuffer, PinnedVector<uint8_t>>;
+    std::optional<StreamSlotSync> slot_sync;
+    if constexpr (wave16::fast_boot_stream) slot_sync.emplace();
+    auto* sync_ptr = slot_sync ? &*slot_sync : nullptr;
 #else
     using Staging = std::vector<uint8_t>;
+    NoSlotSync* sync_ptr = nullptr;
 #endif
     // Keep the sequential draft overlay cursor and every HIP call on the
     // upload thread. The four readers can order and encode target scales.
@@ -511,12 +597,13 @@ class Weights {
     Stream<Staging>(root,schema,index,[&](const std::string& key, uint64_t offset, const uint8_t* src,
                                           size_t size, [[maybe_unused]] size_t ready) {
 #ifdef __HIPCC__
-      if (ready) return StoreScales(key,src,ready);
-      if (auto* trained=draft.Find(key,offset,size)) src=trained;
+      if (ready) return StoreScales(key,src,ready,wave16::fast_boot_stream);
+      const uint8_t* trained = draft.Find(key,offset,size);
+      if (trained) src = trained;
       if (CompactScales(key)) {
         Require(offset==0,"partial expert scale matrix");
         const auto words=kernels::expert_scales::PackMatrix(key.ends_with(".w2.weight_scale"),{src,size});
-        StoreScales(key,words.data(),words.size()*sizeof(uint32_t));
+        StoreScales(key,words.data(),words.size()*sizeof(uint32_t),false);
         return;
       }
 #endif
@@ -530,9 +617,15 @@ class Weights {
         Buffer::Upload(address_.at(key),expanded.data(),size*2);
         return;
       }
+      if constexpr (wave16::fast_boot_stream) {
+        if (!trained) {
+          Buffer::UploadAsync(address_.at(key) + offset,src,size);
+          return;
+        }
+      }
 #endif
       Buffer::Upload(address_.at(key) + offset,src,size);
-    },kStage,prepare,&shards);
+    },kStage,prepare,&shards,sync_ptr);
     MakeTables();
 #ifdef __HIPCC__
     draft.Finish();
@@ -683,10 +776,18 @@ class Weights {
       const auto& shape = schema.at(key + ".weight").shape;
       if (e.scales) {
         const size_t count = e.count;
-        Buffer::Upload(source.Data(), e.raw.get(), count * sizeof(uint16_t));
-        Buffer::Upload(scales.Data(), e.scales.get(), count / 32 * sizeof(float));
-        scaled_[key].Load(reinterpret_cast<uint16_t*>(source.Data()), reinterpret_cast<float*>(scales.Data()),
-                          int(shape[0]), int(shape[1]), reinterpret_cast<int*>(error.Data()));
+        if constexpr (wave16::fast_boot_stream) {
+          Buffer::UploadAsync(source.Data(), e.raw.get(), count * sizeof(uint16_t));
+          Buffer::UploadAsync(scales.Data(), e.scales.get(), count / 32 * sizeof(float));
+          scaled_[key].Load(reinterpret_cast<uint16_t*>(source.Data()), reinterpret_cast<float*>(scales.Data()),
+                            int(shape[0]), int(shape[1]), reinterpret_cast<int*>(error.Data()));
+          HIP_OK(hipStreamSynchronize(nullptr));
+        } else {
+          Buffer::Upload(source.Data(), e.raw.get(), count * sizeof(uint16_t));
+          Buffer::Upload(scales.Data(), e.scales.get(), count / 32 * sizeof(float));
+          scaled_[key].Load(reinterpret_cast<uint16_t*>(source.Data()), reinterpret_cast<float*>(scales.Data()),
+                            int(shape[0]), int(shape[1]), reinterpret_cast<int*>(error.Data()));
+        }
         const uint64_t bytes = count + count / 32;
         if (key.find(".indexer.") != std::string::npos) native_bytes_.mx8_indexer += bytes;
         else if (key.find(".attention.") != std::string::npos) native_bytes_.mx8_dsa += bytes;
@@ -779,6 +880,10 @@ class Weights {
       if (encoding.size() >= cores) store();
     }
     while (!encoding.empty()) store();
+#ifdef __GLIBC__
+    // Return the worker arenas before streaming the routed expert shards.
+    if (wave15::compact_codes && wave14::trim_heap && Native()) (void)malloc_trim(0);
+#endif
     if (want_mx8) {
       int bad = 0;
       Buffer::Fetch(&bad, error.Data(), sizeof(bad));
@@ -855,7 +960,7 @@ class Weights {
   // The number of escape words depends on the matrix. Grow the scale
   // storage in slabs instead of scanning the checkpoint twice or making
   // one device allocation per expert. No matrix crosses a slab boundary.
-  void StoreScales(const std::string& key, const void* words, size_t size) {
+  void StoreScales(const std::string& key, const void* words, size_t size, bool async = false) {
     constexpr size_t slab=8<<20;
     const auto bytes=Aligned(size);
     Require(bytes<=slab,"oversized scale matrix");
@@ -865,7 +970,8 @@ class Weights {
     }
     scale_free_-=bytes;
     auto* dest=scale_slabs_.back().Data()+scale_free_;
-    Buffer::Upload(dest,words,size);
+    if (async) Buffer::UploadAsync(dest,words,size);
+    else Buffer::Upload(dest,words,size);
     address_.emplace(key,dest);
   }
   std::deque<Buffer> scale_slabs_;

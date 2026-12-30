@@ -14,6 +14,7 @@ namespace dsa_detail {
 inline constexpr int kStreamWindow = 8192;
 inline constexpr int kStreamWindowF16 = 16384;
 inline constexpr int kStreamMaxQueries = 512;
+inline constexpr int kStreamMaxQueriesFast = wave16::prefill_epilogue_100k ? 768 : kStreamMaxQueries;
 static_assert(kRetainedKeys % kStreamWindow == 0 && (kStreamWindow & 63) == 0);
 static_assert(kRetainedKeysF16 % kStreamWindowF16 == 0 && (kStreamWindowF16 & 63) == 0);
 
@@ -56,9 +57,24 @@ struct alignas(16) MwgQueryState {
 };
 static_assert(sizeof(MwgQueryState) % 16 == 0);
 
+struct alignas(16) MwgFastState {
+  unsigned hist0[4096];
+  unsigned block_gt[64];
+  unsigned block_eq[64];
+  unsigned block_saved[64];
+  unsigned done1, done2;
+  unsigned coarse_bucket;
+  unsigned gt_total;
+  unsigned eq_total;
+  unsigned need_in_bucket;
+  unsigned early_done;
+  unsigned overflow;
+};
+static_assert(sizeof(MwgFastState) % 16 == 0);
+
 inline constexpr int dsa_mwg_splits(int queries, int context) {
   if (queries <= 0 || queries > kMwgMaxQueries || context < kMwgMinContext) return 1;
-  int s = 64 / queries;
+  int s = (wave16::fast_select_100k ? 80 : 64) / queries;
   if (s > kMwgMaxSplits) s = kMwgMaxSplits;
   const int by_ctx = (context + 4095) / 4096;
   if (s > by_ctx) s = by_ctx;
@@ -68,6 +84,11 @@ inline constexpr int dsa_mwg_splits(int queries, int context) {
 inline constexpr size_t dsa_mwg_select_bytes(int queries, int context, int k = kDsaTopK) {
   const int s = dsa_mwg_splits(queries, context);
   if (s <= 1 || k <= 0) return 0;
+  if constexpr (wave16::fast_select_100k) {
+    const size_t cap = size_t(2) * size_t(k);
+    return size_t(queries) * sizeof(MwgFastState) +
+           size_t(queries) * size_t(s) * cap * 2u * sizeof(uint32_t);
+  }
   return size_t(queries) * sizeof(MwgQueryState) + size_t(queries) * size_t(s) * size_t(k) * sizeof(uint32_t);
 }
 
@@ -290,13 +311,53 @@ static __global__ void __launch_bounds__(256)
   static_assert(old == 2 && blocks == 18);
   const int r = blockIdx.x, t = threadIdx.x;
   const int n = max(0, min(batch.visible(r), end) - start);
-  const int dst = ((batch.visible(batch.queries - 1) - 1 - start) / kStreamWindowF16) & 1;
-  const size_t out = size_t(dst * batch.queries + r) * kDsaTopK;
-  const size_t in = size_t((dst ^ 1) * batch.queries + r) * kDsaTopK;
   const auto previous = start ? meta[r] : StreamSelectMeta{};
+  const bool last = end == batch.visible(batch.queries - 1);
+  const int src_buf = wave16::prefill_epilogue_100k ? (start ? previous.buf : 0) : 0;
+  const int dst = wave16::prefill_epilogue_100k
+                      ? (start ? (src_buf ^ 1) : (((batch.visible(batch.queries - 1) - 1) / kStreamWindowF16) & 1))
+                      : (((batch.visible(batch.queries - 1) - 1 - start) / kStreamWindowF16) & 1);
+  const size_t out = size_t(dst * batch.queries + r) * kDsaTopK;
+  const size_t in = size_t((wave16::prefill_epilogue_100k ? src_buf : (dst ^ 1)) * batch.queries + r) * kDsaTopK;
   const unsigned floor = previous.cutoff;
   using Column = unsigned __attribute__((ext_vector_type(blocks)));
   Column keys[4];
+  __shared__ unsigned bins[kRegisterBins], tails[8];
+  __shared__ RadixCut cut;
+  unsigned has_new = 0u;
+#pragma unroll
+  for (int b = old; b < blocks; ++b) {
+    const int at = (b - old) * 1024 + t * 4;
+    const auto raw = LoadScores(scores + size_t(r) * stride, at, n);
+#pragma unroll
+    for (int z = 0; z < 4; ++z) {
+      const auto key = score_key(__uint_as_float(raw[z]));
+      const bool alive = at + z < n && key > floor;
+      keys[z][b] = alive ? key : 0;
+      if constexpr (wave16::prefill_epilogue_100k) has_new |= unsigned(alive);
+    }
+  }
+  if constexpr (wave16::prefill_epilogue_100k) {
+    if (start) {
+      const unsigned wave_any = unsigned(__any(has_new != 0u));
+      if ((t & 31) == 0) tails[t >> 5] = wave_any;
+      __syncthreads();
+      unsigned any_new = 0u;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) any_new |= tails[w];
+      __syncthreads();
+      if (!any_new) {
+        if (last) {
+          const size_t buf0 = size_t(r) * kDsaTopK;
+          if (src_buf != 0) {
+            for (int i = t; i < previous.count; i += 256) ids[buf0 + i] = ids[in + i];
+          }
+          for (int i = previous.count + t; i < kDsaTopK; i += 256) ids[buf0 + i] = -1;
+        }
+        return;
+      }
+    }
+  }
 #pragma unroll
   for (int b = 0; b < old; ++b) {
     const int at = b * 1024 + t * 4;
@@ -305,20 +366,7 @@ static __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int z = 0; z < 4; ++z) keys[z][b] = at + z < previous.count ? v[z] : 0;
   }
-#pragma unroll
-  for (int b = old; b < blocks; ++b) {
-    const int at = (b - old) * 1024 + t * 4;
-    const auto raw = LoadScores(scores + size_t(r) * stride, at, n);
-#pragma unroll
-    for (int z = 0; z < 4; ++z) {
-      const auto key = score_key(__uint_as_float(raw[z]));
-      keys[z][b] = at + z < n && key > floor ? key : 0;
-    }
-  }
-  __shared__ unsigned bins[kRegisterBins], tails[8];
-  __shared__ RadixCut cut;
   const auto [pivot, need] = RegisterCut<blocks>(keys, kDsaTopK, bins, tails, cut);
-  const bool last = end == batch.visible(batch.queries - 1);
   const unsigned tie = pivot ? pivot : ~0u;
   unsigned prior = 0;
   Column offsets{};
@@ -352,6 +400,15 @@ static __global__ void __launch_bounds__(256)
   }
   const unsigned count = (prior & 65535) + min(prior >> 16, need);
   if (last) {
+    if constexpr (wave16::prefill_epilogue_100k) {
+      if (dst != 0) {
+        __syncthreads();
+        const size_t buf0 = size_t(r) * kDsaTopK;
+        for (int i = t; i < int(count); i += 256) ids[buf0 + i] = ids[out + i];
+        for (int i = int(count) + t; i < kDsaTopK; i += 256) ids[buf0 + i] = -1;
+        return;
+      }
+    }
     for (int i = int(count) + t; i < kDsaTopK; i += 256) ids[out + i] = -1;
     return;
   }
@@ -934,6 +991,366 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+// --- Wave 16: 3-kernel, 2-sweep Coarse-12bit + Compact-Finish exact top-k ---
+// Halves full-context DRAM sweeps (4 -> 2), launches (5 -> 3), and agent fences (4 -> 2),
+// keeps exact 16,384 B and 4,096 B LDS for 100% CU occupancy, and resolves the 20-bit suffix
+// in-LDS over only the compacted boundary bucket (with an inline exact overflow fallback).
+__global__ void __launch_bounds__(256)
+    select_mwg_init_fast(MwgFastState* __restrict__ states) {
+  const int tid = threadIdx.x, r = blockIdx.x;
+  auto* bytes = reinterpret_cast<unsigned char*>(&states[r]);
+  constexpr int nvecs = int(sizeof(MwgFastState) / sizeof(DsaU32x4));
+  const DsaU32x4 zero{};
+  for (int i = tid; i < nvecs; i += 256) __builtin_memcpy(bytes + 16 * i, &zero, 16);
+}
+
+template <class Batch>
+__global__ void __launch_bounds__(256)
+    select_mwg_coarse(const float* __restrict__ scores, MwgFastState* __restrict__ states,
+                      Batch batch, int k, int splits) {
+  union CoarseSmem {
+    unsigned bins[4096];
+    struct { unsigned tails[8]; unsigned is_last; } red;
+  };
+  static_assert(sizeof(CoarseSmem) == 16384);
+  __shared__ CoarseSmem smem;
+  const int tid = threadIdx.x, s = blockIdx.x, r = blockIdx.y;
+  const int n = batch.visible(r);
+  if (n <= 0) return;
+  MwgFastState& st = states[r];
+  if (n <= k) {
+    if (s == 0 && tid == 0) {
+      st.coarse_bucket = 0u;
+      st.need_in_bucket = 0u;
+      st.early_done = 1u;
+    }
+    return;
+  }
+
+  for (int b = tid; b < 4096; b += 256) smem.bins[b] = 0u;
+  __syncthreads();
+
+  const int chunk = MwgChunk(n, splits);
+  const int lo = min(n, s * chunk);
+  const int hi = min(n, lo + chunk);
+  const float* row = scores + size_t(r) * size_t(batch.context);
+  for (int base = lo; base < hi; base += 1024) {
+    const int p = base + 4 * tid;
+    if (p < hi) {
+      const auto raw = LoadScores(row, p, hi);
+#pragma unroll
+      for (int z = 0; z < 4; ++z) {
+        if (p + z < hi) {
+          const unsigned key = score_key(__uint_as_float(raw[z]));
+          if (key) atomicAdd(&smem.bins[4095u - (key >> 20)], 1u);
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  for (int b = tid; b < 4096; b += 256) {
+    const unsigned c = smem.bins[b];
+    if (c) atomicAdd(&st.hist0[b], c);
+  }
+  __threadfence();
+  __syncthreads();
+
+  if (tid == 0) {
+    smem.red.is_last = (__hip_atomic_fetch_add(&st.done1, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
+                        unsigned(splits - 1));
+  }
+  __syncthreads();
+  const bool last = smem.red.is_last != 0u;
+  __syncthreads();
+  if (!last) return;
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+
+  unsigned counts[16], sum = 0u;
+  __builtin_memcpy(counts, st.hist0 + tid * 16, sizeof(counts));
+#pragma unroll
+  for (int i = 0; i < 16; ++i) sum += counts[i];
+  unsigned total;
+  const unsigned prior = exclusive(sum, smem.red.tails, total);
+  const unsigned target = unsigned(k);
+  if (total < target) {
+    if (!tid) {
+      st.coarse_bucket = 0u;
+      st.need_in_bucket = 0u;
+      st.early_done = 1u;
+    }
+  } else if (prior < target && target <= prior + sum) {
+    unsigned rank = target - prior;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      if (rank <= counts[i]) {
+        const unsigned bin = unsigned(tid * 16 + i);
+        const unsigned bucket_hi = 4095u - bin;
+        if (rank == counts[i]) {
+          // Exact bucket boundary: all keys with (key >> 20) > bucket_hi - 1 win with zero ties.
+          st.coarse_bucket = bucket_hi ? bucket_hi - 1u : 0u;
+          st.gt_total = target;
+          st.eq_total = 0u;
+          st.need_in_bucket = 0u;
+          st.early_done = 1u;
+        } else {
+          st.coarse_bucket = bucket_hi;
+          st.gt_total = target - rank;
+          st.eq_total = counts[i];
+          st.need_in_bucket = rank;
+          st.early_done = 0u;
+        }
+        break;
+      }
+      rank -= counts[i];
+    }
+  }
+}
+
+__device__ __forceinline__ void MwgResolve10Bit(unsigned* bins, unsigned* tails, RadixCut& cut,
+                                                unsigned& pivot, unsigned& need, unsigned& mask, int shift) {
+  const int tid = threadIdx.x;
+  unsigned counts[4], sum = 0u;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    counts[i] = bins[tid * 4 + i];
+    sum += counts[i];
+  }
+  __syncthreads();
+  unsigned total;
+  const unsigned prior = exclusive(sum, tails, total);
+  if (prior < need && need <= prior + sum) {
+    unsigned rank = need - prior;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if (rank <= counts[i]) {
+        const unsigned bin = unsigned(tid * 4 + i);
+        cut = radix_cut(pivot | ((1023u - bin) << shift), counts[i], rank);
+        break;
+      }
+      rank -= counts[i];
+    }
+  }
+  __syncthreads();
+  pivot = __builtin_amdgcn_readfirstlane(cut.pivot);
+  need = __builtin_amdgcn_readfirstlane(cut.need);
+  mask |= 1023u << shift;
+  __syncthreads();
+}
+
+template <class Batch>
+__global__ void __launch_bounds__(256)
+    select_mwg_compact_finish(const float* __restrict__ scores, int* __restrict__ ids,
+                              MwgFastState* __restrict__ states, uint32_t* __restrict__ cand_base,
+                              Batch batch, int k, int splits) {
+  union FinishSmem {
+    unsigned bins[1024];
+    struct { unsigned tails[8]; RadixCut cut; unsigned is_last; } red;
+  };
+  static_assert(sizeof(FinishSmem) == 4096);
+  __shared__ FinishSmem smem;
+  const int tid = threadIdx.x, s = blockIdx.x, r = blockIdx.y;
+  const int n = batch.visible(r);
+  int* out_ids = ids + size_t(r) * size_t(k);
+  if (n <= 0) {
+    if (s == 0) {
+      for (int i = tid; i < k; i += 256) out_ids[i] = -1;
+    }
+    return;
+  }
+
+  MwgFastState& st = states[r];
+  const unsigned coarse_hi = st.coarse_bucket;
+  const bool collect_eq = (st.early_done == 0u);
+  const unsigned split_cap = unsigned(2 * k);
+  const int chunk = MwgChunk(n, splits);
+  const int lo = min(n, s * chunk);
+  const int hi = min(n, lo + chunk);
+
+  const size_t slot_stride = size_t(split_cap) * 2u;
+  uint32_t* my_pos = cand_base + (size_t(r) * size_t(splits) + size_t(s)) * slot_stride;
+  uint32_t* my_key = my_pos + split_cap;
+  const float* row = scores + size_t(r) * size_t(batch.context);
+
+  unsigned local_gt = 0u, local_eq = 0u;
+  for (int base = lo; base < hi; base += 1024) {
+    const int p = base + 4 * tid;
+    const auto raw = p < hi ? LoadScores(row, p, hi) : DsaU32x4{};
+    unsigned keys[4], gt_flags = 0u, eq_flags = 0u;
+#pragma unroll
+    for (int z = 0; z < 4; ++z) {
+      const unsigned key = (p + z < hi) ? score_key(__uint_as_float(raw[z])) : 0u;
+      keys[z] = key;
+      const unsigned bucket = key >> 20;
+      gt_flags += unsigned(bucket > coarse_hi);
+      eq_flags += unsigned(collect_eq && bucket == coarse_hi);
+    }
+    unsigned total;
+    const unsigned prior = exclusive<false>(gt_flags | (eq_flags << 16), smem.red.tails, total);
+    unsigned cur = local_gt + local_eq + (prior & 65535u) + (prior >> 16);
+#pragma unroll
+    for (int z = 0; z < 4; ++z) {
+      const unsigned key = keys[z];
+      const unsigned bucket = key >> 20;
+      if (bucket > coarse_hi || (collect_eq && bucket == coarse_hi)) {
+        if (cur < split_cap) {
+          my_pos[cur] = uint32_t(p + z);
+          my_key[cur] = key;
+        }
+        ++cur;
+      }
+    }
+    local_gt += total & 65535u;
+    local_eq += total >> 16;
+  }
+
+  if (tid == 0) {
+    const unsigned saved = local_gt + local_eq;
+    if (saved > split_cap) atomicExch(&st.overflow, 1u);
+    st.block_gt[s] = local_gt;
+    st.block_eq[s] = local_eq;
+    st.block_saved[s] = saved;
+  }
+  __threadfence();
+  __syncthreads();
+
+  if (tid == 0) {
+    smem.red.is_last = (__hip_atomic_fetch_add(&st.done2, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
+                        unsigned(splits - 1));
+  }
+  __syncthreads();
+  const bool last = smem.red.is_last != 0u;
+  __syncthreads();
+  if (!last) return;
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+
+  // Fast exact path: all splits fit inside split_cap.
+  if (!st.overflow) {
+    if (st.early_done) {
+      // Zero ties: copy up to 64 splits in parallel across 8 waves and pad tail with -1.
+      const int lane = tid & 31, wave = tid >> 5;
+      unsigned end0 = lane < splits ? st.block_saved[lane] : 0u;
+#pragma unroll
+      for (int d = 1; d < 32; d <<= 1) {
+        const unsigned p = __shfl_up(end0, d, 32);
+        if (lane >= d) end0 += p;
+      }
+      const unsigned sum0 = __shfl(end0, 31, 32);
+      unsigned end1 = (lane + 32) < splits ? st.block_saved[lane + 32] : 0u;
+#pragma unroll
+      for (int d = 1; d < 32; d <<= 1) {
+        const unsigned p = __shfl_up(end1, d, 32);
+        if (lane >= d) end1 += p;
+      }
+      const unsigned total_emitted = sum0 + __shfl(end1, 31, 32);
+      for (int b = wave; b < splits; b += 8) {
+        const unsigned stop = b < 32 ? __shfl(end0, b, 32) : (sum0 + __shfl(end1, b - 32, 32));
+        const unsigned begin =
+            !b ? 0u : (b <= 32 ? __shfl(end0, b - 1, 32) : (sum0 + __shfl(end1, b - 33, 32)));
+        const uint32_t* src = cand_base + (size_t(r) * size_t(splits) + size_t(b)) * slot_stride;
+        for (unsigned i = unsigned(lane); i < stop - begin; i += 32u) out_ids[begin + i] = int(src[i]);
+      }
+      for (unsigned i = total_emitted + unsigned(tid); i < unsigned(k); i += 256u) out_ids[i] = -1;
+      return;
+    }
+
+    // Resolve the remaining 20 bits in LDS over only the compacted boundary entries (~100..1,000 keys).
+    unsigned pivot = coarse_hi << 20;
+    unsigned mask = 0xfff00000u;
+    unsigned need = st.need_in_bucket;
+#pragma unroll 1
+    for (int shift = 10; shift >= 0 && need; shift -= 10) {
+      for (int b = tid; b < 1024; b += 256) smem.bins[b] = 0u;
+      __syncthreads();
+      for (int b = 0; b < splits; ++b) {
+        if (!st.block_eq[b]) continue;
+        const unsigned cnt = st.block_saved[b];
+        const uint32_t* sk = cand_base + (size_t(r) * size_t(splits) + size_t(b)) * slot_stride + split_cap;
+        for (unsigned i = unsigned(tid); i < cnt; i += 256u) {
+          const unsigned key = sk[i];
+          if ((key & mask) == pivot) atomicAdd(&smem.bins[1023u - ((key >> shift) & 1023u)], 1u);
+        }
+      }
+      __syncthreads();
+      MwgResolve10Bit(smem.bins, smem.red.tails, smem.red.cut, pivot, need, mask, shift);
+    }
+
+    unsigned out_pos = 0u, eq_used = 0u;
+    for (int b = 0; b < splits && out_pos < unsigned(k); ++b) {
+      const unsigned cnt = st.block_saved[b];
+      if (!cnt) continue;
+      const uint32_t* sp = cand_base + (size_t(r) * size_t(splits) + size_t(b)) * slot_stride;
+      if (!st.block_eq[b]) {
+        for (unsigned i = unsigned(tid); i < cnt; i += 256u) out_ids[out_pos + i] = int(sp[i]);
+        out_pos += cnt;
+        continue;
+      }
+      const uint32_t* sk = sp + split_cap;
+      for (unsigned base = 0u; base < cnt && out_pos < unsigned(k); base += 256u) {
+        const unsigned i = base + unsigned(tid);
+        const bool valid = i < cnt;
+        const unsigned key = valid ? sk[i] : 0u;
+        const unsigned is_gt = valid ? unsigned(key > pivot) : 0u;
+        const unsigned is_eq = valid ? unsigned(key == pivot) : 0u;
+        unsigned total;
+        const unsigned prior = exclusive<true>(is_gt | (is_eq << 16), smem.red.tails, total);
+        const unsigned eq_rem = eq_used < need ? (need - eq_used) : 0u;
+        const unsigned cur_eq = prior >> 16;
+        if (is_gt || (is_eq && cur_eq < eq_rem)) {
+          out_ids[out_pos + (prior & 65535u) + (cur_eq < eq_rem ? cur_eq : eq_rem)] = int(sp[i]);
+        }
+        const unsigned take_eq = min(total >> 16, eq_rem);
+        out_pos += (total & 65535u) + take_eq;
+        eq_used += take_eq;
+      }
+    }
+    for (unsigned i = out_pos + unsigned(tid); i < unsigned(k); i += 256u) out_ids[i] = -1;
+    return;
+  }
+
+  // Cold inline exact fallback when an adversarial tie group overflows split_cap.
+  unsigned pivot = coarse_hi << 20;
+  unsigned mask = 0xfff00000u;
+  unsigned need = st.need_in_bucket;
+#pragma unroll 1
+  for (int shift = 10; shift >= 0 && need; shift -= 10) {
+    for (int b = tid; b < 1024; b += 256) smem.bins[b] = 0u;
+    __syncthreads();
+    for (int base = 0; base < n; base += 1024) {
+      const int p = base + 4 * tid;
+      if (p < n) {
+        const auto raw = LoadScores(row, p, n);
+#pragma unroll
+        for (int z = 0; z < 4; ++z) {
+          if (p + z < n) {
+            const unsigned key = score_key(__uint_as_float(raw[z]));
+            if (key && (key & mask) == pivot) atomicAdd(&smem.bins[1023u - ((key >> shift) & 1023u)], 1u);
+          }
+        }
+      }
+    }
+    __syncthreads();
+    MwgResolve10Bit(smem.bins, smem.red.tails, smem.red.cut, pivot, need, mask, shift);
+  }
+  unsigned greater = 0u, equal = 0u;
+  for (int base = 0; base < n; base += 256) {
+    const int p = base + tid;
+    const unsigned key = p < n ? score_key(row[p]) : 0u;
+    const unsigned flags = unsigned(key > pivot) | (unsigned(key && key == pivot) << 16);
+    unsigned total;
+    const unsigned prior = exclusive<true>(flags, smem.red.tails, total);
+    const unsigned eq = equal + (prior >> 16);
+    if (key > pivot || (key && key == pivot && eq < need)) {
+      out_ids[greater + (prior & 65535u) + (eq < need ? eq : need)] = p;
+    }
+    greater += total & 65535u;
+    equal += total >> 16;
+    if (greater + (equal < need ? equal : need) == unsigned(k)) break;
+  }
+  const unsigned emitted = greater + (equal < need ? equal : need);
+  for (unsigned i = emitted + unsigned(tid); i < unsigned(k); i += 256u) out_ids[i] = -1;
+}
+
 #endif  // __HIPCC__ || __HIP__
 
 }  // namespace dsa_detail
@@ -952,23 +1369,38 @@ inline hipError_t launch_dsa_select_fast(const float* scores, int* ids, Batch ba
     dsa_detail::select_ids<Batch><<<queries, 256, 0, stream>>>(scores, ids, batch, k);
     return hipGetLastError();
   }
-  auto* states = static_cast<dsa_detail::MwgQueryState*>(scratch);
-  auto* cand_base = reinterpret_cast<uint32_t*>(states + queries);
-  dsa_detail::select_mwg_init<<<queries, 256, 0, stream>>>(ids, states, k);
-  auto status = hipGetLastError();
-  if (status != hipSuccess) return status;
-  const dim3 grid(splits, queries);
-  dsa_detail::select_mwg_radix<0, Batch><<<grid, 256, 0, stream>>>(scores, states, batch, k, splits);
-  status = hipGetLastError();
-  if (status != hipSuccess) return status;
-  dsa_detail::select_mwg_radix<1, Batch><<<grid, 256, 0, stream>>>(scores, states, batch, k, splits);
-  status = hipGetLastError();
-  if (status != hipSuccess) return status;
-  dsa_detail::select_mwg_radix<2, Batch><<<grid, 256, 0, stream>>>(scores, states, batch, k, splits);
-  status = hipGetLastError();
-  if (status != hipSuccess) return status;
-  dsa_detail::select_mwg_scatter<Batch><<<grid, 256, 0, stream>>>(scores, ids, states, cand_base, batch, k, splits);
-  return hipGetLastError();
+  if constexpr (wave16::fast_select_100k) {
+    auto* states = static_cast<dsa_detail::MwgFastState*>(scratch);
+    auto* cand_base = reinterpret_cast<uint32_t*>(states + queries);
+    dsa_detail::select_mwg_init_fast<<<queries, 256, 0, stream>>>(states);
+    auto status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    const dim3 grid(splits, queries);
+    dsa_detail::select_mwg_coarse<Batch><<<grid, 256, 0, stream>>>(scores, states, batch, k, splits);
+    status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    dsa_detail::select_mwg_compact_finish<Batch><<<grid, 256, 0, stream>>>(
+        scores, ids, states, cand_base, batch, k, splits);
+    return hipGetLastError();
+  } else {
+    auto* states = static_cast<dsa_detail::MwgQueryState*>(scratch);
+    auto* cand_base = reinterpret_cast<uint32_t*>(states + queries);
+    dsa_detail::select_mwg_init<<<queries, 256, 0, stream>>>(ids, states, k);
+    auto status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    const dim3 grid(splits, queries);
+    dsa_detail::select_mwg_radix<0, Batch><<<grid, 256, 0, stream>>>(scores, states, batch, k, splits);
+    status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    dsa_detail::select_mwg_radix<1, Batch><<<grid, 256, 0, stream>>>(scores, states, batch, k, splits);
+    status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    dsa_detail::select_mwg_radix<2, Batch><<<grid, 256, 0, stream>>>(scores, states, batch, k, splits);
+    status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    dsa_detail::select_mwg_scatter<Batch><<<grid, 256, 0, stream>>>(scores, ids, states, cand_base, batch, k, splits);
+    return hipGetLastError();
+  }
 }
 
 #endif  // __HIPCC__ || __HIP__

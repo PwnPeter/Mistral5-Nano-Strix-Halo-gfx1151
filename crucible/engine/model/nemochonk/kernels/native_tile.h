@@ -180,6 +180,14 @@ inline hipError_t MultiplyActivated(const uint16_t* x, const uint16_t* w, uint16
                                     const uint16_t* activation) {
   if (rows <= 0 || n <= 0 || n % 128 || k <= 0 || k % 32 || !x || !w || !y || !activation)
     return hipErrorInvalidValue;
+  if constexpr (wave16::prefill_no_128_fallback) {
+    const int padded = g64::PanelRows(rows);
+    if (padded % 256 == 0) {
+      const int blocks = (padded / 256) * (n / 128);
+      TileProduct<Out::kActivated, false><<<blocks, 256>>>(x, w, y, n, k, 0, nullptr, nullptr, Cluster{}, activation);
+      return hipGetLastError();
+    }
+  }
   const int bulk = rows / 256 * 256, tail = rows - bulk;
   if (bulk) {
     const int blocks = bulk / 256 * (n / 128);
@@ -191,7 +199,9 @@ inline hipError_t MultiplyActivated(const uint16_t* x, const uint16_t* w, uint16
 
 // A 256-row launch needs enough workgroups to keep 20 WGPs busy to the end. Narrow or short products
 // stay on the 128-row kernel. Both give the same bits.
-inline bool Wide(int n, int rows) { return n >= 3072 && rows >= 4096; }
+inline bool Wide(int n, int rows) {
+  return n >= 3072 && rows >= (wave16::prefill_no_128_fallback ? 1024 : 4096);
+}
 
 inline hipError_t MultiplyBf16(const uint16_t* packed, const uint16_t* tile, uint16_t* y, int n, int k, int rows) {
   if (rows <= 0 || n <= 0 || n % 128 || k <= 0 || k % 32 || !packed || !tile || !y) return hipErrorInvalidValue;

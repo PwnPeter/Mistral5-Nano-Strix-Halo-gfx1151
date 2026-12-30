@@ -10,6 +10,7 @@
 //   - Wide-verify (M = 16) GDP scan/accept + TreeIds16/MaskSiblings16 exactness check
 #include "../../engine/model/nemochonk/dflash2_cpu_forward.h"
 #include "../../engine/model/nemochonk/dflash2_gpu.h"
+#include "../../engine/model/nemochonk/kernels/draft_q4.h"
 #include "../../engine/model/nemochonk/gdp.h"
 #include "../../engine/model/nemochonk/final_rows.h"
 
@@ -376,7 +377,22 @@ void RunParityCase(const char* label, const NemoDFlashGeometry& g, bool exl3, bo
         CHECK(bits == next);
       }
     }
-    std::puts("  [DFlash state] 1/6/16 rows identical KV and next draft bits after accepting 6");
+    CHECK(gpu.CopySlot(1,0));
+    // Three accepted pairs. The winning child skips a rejected sibling.
+    for (int i=0;i<accepted;i+=2) {
+      for (int k=0;k<g.num_taps;++k) {
+        auto* base=src.As<float>()+(k*wide+i)*g.hidden;
+        gpu.CaptureTap(base,2,k,n_ctx);
+        gpu.CaptureTap(base+g.hidden,1,k,n_ctx+2);
+        gpu.CaptureTap(base,1,k,n_ctx+1);
+      }
+      const int8_t lateral[]={0,2};
+      gpu.StagePendingPath(1,n_ctx,lateral,2,n_ctx+i);
+    }
+    DFlashKvSnapshot deferred;
+    CHECK(gpu.SaveSlot(1,deferred));
+    CHECK(deferred.end==first.end && deferred.k==first.k && deferred.v==first.v);
+    std::puts("  [DFlash state] 1/6/16 and deferred lateral pairs identical KV after accepting 6");
   }
 }
 
@@ -443,6 +459,28 @@ void TestQ4Blocks() {
     CHECK(worst < 2e-6);
     std::printf("  [Q4 blocks %dx%d] rows in 3 versions: same bits, largest error %.2g of the absolute sum\n", in_dim, out_dim, worst);
   }
+}
+
+void TestFullVocabMerge() {
+  constexpr int V=262144, K=32, R=3;
+  std::vector<float> logits(size_t(R)*V,-3.0f);
+  for (int i=0;i<K;++i) {
+    logits[2*V-1-i]=100.0f-i;        // all 32 winners in the final chunk
+    logits[2*V+11+8000*i]=7.0f;      // equal scores across many chunks
+  }
+  DevBuf in,ids,vals,candidates,scores;
+  in.Upload(logits.data(),logits.size()*sizeof(float));
+  ids.Alloc(R*kMaxTopKChunks*K*sizeof(int));
+  vals.Alloc(R*kMaxTopKChunks*K*sizeof(float));
+  candidates.Alloc(R*K*sizeof(int));
+  scores.Alloc(R*K*sizeof(float));
+  LaunchTopK32(in.As<float>(),R,V,K,ids.As<int>(),vals.As<float>(),candidates.As<int>(),scores.As<float>(),nullptr);
+  int out[R*K];
+  CheckHip(hipMemcpy(out,candidates.ptr,sizeof(out),hipMemcpyDeviceToHost),"full vocabulary merge");
+  for (int i=0;i<K;++i) {
+    CHECK(out[i]==i && out[K+i]==V-1-i && out[2*K+i]==11+8000*i);
+  }
+  std::puts("  [TopK32] 262144 IDs, ties, final chunk and head refill passed");
 }
 
 void TestFusedQ4ScreenTopK() {
@@ -989,6 +1027,456 @@ void TestFastModeBranchedM8() {
               max_bug_diff);
 }
 
+void TestWave16Q2ScreenAndRescore() {
+  // Verify Wave 16 2-bit Lloyd-Max Q2 screen + 32-row exact BF16 rescore for both Narrow8 (rows=7) & Wide16 (rows=15),
+  // packing from BF16 AND from Q4!
+  constexpr int V = 2048;
+  constexpr int D = 256;
+  constexpr int K = 32;
+  std::mt19937 rng(1601);
+  std::normal_distribution<float> nd(0.0f, 0.2f);
+  std::vector<uint16_t> head_bf16(size_t(V) * D);
+  for (uint16_t& b : head_bf16) b = NemoDFlashF32ToBf16(nd(rng));
+
+  // Build 15 query rows and plant strong matching weights at distinct vocab rows so Top-1 is unambiguous.
+  constexpr int RMax = 15;
+  std::vector<float> x_fp32(size_t(RMax) * D);
+  std::vector<uint16_t> x_bf16(size_t(RMax) * D);
+  std::array<int, RMax> planted{};
+  for (int r = 0; r < RMax; ++r) {
+    planted[size_t(r)] = 73 + r * 127;
+    for (int c = 0; c < D; ++c) {
+      const float v = NemoDFlashRoundBf16(nd(rng));
+      x_fp32[size_t(r) * D + c] = v;
+      x_bf16[size_t(r) * D + c] = NemoDFlashF32ToBf16(v);
+      head_bf16[size_t(planted[size_t(r)]) * D + c] = NemoDFlashF32ToBf16(v * 2.5f);
+    }
+  }
+
+  DevBuf d_head, d_x32, d_x16, d_q2_c, d_q2_s, d_tmp_i, d_tmp_v, d_cids, d_unary;
+  d_head.Upload(head_bf16.data(), head_bf16.size() * sizeof(uint16_t));
+  d_x32.Upload(x_fp32.data(), x_fp32.size() * sizeof(float));
+  d_x16.Upload(x_bf16.data(), x_bf16.size() * sizeof(uint16_t));
+  const size_t pad_v = size_t((V + 127) & ~127);
+  d_q2_c.Alloc(pad_v * size_t(D >> 2));
+  d_q2_s.Alloc(pad_v * size_t(D >> 6) * sizeof(uint16_t));
+  d_q2_c.Zero();
+  d_q2_s.Zero();
+  d_tmp_i.Alloc(size_t(RMax) * size_t(kMaxTopKChunks) * K * sizeof(int));
+  d_tmp_v.Alloc(size_t(RMax) * size_t(kMaxTopKChunks) * K * sizeof(float));
+  d_cids.Alloc(size_t(RMax) * K * sizeof(int));
+  d_unary.Alloc(size_t(RMax) * K * sizeof(float));
+
+  LaunchPackQ2G64FromBf16(d_head.As<uint16_t>(), 0, V, D, d_q2_c.As<uint32_t>(), d_q2_s.As<uint16_t>(), nullptr);
+  CheckHip(hipDeviceSynchronize(), "PackQ2G64FromBf16");
+
+  auto verify_rows = [&](const char* tag, int rows) {
+    LaunchFusedQ2ScreenTopK(d_q2_c.As<uint32_t>(), d_q2_s.As<uint16_t>(), V, D, d_x32.As<float>(), d_x16.As<uint16_t>(),
+                            rows, K, 1.0f, 0.0f, nullptr, d_head.As<uint16_t>(), d_tmp_i.As<int>(),
+                            d_tmp_v.As<float>(), d_cids.As<int>(), d_unary.As<float>(), nullptr);
+    CheckHip(hipDeviceSynchronize(), "FusedQ2ScreenTopK");
+    std::vector<int> cids(size_t(rows) * K);
+    std::vector<float> unary(size_t(rows) * K);
+    CheckHip(hipMemcpy(cids.data(), d_cids.ptr, cids.size() * sizeof(int), hipMemcpyDeviceToHost), "q2 cids");
+    CheckHip(hipMemcpy(unary.data(), d_unary.ptr, unary.size() * sizeof(float), hipMemcpyDeviceToHost), "q2 unary");
+    float max_err = 0.0f;
+    for (int r = 0; r < rows; ++r) {
+      CHECK(cids[size_t(r) * K] == planted[size_t(r)]);
+      for (int c = 0; c < K; ++c) {
+        const int cid = cids[size_t(r) * K + c];
+        CHECK(cid >= 0 && cid < V);
+        if (c > 0) {
+          const float prev = unary[size_t(r) * K + c - 1];
+          const float cur = unary[size_t(r) * K + c];
+          CHECK(prev > cur || (prev == cur && cids[size_t(r) * K + c - 1] < cid));
+        }
+        double ref = 0.0;
+        for (int j = 0; j < D; ++j)
+          ref += double(x_fp32[size_t(r) * D + j]) * double(NemoDFlashBf16ToF32(head_bf16[size_t(cid) * D + j]));
+        max_err = std::max(max_err, std::fabs(unary[size_t(r) * K + c] - float(ref)));
+      }
+    }
+    CHECK(max_err < 1e-4f);
+    std::printf("  [Wave16 Q2Screen+%s R=%d] 100%% Top-1 recall, exact 32-row BF16 rescore max_err=%.6f OK!\n", tag,
+                rows, max_err);
+  };
+  verify_rows("FromBf16-Narrow8", 7);
+  verify_rows("FromBf16-Wide16", 15);
+
+  // Also test PackQ2G64FromQ4 fallback path!
+  std::vector<uint8_t> q4_c(size_t(V) * (D / 2));
+  std::vector<uint16_t> q4_s(size_t(V) * (D / 64));
+  for (int v = 0; v < V; ++v) {
+    for (int g = 0; g < D / 64; ++g) {
+      float peak = 0.0f;
+      for (int j = 0; j < 64; ++j) peak = std::max(peak, std::fabs(NemoDFlashBf16ToF32(head_bf16[size_t(v) * D + g * 64 + j])));
+      const uint16_t sb = NemoDFlashF32ToBf16(peak / 7.0f);
+      const float sc = NemoDFlashBf16ToF32(sb);
+      q4_s[size_t(v) * (D / 64) + g] = sb;
+      for (int j = 0; j < 32; ++j) {
+        auto q = [&](float val) -> uint8_t {
+          const int qi = sc > 0.0f ? int(std::clamp(std::nearbyintf(val / sc), -7.0f, 7.0f)) : 0;
+          return uint8_t(qi & 0x0F);
+        };
+        const uint8_t lo = q(NemoDFlashBf16ToF32(head_bf16[size_t(v) * D + g * 64 + 2 * j]));
+        const uint8_t hi = q(NemoDFlashBf16ToF32(head_bf16[size_t(v) * D + g * 64 + 2 * j + 1]));
+        q4_c[size_t(v) * (D / 2) + g * 32 + j] = uint8_t(lo | (hi << 4));
+      }
+    }
+  }
+  DevBuf d_q4_c, d_q4_s;
+  d_q4_c.Upload(q4_c.data(), q4_c.size());
+  d_q4_s.Upload(q4_s.data(), q4_s.size() * sizeof(uint16_t));
+  d_q2_c.Zero();
+  d_q2_s.Zero();
+  LaunchPackQ2G64FromQ4(d_q4_c.As<uint8_t>(), d_q4_s.As<uint16_t>(), V, D, d_q2_c.As<uint32_t>(),
+                        d_q2_s.As<uint16_t>(), nullptr);
+  CheckHip(hipDeviceSynchronize(), "PackQ2G64FromQ4");
+  verify_rows("FromQ4-Narrow8", 7);
+
+  // Also prove RescoreTopK32NativeKernel at production width=3072 on BOTH compressed Huffman & raw fallback rows!
+  {
+    constexpr int Vn = 128;
+    constexpr int Dn = int(kernels::huffman::kCols);  // 3072
+    constexpr int Rn = 4;
+    std::vector<uint16_t> h3072(size_t(Vn) * Dn);
+    for (int v = 0; v < Vn; ++v) {
+      for (int c = 0; c < Dn; ++c) {
+        // Row 1 is high-entropy random uint16 exponents (forces raw fallback), others are smooth Gaussian (compressed)!
+        if (v == 1) h3072[size_t(v) * Dn + c] = uint16_t(((rng() & 0x7Fu) << 7) | (rng() & 0x7Fu));
+        else h3072[size_t(v) * Dn + c] = NemoDFlashF32ToBf16(nd(rng));
+      }
+    }
+    std::vector<float> xn32(size_t(Rn) * Dn);
+    std::vector<uint16_t> xn16(size_t(Rn) * Dn);
+    std::array<int, Rn> p3072 = {17, 41, 79, 103};
+    for (int r = 0; r < Rn; ++r) {
+      for (int c = 0; c < Dn; ++c) {
+        const float v = NemoDFlashRoundBf16(nd(rng));
+        xn32[size_t(r) * Dn + c] = v;
+        xn16[size_t(r) * Dn + c] = NemoDFlashF32ToBf16(v);
+        h3072[size_t(p3072[size_t(r)]) * Dn + c] = NemoDFlashF32ToBf16(v * 2.0f);
+      }
+    }
+    const auto packed = kernels::huffman::Pack(std::span<const uint16_t>(h3072), 1);
+    CHECK(packed.rows.size() == size_t(Vn) && !packed.rows[p3072[0]].Raw());
+    DevBuf d_hw, d_hi, d_ht, d_h32, d_x32n, d_x16n, d_q2cn, d_q2sn;
+    d_hw.Upload(packed.words.data(), packed.words.size() * sizeof(uint32_t));
+    d_hi.Upload(packed.rows.data(), packed.rows.size() * sizeof(kernels::huffman::Row));
+    d_ht.Upload(packed.table.data(), packed.table.size() * sizeof(uint32_t));
+    d_h32.Upload(h3072.data(), h3072.size() * sizeof(uint16_t));
+    d_x32n.Upload(xn32.data(), xn32.size() * sizeof(float));
+    d_x16n.Upload(xn16.data(), xn16.size() * sizeof(uint16_t));
+    d_q2cn.Alloc(size_t(Vn) * size_t(Dn >> 2));
+    d_q2sn.Alloc(size_t(Vn) * size_t(Dn >> 6) * sizeof(uint16_t));
+    LaunchPackQ2G64FromBf16(d_h32.As<uint16_t>(), 0, Vn, Dn, d_q2cn.As<uint32_t>(), d_q2sn.As<uint16_t>(), nullptr);
+    NativeHeadRef nh{d_hw.As<uint32_t>(), d_hi.As<kernels::huffman::Row>(), d_ht.As<uint32_t>(),
+                     unsigned(packed.words.size()), unsigned(Vn), packed.escape_bits};
+    LaunchFusedQ2ScreenTopK(d_q2cn.As<uint32_t>(), d_q2sn.As<uint16_t>(), Vn, Dn, d_x32n.As<float>(),
+                            d_x16n.As<uint16_t>(), Rn, K, 1.0f, 0.0f, &nh, nullptr, d_tmp_i.As<int>(),
+                            d_tmp_v.As<float>(), d_cids.As<int>(), d_unary.As<float>(), nullptr);
+    CheckHip(hipDeviceSynchronize(), "FusedQ2ScreenTopK NativeHuffman3072");
+    std::vector<int> cids(size_t(Rn) * K);
+    std::vector<float> unary(size_t(Rn) * K);
+    CheckHip(hipMemcpy(cids.data(), d_cids.ptr, cids.size() * sizeof(int), hipMemcpyDeviceToHost), "nh cids");
+    CheckHip(hipMemcpy(unary.data(), d_unary.ptr, unary.size() * sizeof(float), hipMemcpyDeviceToHost), "nh unary");
+    float max_err = 0.0f;
+    for (int r = 0; r < Rn; ++r) {
+      CHECK(cids[size_t(r) * K] == p3072[size_t(r)]);
+      for (int c = 0; c < K; ++c) {
+        const int cid = cids[size_t(r) * K + c];
+        double ref = 0.0;
+        for (int j = 0; j < Dn; ++j)
+          ref += double(xn32[size_t(r) * Dn + j]) * double(NemoDFlashBf16ToF32(h3072[size_t(cid) * Dn + j]));
+        max_err = std::max(max_err, std::fabs(unary[size_t(r) * K + c] - float(ref)));
+      }
+    }
+    CHECK(max_err < 1e-3f);
+    std::printf("  [Wave16 Q2Screen+NativeHuffman3072] 100%% Top-1 recall, exact Huffman rescore max_err=%.6f (raw_rows=%zu) OK!\n",
+                max_err, packed.RawRows());
+  }
+}
+
+void TestWave16L4SwiGLUAnd40CuSplitK() {
+  // 1. L4 16->8 row truncation bit-exact parity on bidirectional block_readout Q4 model!
+  const auto g = MakeTestGeom(NemoDFlashTapMode::kBlockReadout, /*is_causal=*/false, /*conv_taps=*/4,
+                              /*full_nope_last=*/true);
+  const auto hw = MakeTestWeights(g, /*exl3=*/false, 1602u);
+  setenv("CRUCIBLE_DRAFT_CHAIN", "bits=4,graph=0", 1);
+  setenv("CRUCIBLE_DRAFT_HEAD", "q2", 1);
+  GpuRuntime gpu;
+  gpu.Init(hw, 64, /*exact=*/false, /*tree=*/false, /*allocate_wide_gdp_saved=*/false);
+  std::mt19937 rng(1603);
+  std::normal_distribution<float> nd(0.0f, 0.25f);
+  std::vector<uint16_t> taps(size_t(12) * g.FeatureWidth());
+  for (uint16_t& b : taps) b = NemoDFlashF32ToBf16(nd(rng));
+  CheckHip(hipMemcpy(gpu.Ws().taps_bf16, taps.data(), taps.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "t");
+  gpu.CommitCapturedLinear(0, 0, 12, 0);
+  std::vector<uint16_t> emb(size_t(g.vocab) * g.hidden);
+  for (uint16_t& b : emb) b = NemoDFlashF32ToBf16(nd(rng));
+  DevBuf d_emb;
+  d_emb.Upload(emb.data(), emb.size() * sizeof(uint16_t));
+
+  const auto desc = gpu.MakeSlotDesc(0, 19, 12, 7, 0.0, 0, nullptr);
+  CheckHip(hipMemcpy(gpu.Ws().batch_descs, &desc, sizeof(desc), hipMemcpyHostToDevice), "desc");
+  LaunchDraftBlockBatch(gpu.Weights(), gpu.Ws().batch_descs, 1, d_emb.As<uint16_t>(), gpu.Ws(), false, nullptr, 0);
+  std::vector<float> full_out(size_t(7) * g.hidden);
+  std::vector<uint16_t> full_b16(size_t(7) * g.hidden);
+  CheckHip(hipMemcpy(full_out.data(), gpu.Ws().draft_out, full_out.size() * sizeof(float), hipMemcpyDeviceToHost), "f");
+  CheckHip(hipMemcpy(full_b16.data(), gpu.Ws().draft_out_bf16, full_b16.size() * sizeof(uint16_t), hipMemcpyDeviceToHost),
+           "fb");
+
+  LaunchDraftBlockBatch(gpu.Weights(), gpu.Ws().batch_descs, 1, d_emb.As<uint16_t>(), gpu.Ws(), false, nullptr, 8);
+  std::vector<float> short_out(size_t(7) * g.hidden);
+  std::vector<uint16_t> short_b16(size_t(7) * g.hidden);
+  CheckHip(hipMemcpy(short_out.data(), gpu.Ws().draft_out, short_out.size() * sizeof(float), hipMemcpyDeviceToHost), "s");
+  CheckHip(hipMemcpy(short_b16.data(), gpu.Ws().draft_out_bf16, short_b16.size() * sizeof(uint16_t), hipMemcpyDeviceToHost),
+           "sb");
+  CHECK(full_out == short_out && full_b16 == short_b16);
+  std::puts("  [Wave16 L4 16->8] 100% bit-exact parity on bidirectional Q4+BF16 rows 1..7 OK!");
+
+  // 2. 40-CU exact-wave Q4BlockSplitKernel (SplitK=5, Waves=4 at in_dim=2560 & Waves=8 at in_dim=5120) vs Q4BlockKernelBf16!
+  for (int in_dim : {2560, 5120}) {
+    constexpr int out_dim = 192;  // 3 tiles64 -> (3 % 40) != 0 -> triggers SplitK=5!
+    std::vector<uint16_t> wb(size_t(out_dim) * in_dim);
+    for (uint16_t& b : wb) b = NemoDFlashF32ToBf16(nd(rng) * 0.1f);
+    const size_t stored = size_t((out_dim + 63) & ~63) * size_t(in_dim);
+    DevBuf d_wb, d_c, d_s, d_bad, d_x, d_ref, d_sp, d_buf;
+    d_wb.Upload(wb.data(), wb.size() * sizeof(uint16_t));
+    d_c.Alloc(stored / 2);
+    d_s.Alloc((stored / 64) * sizeof(uint16_t));
+    d_bad.Alloc(sizeof(int));
+    d_bad.Zero();
+    LaunchPackG64Tiled(d_wb.As<uint16_t>(), d_c.As<uint8_t>(), d_s.As<uint16_t>(), out_dim, in_dim, true,
+                       d_bad.As<int>(), nullptr);
+    constexpr int R = 16;
+    std::vector<uint16_t> xb(size_t(R) * in_dim);
+    for (uint16_t& b : xb) b = NemoDFlashF32ToBf16(nd(rng));
+    d_x.Upload(xb.data(), xb.size() * sizeof(uint16_t));
+    d_ref.Alloc(size_t(R) * out_dim * sizeof(uint16_t));
+    d_sp.Alloc(size_t(R) * out_dim * sizeof(uint16_t));
+    const size_t buf_elems = size_t(5) * R * out_dim;
+    d_buf.Alloc(buf_elems * sizeof(float));
+    kernels::draft_q4::LaunchBf16(d_x.As<uint16_t>(), R, d_c.As<uint32_t>(), d_s.As<uint16_t>(), out_dim, in_dim,
+                                  d_ref.As<uint16_t>(), out_dim, nullptr);
+    kernels::draft_q4::LaunchExactWave<uint16_t>(d_x.As<uint16_t>(), R, d_c.As<uint32_t>(), d_s.As<uint16_t>(), out_dim,
+                                                 in_dim, d_sp.As<uint16_t>(), out_dim, d_buf.As<float>(), buf_elems,
+                                                 nullptr);
+    CheckHip(hipDeviceSynchronize(), "Q4SplitK sync");
+    std::vector<uint16_t> r_h(size_t(R) * out_dim), s_h(size_t(R) * out_dim);
+    CheckHip(hipMemcpy(r_h.data(), d_ref.ptr, r_h.size() * sizeof(uint16_t), hipMemcpyDeviceToHost), "ref");
+    CheckHip(hipMemcpy(s_h.data(), d_sp.ptr, s_h.size() * sizeof(uint16_t), hipMemcpyDeviceToHost), "sp");
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < r_h.size(); ++i)
+      max_diff = std::max(max_diff, std::fabs(NemoDFlashBf16ToF32(r_h[i]) - NemoDFlashBf16ToF32(s_h[i])));
+    CHECK(max_diff < 0.05f);
+    std::printf("  [Wave16 40-CU SplitK %dx%d] max_abs=%.5f OK!\n", in_dim, out_dim, max_diff);
+  }
+
+  // 3. Fused Q4BlockSwiGLUKernel (float & uint16_t, RM=1 & RM=2) bit-exact vs Q4BlockKernel + SiLU*up!
+  {
+    constexpr int in_dim = 256, inter = 128;
+    std::vector<uint16_t> wg(size_t(inter) * in_dim), wu(size_t(inter) * in_dim);
+    for (uint16_t& b : wg) b = NemoDFlashF32ToBf16(nd(rng));
+    for (uint16_t& b : wu) b = NemoDFlashF32ToBf16(nd(rng));
+    std::vector<uint16_t> wcat(size_t(2 * inter) * in_dim), winter(size_t(2 * inter) * in_dim);
+    std::memcpy(wcat.data(), wg.data(), wg.size() * sizeof(uint16_t));
+    std::memcpy(wcat.data() + wg.size(), wu.data(), wu.size() * sizeof(uint16_t));
+    for (int b = 0; b < inter; b += 32) {
+      std::memcpy(winter.data() + size_t(2 * b) * in_dim, wg.data() + size_t(b) * in_dim, 32u * in_dim * sizeof(uint16_t));
+      std::memcpy(winter.data() + size_t(2 * b + 32) * in_dim, wu.data() + size_t(b) * in_dim,
+                  32u * in_dim * sizeof(uint16_t));
+    }
+    const size_t stored = size_t((2 * inter + 63) & ~63) * in_dim;
+    DevBuf dwc, dwi, dcc, dsc, dci, dsi, dbad;
+    dwc.Upload(wcat.data(), wcat.size() * sizeof(uint16_t));
+    dwi.Upload(winter.data(), winter.size() * sizeof(uint16_t));
+    dcc.Alloc(stored / 2);
+    dsc.Alloc((stored / 64) * sizeof(uint16_t));
+    dci.Alloc(stored / 2);
+    dsi.Alloc((stored / 64) * sizeof(uint16_t));
+    dbad.Alloc(sizeof(int));
+    dbad.Zero();
+    LaunchPackG64Tiled(dwc.As<uint16_t>(), dcc.As<uint8_t>(), dsc.As<uint16_t>(), 2 * inter, in_dim, true,
+                       dbad.As<int>(), nullptr);
+    LaunchPackG64Tiled(dwi.As<uint16_t>(), dci.As<uint8_t>(), dsi.As<uint16_t>(), 2 * inter, in_dim, true,
+                       dbad.As<int>(), nullptr);
+    for (int rows : {7, 16, 24}) {
+      std::vector<float> xf(size_t(rows) * in_dim);
+      std::vector<uint16_t> xb(size_t(rows) * in_dim);
+      for (size_t i = 0; i < xf.size(); ++i) {
+        xf[i] = NemoDFlashRoundBf16(nd(rng));
+        xb[i] = NemoDFlashF32ToBf16(xf[i]);
+      }
+      DevBuf dxf, dxb, dgu_f, dsw_f, dsw_b;
+      dxf.Upload(xf.data(), xf.size() * sizeof(float));
+      dxb.Upload(xb.data(), xb.size() * sizeof(uint16_t));
+      dgu_f.Alloc(size_t(rows) * 2 * inter * sizeof(float));
+      dsw_f.Alloc(size_t(rows) * inter * sizeof(float));
+      dsw_b.Alloc(size_t(rows) * inter * sizeof(uint16_t));
+      kernels::draft_q4::Launch(dxf.As<float>(), rows, dcc.As<uint32_t>(), dsc.As<uint16_t>(), 2 * inter, in_dim,
+                                dgu_f.As<float>(), 2 * inter, nullptr);
+      kernels::draft_q4::LaunchSwiGLU<float>(dxf.As<float>(), rows, dci.As<uint32_t>(), dsi.As<uint16_t>(), inter,
+                                             in_dim, dsw_f.As<float>(), inter, nullptr);
+      kernels::draft_q4::LaunchSwiGLU<uint16_t>(dxb.As<uint16_t>(), rows, dci.As<uint32_t>(), dsi.As<uint16_t>(), inter,
+                                                in_dim, dsw_b.As<uint16_t>(), inter, nullptr);
+      CheckHip(hipDeviceSynchronize(), "SwiGLU sync");
+      std::vector<float> gu(size_t(rows) * 2 * inter), sf(size_t(rows) * inter);
+      std::vector<uint16_t> sb(size_t(rows) * inter);
+      CheckHip(hipMemcpy(gu.data(), dgu_f.ptr, gu.size() * sizeof(float), hipMemcpyDeviceToHost), "gu");
+      CheckHip(hipMemcpy(sf.data(), dsw_f.ptr, sf.size() * sizeof(float), hipMemcpyDeviceToHost), "sf");
+      CheckHip(hipMemcpy(sb.data(), dsw_b.ptr, sb.size() * sizeof(uint16_t), hipMemcpyDeviceToHost), "sb");
+      for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < inter; ++c) {
+          const float gx = NemoDFlashRoundBf16(gu[size_t(r) * 2 * inter + c]);
+          const float ux = NemoDFlashRoundBf16(gu[size_t(r) * 2 * inter + inter + c]);
+          const float ref = NemoDFlashRoundBf16(gx / (1.0f + std::exp(-gx)) * ux);
+          CHECK(std::fabs(sf[size_t(r) * inter + c] - ref) <= 1e-5f);
+          CHECK(sb[size_t(r) * inter + c] == NemoDFlashF32ToBf16(sf[size_t(r) * inter + c]));
+        }
+      }
+    }
+    std::puts("  [Wave16 Fused Q4BlockSwiGLU] FP32 & BF16 bit-exact across RM=1/2 (R=7,16,24) OK!");
+  }
+}
+
+void TestWave16DmtpAndQ2GraphParity() {
+  // Verify dmtp-seed (mode=1), dmtp-tree8 (mode=2, disagree dual-root & agree boost), dmtp-inject (mode=3),
+  // MarkStale/IsStale/RewindSlot, and HIP Graph replay parity on CRUCIBLE_DRAFT_HEAD=q2!
+  const auto g = MakeTestGeom(NemoDFlashTapMode::kBlockReadout, /*is_causal=*/false, /*conv_taps=*/4,
+                              /*full_nope_last=*/true, /*vocab=*/512);
+  const auto hw = MakeTestWeights(g, /*exl3=*/false, 1604u);
+  std::mt19937 rng(1605);
+  std::normal_distribution<float> nd(0.0f, 0.25f);
+  std::vector<uint16_t> emb(size_t(g.vocab) * g.hidden), head_bf16(size_t(g.vocab) * g.hidden);
+  for (uint16_t& b : emb) b = NemoDFlashF32ToBf16(nd(rng));
+  for (uint16_t& b : head_bf16) b = NemoDFlashF32ToBf16(nd(rng));
+  std::vector<uint16_t> taps(size_t(12) * g.FeatureWidth());
+  for (uint16_t& b : taps) b = NemoDFlashF32ToBf16(nd(rng));
+  DevBuf d_emb, d_head, d_t1, d_prob;
+  d_emb.Upload(emb.data(), emb.size() * sizeof(uint16_t));
+  d_head.Upload(head_bf16.data(), head_bf16.size() * sizeof(uint16_t));
+  int t1_host = 333;
+  float prob_host = 0.85f;
+  d_t1.Upload(&t1_host, sizeof(int));
+  d_prob.Upload(&prob_host, sizeof(float));
+
+  auto init_rt = [&](GpuRuntime& rt, const char* chain_env, bool tree) {
+    setenv("CRUCIBLE_DRAFT_CHAIN", chain_env, 1);
+    setenv("CRUCIBLE_DRAFT_HEAD", "q2", 1);
+    rt.Init(hw, 64, /*exact=*/false, tree, /*allocate_wide_gdp_saved=*/false);
+    rt.AllocQ2Screen(g.vocab, g.hidden);
+    rt.PackQ2ScreenChunk(d_head.As<uint16_t>(), 0, g.vocab);
+    CheckHip(hipMemcpy(rt.Ws().taps_bf16, taps.data(), taps.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "taps");
+    rt.CommitCapturedLinear(0, 0, 12, 0);
+  };
+
+  GpuRuntime rt_eager, rt_graph;
+  init_rt(rt_eager, "bits=4,graph=0,dmtp=seed,batch_mtp_min=2,ewma_arbiter=1", /*tree=*/false);
+  init_rt(rt_graph, "bits=4,graph=1,dmtp=seed,batch_mtp_min=2,ewma_arbiter=1", /*tree=*/false);
+  CHECK(rt_eager.HeadMode() == DFlashHeadMode::kFusedQ2Full && rt_eager.HasQ2Screen());
+  CHECK(rt_eager.BatchMtpMin() == (wave16::batch_mtp_gate ? 2 : 0));
+  CHECK(rt_eager.EwmaArbiterEnabled() == wave16::ewma_arbiter);
+  CHECK(rt_eager.DmtpMode() == (wave16::dmtp_seed ? 1 : 0));
+
+  // Verify MarkStale / IsStale / RewindSlot clearing stale at intact ref.end!
+  CHECK(!rt_eager.IsStale(0));
+  rt_eager.MarkStale(0);
+  CHECK(rt_eager.IsStale(0));
+  CHECK(!rt_eager.RewindSlot(0, 13));  // Past intact ref.end=12 -> fails!
+  CHECK(rt_eager.IsStale(0));
+  CHECK(rt_eager.RewindSlot(0, 12));   // At intact ref.end=12 -> clears stale!
+  CHECK(!rt_eager.IsStale(0));
+
+  // 1. dmtp-seed (mode=1): token[0] == *t1_mtp_dev, row 0 skipped, HIP Graph == eager bit-for-bit!
+  SingleStepArgs sa{};
+  sa.slot = rt_eager.MakeSlotDesc(0, 11, 12, 7, 0.0, 0, nullptr);
+  sa.slot.dmtp_mode = 1;
+  sa.slot.t1_mtp_dev = d_t1.As<int>();
+  sa.slot.t1_mtp_prob_dev = d_prob.As<float>();
+  sa.curve = {};
+  DraftLinearOut lin_e{}, lin_g{};
+  rt_eager.RunSingleFastDraft(d_emb.As<uint16_t>(), nullptr, nullptr, sa, false, &lin_e, nullptr, nullptr,
+                              d_head.As<uint16_t>());
+  sa.slot = rt_graph.MakeSlotDesc(0, 11, 12, 7, 0.0, 0, nullptr);
+  sa.slot.dmtp_mode = 1;
+  sa.slot.t1_mtp_dev = d_t1.As<int>();
+  sa.slot.t1_mtp_prob_dev = d_prob.As<float>();
+  rt_graph.RunSingleFastDraft(d_emb.As<uint16_t>(), nullptr, nullptr, sa, false, &lin_g, nullptr, nullptr,
+                              d_head.As<uint16_t>());
+  CHECK(lin_e.count == 7 && lin_e.tokens[0] == 333);
+  CHECK(std::memcmp(&lin_e, &lin_g, sizeof(lin_e)) == 0);
+
+  // 2. dmtp-tree8 (mode=2): first find DFlash top-1, then test BOTH disagree (dual-root!) and agree (boost, no dup)!
+  SingleStepArgs ta{};
+  ta.slot = rt_eager.MakeSlotDesc(0, 11, 12, 7, 0.0, 0, nullptr);
+  ta.tree.anchor = 11;
+  ta.tree.max_nodes = 7;
+  ta.tree.pos = 12;
+  dflash::TreeWindow<dflash::kBlockRows, dflash::kBlockRows - 1> base_tree{}, dis_e{}, dis_g{}, agr_e{};
+  rt_eager.RunSingleFastDraft(d_emb.As<uint16_t>(), nullptr, nullptr, ta, true, nullptr, &base_tree, nullptr,
+                              d_head.As<uint16_t>());
+  CHECK(base_tree.Valid() && base_tree.count == 8);
+  const int df_top1 = base_tree.tokens[1];
+  const int dis_tok = (df_top1 == 333) ? 334 : 333;
+  d_t1.Upload(&dis_tok, sizeof(int));
+  ta.slot.dmtp_mode = 2;
+  ta.slot.t1_mtp_dev = d_t1.As<int>();
+  ta.slot.t1_mtp_prob_dev = d_prob.As<float>();
+  ta.tree.dmtp_mode = 2;
+  ta.tree.t1_mtp_dev = d_t1.As<int>();
+  ta.tree.t1_mtp_prob_dev = d_prob.As<float>();
+  rt_eager.RunSingleFastDraft(d_emb.As<uint16_t>(), nullptr, nullptr, ta, true, nullptr, &dis_e, nullptr,
+                              d_head.As<uint16_t>());
+  ta.slot = rt_graph.MakeSlotDesc(0, 11, 12, 7, 0.0, 0, nullptr);
+  ta.slot.dmtp_mode = 2;
+  ta.slot.t1_mtp_dev = d_t1.As<int>();
+  ta.slot.t1_mtp_prob_dev = d_prob.As<float>();
+  rt_graph.RunSingleFastDraft(d_emb.As<uint16_t>(), nullptr, nullptr, ta, true, nullptr, &dis_g, nullptr,
+                              d_head.As<uint16_t>());
+  CHECK(dis_e.Valid() && dis_e.count == 8 && dis_e.fork.Branched());
+  CHECK(std::memcmp(&dis_e, &dis_g, sizeof(dis_e)) == 0);
+  bool has_mtp_root = false, has_df_root = false;
+  for (int i = 1; i < dis_e.count; ++i) {
+    if (dis_e.fork.parent[size_t(i)] == 0 && dis_e.tokens[size_t(i)] == dis_tok) has_mtp_root = true;
+    if (dis_e.fork.parent[size_t(i)] == 0 && dis_e.tokens[size_t(i)] == df_top1) has_df_root = true;
+  }
+  CHECK(has_mtp_root && has_df_root);
+
+  // Agree case: t1_mtp == df_top1 -> no duplicate root child!
+  d_t1.Upload(&df_top1, sizeof(int));
+  ta.slot = rt_eager.MakeSlotDesc(0, 11, 12, 7, 0.0, 0, nullptr);
+  ta.slot.dmtp_mode = 2;
+  ta.slot.t1_mtp_dev = d_t1.As<int>();
+  ta.slot.t1_mtp_prob_dev = d_prob.As<float>();
+  rt_eager.RunSingleFastDraft(d_emb.As<uint16_t>(), nullptr, nullptr, ta, true, nullptr, &agr_e, nullptr,
+                              d_head.As<uint16_t>());
+  CHECK(agr_e.Valid() && agr_e.count == 8);
+  int df_root_cnt = 0;
+  for (int i = 1; i < agr_e.count; ++i)
+    if (agr_e.fork.parent[size_t(i)] == 0 && agr_e.tokens[size_t(i)] == df_top1) ++df_root_cnt;
+  CHECK(df_root_cnt == 1);
+
+  // 3. dmtp-inject (mode=3): row 1 embedding substituted with *t1_mtp_dev + HIP Graph == eager!
+  d_t1.Upload(&dis_tok, sizeof(int));
+  sa.slot = rt_eager.MakeSlotDesc(0, 11, 12, 7, 0.0, 0, nullptr);
+  sa.slot.dmtp_mode = 3;
+  sa.slot.t1_mtp_dev = d_t1.As<int>();
+  sa.slot.t1_mtp_prob_dev = d_prob.As<float>();
+  DraftLinearOut inj_e{}, inj_g{};
+  rt_eager.RunSingleFastDraft(d_emb.As<uint16_t>(), nullptr, nullptr, sa, false, &inj_e, nullptr, nullptr,
+                              d_head.As<uint16_t>());
+  sa.slot = rt_graph.MakeSlotDesc(0, 11, 12, 7, 0.0, 0, nullptr);
+  sa.slot.dmtp_mode = 3;
+  sa.slot.t1_mtp_dev = d_t1.As<int>();
+  sa.slot.t1_mtp_prob_dev = d_prob.As<float>();
+  rt_graph.RunSingleFastDraft(d_emb.As<uint16_t>(), nullptr, nullptr, sa, false, &inj_g, nullptr, nullptr,
+                              d_head.As<uint16_t>());
+  CHECK(inj_e.count == 7 && inj_e.tokens[0] == dis_tok);
+  CHECK(std::memcmp(&inj_e, &inj_g, sizeof(inj_e)) == 0);
+  std::puts("  [Wave16 dmtp-seed / dmtp-tree8 / dmtp-inject + Q2 HIP Graph] 100% bit-exact OK!");
+}
+
 }  // namespace
 
 int main() {
@@ -1010,10 +1498,85 @@ int main() {
   RunParityCase("EXL3-8bpw-exact-GEMV", g_exl3, true, true, nullptr, 0.07f);
   RunParityCase("EXL3-8bpw-WMMA", g_exl3, true, false, nullptr, 0.08f);
   TestQ4Blocks();
+  TestFullVocabMerge();
   TestFusedQ4ScreenTopK();
   TestBatchedC4AndHipGraphAndAdaptive();
   TestWideGdpTree16();
   TestFastModeBranchedM8();
+
+  TestWave16Q2ScreenAndRescore();
+  TestWave16L4SwiGLUAnd40CuSplitK();
+  TestWave16DmtpAndQ2GraphParity();
+
+  // Wave 15: Split-K BlockAttn (ctx=300 >= 256) vs exact single-split, PendingTapRing staging/rewind/flush,
+  // and calibrated gfx1151 native Strands AdaptiveVerifyCurve (M=8 -> M=9 cliff).
+  {
+    const auto c_nat = ResolveAdaptiveCurve(/*route_k=*/10, /*exact=*/false, 3.4f, /*native=*/true);
+    CHECK(c_nat.enabled);
+    if constexpr (wave16::ewma_arbiter) {
+      CHECK(c_nat.verify_ms[9] - c_nat.verify_ms[8] >= 8.0f);
+      CHECK(c_nat.verify_ms[1] > 20.0f && c_nat.verify_ms[8] < 38.0f);
+    }
+    const auto c_exact = ResolveAdaptiveCurve(/*route_k=*/10, /*exact=*/true, 3.4f, /*native=*/true);
+    CHECK(!c_exact.enabled);
+
+    // Verify Split-K BlockAttn matches exact single-split at ctx_rows=300 (above the 256-row split threshold)
+    // AND PendingTapRing StagePendingLinear/StagePendingPath/RewindSlot/FlushPending matches direct CommitCapturedLinear!
+    auto g_long = MakeTestGeom(NemoDFlashTapMode::kBlockReadout, /*is_causal=*/false, /*conv_taps=*/4,
+                               /*full_nope_last=*/true, /*vocab=*/512);
+    g_long.sliding_window = 512;
+    g_long.global_window = 512;
+    const NemoDFlashHostWeights hw = MakeTestWeights(g_long, /*exl3=*/false, 777u);
+    setenv("CRUCIBLE_DRAFT_CHAIN", "bits=16,graph=0,hybrid=1", 1);
+    setenv("CRUCIBLE_DRAFT_HEAD", "full", 1);
+
+    GpuRuntime rt_fast, rt_ref;
+    rt_fast.Init(hw, 512, /*exact=*/false, /*tree=*/false, /*allocate_wide_gdp_saved=*/false);
+    rt_ref.Init(hw, 512, /*exact=*/true, /*tree=*/false, /*allocate_wide_gdp_saved=*/false);
+    CHECK(rt_fast.HybridEnabled() == wave15::think_mtp);
+    CHECK(!rt_ref.HybridEnabled());
+
+    std::mt19937 rng(991);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    constexpr int kCtx = 300;
+    std::vector<float> feats(size_t(kCtx) * size_t(g_long.FeatureWidth()));
+    for (float& f : feats) f = NemoDFlashRoundBf16(nd(rng));
+    std::vector<uint16_t> taps_bf16(feats.size());
+    for (size_t i = 0; i < feats.size(); ++i) taps_bf16[i] = NemoDFlashF32ToBf16(feats[i]);
+    CheckHip(hipMemcpy(rt_fast.Ws().taps_bf16, taps_bf16.data(), taps_bf16.size() * sizeof(uint16_t),
+                       hipMemcpyHostToDevice), "stage taps fast");
+    CheckHip(hipMemcpy(rt_ref.Ws().taps_bf16, taps_bf16.data(), taps_bf16.size() * sizeof(uint16_t),
+                       hipMemcpyHostToDevice), "stage taps ref");
+
+    // Stage 280 rows + 24 extra rows, then rewind 4 rows -> exact 300 rows via PendingTapRing!
+    rt_fast.StagePendingLinear(0, 0, 120, 0);
+    rt_fast.StagePendingLinear(0, 120, 160, 120);  // Triggers auto-flush at >= 256!
+    const int8_t p4[4] = {0, 1, 2, 3};
+    for (int off = 280; off < 300; off += 4) rt_fast.StagePendingPath(0, off, p4, 4, off);
+    rt_fast.StagePendingLinear(0, 296, 4, 300);  // Extra 4 tentative rows to rewind
+    CHECK(rt_fast.RewindSlot(0, kCtx));
+    rt_fast.FlushPending(0);
+    rt_ref.CommitCapturedLinear(0, 0, kCtx, 0);
+    CheckHip(hipDeviceSynchronize(), "commit split-k sync");
+
+    std::vector<uint16_t> emb_table(size_t(g_long.vocab) * size_t(g_long.hidden));
+    for (uint16_t& b : emb_table) b = NemoDFlashF32ToBf16(nd(rng));
+    DevBuf d_emb;
+    d_emb.Upload(emb_table.data(), emb_table.size() * sizeof(uint16_t));
+
+    LaunchDraftBlock(rt_fast.Weights(), rt_fast.Slot(0), d_emb.As<uint16_t>(), 17, kCtx, rt_fast.Ws(), false, nullptr);
+    LaunchDraftBlock(rt_ref.Weights(), rt_ref.Slot(0), d_emb.As<uint16_t>(), 17, kCtx, rt_ref.Ws(), true, nullptr);
+    CheckHip(hipDeviceSynchronize(), "draft split-k sync");
+
+    const size_t n_out = size_t(g_long.Proposals()) * size_t(g_long.hidden);
+    std::vector<float> out_fast(n_out), out_ref(n_out);
+    CheckHip(hipMemcpy(out_fast.data(), rt_fast.Ws().draft_out, n_out * sizeof(float), hipMemcpyDeviceToHost), "fast");
+    CheckHip(hipMemcpy(out_ref.data(), rt_ref.Ws().draft_out, n_out * sizeof(float), hipMemcpyDeviceToHost), "ref");
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < n_out; ++i) max_diff = std::max(max_diff, std::fabs(out_fast[i] - out_ref[i]));
+    CHECK(max_diff < 0.08f);
+    std::printf("  [Wave15 SplitK-Attn ctx=%d + PendingTapRing + Rewind] max_diff=%.5f OK!\n", kCtx, max_diff);
+  }
 
   std::puts("nemochonk_dflash2_gpu: PASS");
   return 0;

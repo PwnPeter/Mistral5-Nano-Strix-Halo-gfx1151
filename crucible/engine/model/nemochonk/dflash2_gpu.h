@@ -6,6 +6,8 @@
 
 #include "dflash2_pack.h"
 #include "kernels/gdp.h"
+#include "kernels/huffman.h"
+#include "kernels/wave7.h"
 #include "model.h"
 #include "tree.h"
 #include "../../switches.h"
@@ -32,6 +34,8 @@ inline constexpr int kWideGdpRows = dflash::kBlockRows;  // 16
 inline constexpr int kPrefixTopKChunks = 160;            // 4 WGs/CU across 40 CUs (zero tail imbalance!)
 inline constexpr int kTailTopKChunks = 40;               // 1 WG/CU across 40 CUs
 inline constexpr int kMaxTopKChunks = kPrefixTopKChunks + kTailTopKChunks;
+inline constexpr int kAttnSplits = 5;                    // Split-K context partitions (240/120 WGs = exact 6x/3x 40 CUs!)
+inline constexpr int kPendingTapCap = 64;                // Deferred BF16 tap ring capacity per slot (~1.9 MiB, matches commit_chunk)
 inline constexpr size_t kWideGdpWindowFloats =
     size_t(kWideGdpRows) * size_t(kernels::kGdpMatrix) + size_t(kWideGdpRows + 2) * size_t(kernels::kGdpChannels);
 inline constexpr size_t kWideGdpSavedBytes = size_t(kGdp) * kWideGdpWindowFloats * sizeof(float);
@@ -51,6 +55,17 @@ enum class DFlashHeadMode : uint8_t {
   kFusedQ4Band64Only = 3,  // 64K prefix only (no tail-prior)
   kFusedQ4Band32Only = 4,  // 32K prefix only (no tail-prior)
   kQ8Readout = 5,          // Full target Q8/Q6 Readout + TopK32
+  kFusedQ2Full = 6,        // Wave 16: 2-bit Lloyd-Max 262K Q2 Screen (226 MB) + 32-row exact native BF16 rescore!
+};
+
+struct NativeHeadRef {
+  const uint32_t* words = nullptr;
+  const kernels::huffman::Row* index = nullptr;
+  const uint32_t* table = nullptr;
+  unsigned word_count = 0;
+  unsigned rows = 0;
+  unsigned escape_bits = 0;
+  bool Valid() const noexcept { return words != nullptr && index != nullptr && table != nullptr && rows > 0; }
 };
 
 struct GpuLinearRef {
@@ -80,7 +95,8 @@ struct GpuLayerRef {
   GpuLinearRef v_proj{};
   GpuLinearRef o_proj{};
   bool fused_gate_up = false;
-  GpuLinearRef gate_up_proj{};  // [2*I, hidden] when fused_gate_up
+  bool gate_up_interleaved = false;
+  GpuLinearRef gate_up_proj{};  // [2*I, hidden] (interleaved [gate32, up32] blocks when gate_up_interleaved)
   GpuLinearRef gate_proj{};     // Unfused (EXL3)
   GpuLinearRef up_proj{};
   GpuLinearRef down_proj{};
@@ -122,13 +138,15 @@ struct BatchSlotDesc {
   int anchor_token = 0;
   int pos = 0;
   int max_d = 0;
-  int pad = 0;
+  int dmtp_mode = 0;  // 0=off, 1=seed, 2=tree, 3=inject
   double temperature = 0.0;
   uint64_t seed = 0;
   int ctx_rows[kDFlashMaxLayers] = {};
   const uint16_t* k_ring[kDFlashMaxLayers] = {};
   const uint16_t* v_ring[kDFlashMaxLayers] = {};
   const float* prior = nullptr;
+  const int* t1_mtp_dev = nullptr;
+  const float* t1_mtp_prob_dev = nullptr;
 };
 
 struct DraftLinearOut {
@@ -146,6 +164,9 @@ struct GpuTreePlanParams {
   uint64_t seed = 0;
   int pos = 0;
   bool couple_noise = true;
+  int dmtp_mode = 0;
+  const int* t1_mtp_dev = nullptr;
+  const float* t1_mtp_prob_dev = nullptr;
   AdaptiveVerifyCurve curve{};
 };
 
@@ -175,8 +196,12 @@ struct GpuWorkspaceRef {
   float* mlp_conv_proj = nullptr;     // [max_draft_rows, max_conv_proj]
   float* qkv = nullptr;               // [max_draft_rows, max_q_dim + 2 * max_kv_dim]
   float* att = nullptr;               // [max_draft_rows, max_q_dim]
+  float* attn_partial_out = nullptr;  // [max_draft_rows, q_heads, kAttnSplits, head_dim]
+  float* attn_partial_ml = nullptr;   // [max_draft_rows, q_heads, kAttnSplits, 2]
   float* gate_up = nullptr;           // [max_draft_rows, 2 * max_intermediate]
   float* gate = nullptr;              // [max_draft_rows, max_intermediate]
+  float* q4_split_buf = nullptr;      // [kMaxSplitK, 16, max(D, NC)] L2-resident 40-CU exact-wave scratch
+  size_t q4_split_buf_elems = 0;
 
   // EXL3 input transform scratch: [max(commit_chunk, max_draft_rows), max_in_dim] F16
   uint16_t* exl3_xh = nullptr;
@@ -203,6 +228,17 @@ void LaunchPackG64Tiled(const uint16_t* src_bf16, uint8_t* dst_codes, uint16_t* 
                         bool four_bit, int* bad_flag, void* stream);
 
 void LaunchPackBf16Tiled(const uint16_t* src_bf16, uint16_t* dst_tiled, int out_dim, int in_dim, void* stream);
+
+void LaunchPackQ2G64FromBf16(const uint16_t* src_bf16, int row_offset, int num_rows, int width, uint32_t* dst_codes,
+                             uint16_t* dst_scales, void* stream);
+
+void LaunchPackQ2G64FromQ4(const uint8_t* q4_codes, const uint16_t* q4_scales, int vocab, int width,
+                           uint32_t* dst_codes, uint16_t* dst_scales, void* stream);
+
+void LaunchFusedQ2ScreenTopK(const uint32_t* q2_codes, const uint16_t* q2_scales, int vocab, int width,
+                             const float* x_fp32, const uint16_t* x_bf16, int rows, int top_k, float output_multiplier,
+                             float softcap, const NativeHeadRef* native_head, const uint16_t* bf16_head, int* tmp_ids,
+                             float* tmp_vals, int* cand_ids, float* unary, void* stream);
 
 void LaunchLinear(const GpuLinearRef& lin, const float* x, int rows, float* out, int out_stride,
                   uint16_t* exl3_xh, size_t exl3_xh_elems, bool force_exact, void* stream);
@@ -235,23 +271,25 @@ void LaunchDraftBlock(const GpuWeightsRef& w, const GpuKvSlotRef& slot, const ui
                       int anchor_token, int pos, const GpuWorkspaceRef& ws, bool force_exact, void* stream);
 
 // Batched multi-slot DraftBlock (num_slots in 1..8; also used by C=1 HIP Graph with descs_dev = &step_args->slot!).
+// active_q_rows in (0, block_size) activates Wave 16 L4 16->8 truncation while preserving full 16-row self-KV.
 void LaunchDraftBlockBatch(const GpuWeightsRef& w, const BatchSlotDesc* descs_dev, int num_slots,
                            const uint16_t* target_embedding, const GpuWorkspaceRef& ws, bool force_exact,
-                           void* stream);
+                           void* stream, int active_q_rows = 0);
 
 void LaunchTopK32(const float* logits, int rows, int vocab, int k, int* tmp_ids, float* tmp_vals, int* cand_ids,
                   float* unary, void* stream);
 
 void LaunchLinearWalk(const GpuWeightsRef& w, const float* hproj, const int* cand_ids, const float* unary,
                       int proposals, int anchor, double temperature, uint64_t seed, int pos,
-                      const AdaptiveVerifyCurve& curve, DraftLinearOut* out_dev, void* stream);
+                      const AdaptiveVerifyCurve& curve, DraftLinearOut* out_dev, void* stream, int dmtp_mode = 0,
+                      const int* t1_mtp_dev = nullptr, const float* t1_mtp_prob_dev = nullptr, int row_offset = 0);
 
 void LaunchLinearWalkBatch(const GpuWeightsRef& w, const float* hproj, const int* cand_ids, const float* unary,
                            const BatchSlotDesc* descs_dev, int num_slots, const AdaptiveVerifyCurve& curve,
                            DraftLinearOut* out_dev, void* stream);
 
 void LaunchLinearWalkStep(const GpuWeightsRef& w, const float* hproj, const int* cand_ids, const float* unary,
-                          const SingleStepArgs* args_dev, DraftLinearOut* out_dev, void* stream);
+                          const SingleStepArgs* args_dev, DraftLinearOut* out_dev, void* stream, int row_offset = 0);
 
 void LaunchPlanTree(const GpuWeightsRef& w, const float* hproj, const int* cand_ids, const float* unary,
                     const GpuTreePlanParams& params, void* out_tree_window_dev, void* stream);
@@ -345,9 +383,14 @@ struct OwnedGpuLayer {
 struct OwnedGpuSlot {
   DevBuf k_arena;
   DevBuf v_arena;
+  DevBuf pending_taps;  // [kPendingTapCap, feature_width] BF16 when hybrid arbiter is enabled
+  int pending_pos0 = 0;
+  int pending_count = 0;
+  bool stale = false;   // Set when C>=2 native DecodeBatch advances slot without DFlash taps
+  DFlashHybridArbiter arbiter{};
   GpuKvSlotRef ref{};
 
-  void Init(const NemoDFlashGeometry& g) {
+  void Init(const NemoDFlashGeometry& g, bool alloc_pending = false) {
     size_t total_elems = 0;
     std::array<size_t, kDFlashMaxLayers> offs = {};
     for (int l = 0; l < g.layers; ++l) {
@@ -356,19 +399,24 @@ struct OwnedGpuSlot {
     }
     k_arena.Alloc(total_elems * sizeof(uint16_t));
     v_arena.Alloc(total_elems * sizeof(uint16_t));
+    if (alloc_pending) {
+      pending_taps.Alloc(size_t(kPendingTapCap) * size_t(g.FeatureWidth()) * sizeof(uint16_t));
+    }
     for (int l = 0; l < g.layers; ++l) {
       ref.k_ring[size_t(l)] = k_arena.As<uint16_t>() + offs[size_t(l)];
       ref.v_ring[size_t(l)] = v_arena.As<uint16_t>() + offs[size_t(l)];
     }
-    ref.layer_valid.fill(0);
-    ref.end = 0;
-    ref.valid = 0;
+    Reset();
   }
 
   void Reset() noexcept {
     ref.layer_valid.fill(0);
     ref.end = 0;
     ref.valid = 0;
+    pending_pos0 = 0;
+    pending_count = 0;
+    stale = false;
+    arbiter.Reset();
   }
 };
 
@@ -405,9 +453,12 @@ inline LinearStorage ResolveDFlashBitsMode(bool exact) {
 
 inline DFlashHeadMode ResolveDFlashHeadMode() {
   const char* env = crucible::SwitchText("CRUCIBLE_DRAFT_HEAD");
-  if (!env || !env[0] || std::strcmp(env, "band64") == 0) {
-    return DFlashHeadMode::kFusedQ4Band64;
+  if (!env || !env[0]) {
+    if (wave16::q2_screen) return DFlashHeadMode::kFusedQ2Full;
+    return wave15::full_screen ? DFlashHeadMode::kFusedQ4Full : DFlashHeadMode::kFusedQ4Band64;
   }
+  if (std::strcmp(env, "q2") == 0 || std::strcmp(env, "q2_full") == 0) return DFlashHeadMode::kFusedQ2Full;
+  if (std::strcmp(env, "band64") == 0) return DFlashHeadMode::kFusedQ4Band64;
   if (std::strcmp(env, "q4") == 0 || std::strcmp(env, "full") == 0 || std::strcmp(env, "screen") == 0) {
     return DFlashHeadMode::kFusedQ4Full;
   }
@@ -416,8 +467,40 @@ inline DFlashHeadMode ResolveDFlashHeadMode() {
   if (std::strcmp(env, "band32_only") == 0) return DFlashHeadMode::kFusedQ4Band32Only;
   if (std::strcmp(env, "q8") == 0 || std::strcmp(env, "readout") == 0) return DFlashHeadMode::kQ8Readout;
   throw std::invalid_argument(
-      std::string("nemochonk dflash2: CRUCIBLE_DRAFT_HEAD must be full, q4, band64, band32, band64_only, band32_only, or q8, got ") +
+      std::string("nemochonk dflash2: CRUCIBLE_DRAFT_HEAD must be q2, full, q4, band64, band32, band64_only, band32_only, or q8, got ") +
       env);
+}
+
+inline int ResolveDFlashDmtpMode(bool exact, bool tree) {
+  if (exact || !wave16::dmtp_seed) return 0;
+  std::string val;
+  if (!ParseDraftChainOption(crucible::SwitchText("CRUCIBLE_DRAFT_CHAIN"), "dmtp", val) || val.empty() || val == "auto") {
+    return tree ? 2 : 1;
+  }
+  if (val == "0" || val == "off" || val == "false") return 0;
+  if (val == "1" || val == "seed") return 1;
+  if (val == "2" || val == "tree") return 2;
+  if (val == "3" || val == "inject") return 3;
+  throw std::invalid_argument("nemochonk dflash2: CRUCIBLE_DRAFT_CHAIN dmtp must be off|seed|tree|inject, got " + val);
+}
+
+inline int ResolveDFlashBatchMtpMin(bool exact) {
+  if (exact || !wave16::batch_mtp_gate) return 0;
+  std::string val;
+  if (!ParseDraftChainOption(crucible::SwitchText("CRUCIBLE_DRAFT_CHAIN"), "batch_mtp_min", val) || val.empty()) return 2;
+  if (val == "0" || val == "off" || val == "false") return 0;
+  const int n = std::atoi(val.c_str());
+  if (n < 2 || n > kMaxSlots) throw std::invalid_argument("nemochonk dflash2: batch_mtp_min must be 0 or 2..8, got " + val);
+  return n;
+}
+
+inline bool ResolveDFlashEwmaArbiter(bool exact) {
+  if (exact || !wave16::ewma_arbiter) return false;
+  std::string val;
+  if (!ParseDraftChainOption(crucible::SwitchText("CRUCIBLE_DRAFT_CHAIN"), "ewma_arbiter", val) || val.empty()) return true;
+  if (val == "1" || val == "on" || val == "true") return true;
+  if (val == "0" || val == "off" || val == "false") return false;
+  throw std::invalid_argument("nemochonk dflash2: ewma_arbiter must be 0 or 1, got " + val);
 }
 
 inline bool ResolveDFlashGraphEnabled(bool exact, DFlashHeadMode head_mode) {
@@ -427,6 +510,15 @@ inline bool ResolveDFlashGraphEnabled(bool exact, DFlashHeadMode head_mode) {
   if (val == "1" || val == "on" || val == "true") return true;
   if (val == "0" || val == "off" || val == "false") return false;
   throw std::invalid_argument("nemochonk dflash2: CRUCIBLE_DRAFT_CHAIN graph must be 0 or 1, got " + val);
+}
+
+inline bool ResolveDFlashHybridEnabled(bool exact) {
+  if (exact || !wave15::think_mtp) return false;
+  std::string val;
+  if (!ParseDraftChainOption(crucible::SwitchText("CRUCIBLE_DRAFT_CHAIN"), "hybrid", val) || val.empty()) return true;
+  if (val == "1" || val == "on" || val == "true") return true;
+  if (val == "0" || val == "off" || val == "false") return false;
+  throw std::invalid_argument("nemochonk dflash2: CRUCIBLE_DRAFT_CHAIN hybrid must be 0 or 1, got " + val);
 }
 
 inline AdaptiveVerifyCurve ResolveAdaptiveCurve(int route_k, bool exact, float est_draft_ms = 4.4f, bool native = false) {
@@ -455,9 +547,18 @@ inline AdaptiveVerifyCurve ResolveAdaptiveCurve(int route_k, bool exact, float e
       49.43f, 51.47f, 53.30f, 55.07f, 56.85f, 58.63f, 60.41f, 62.20f};
   const float* src = prime ? kVerifyK14 : kVerifyK10;
   for (int m = 1; m <= 16; ++m) c.verify_ms[m] = src[m];
-  // ponytail: an estimate from the bytes that a pass over the native weights reads. The option curve= takes measured values.
-  if (native)
-    for (int m = 1; m <= 16; ++m) c.verify_ms[m] = 23.3f + 1.5f * float(m - 1) + (m > 8 ? 2.0f : 0.0f);
+  // Wave 15: calibrated gfx1151 native Strands verify curve capturing exact DecodeWidth<1..6,8,10..16>
+  // tiers and the M=9 wide-verify cliff (gdp_mapped_verify + AttendIndexed -> WideGdpScan + Scores).
+  if (native) {
+    if constexpr (wave16::ewma_arbiter) {
+      static constexpr float kVerifyNative[17] = {
+          0.0f,  22.80f, 24.40f, 26.00f, 27.60f, 29.30f, 30.90f, 33.80f, 35.20f,
+          44.80f, 46.50f, 48.20f, 50.00f, 51.80f, 53.60f, 55.40f, 57.20f};
+      for (int m = 1; m <= 16; ++m) c.verify_ms[m] = kVerifyNative[m];
+    } else {
+      for (int m = 1; m <= 16; ++m) c.verify_ms[m] = 23.3f + 1.5f * float(m - 1) + (m > 8 ? 2.0f : 0.0f);
+    }
+  }
   if (ParseDraftChainOption(raw, "tscale", val) && !val.empty()) {
     c.temp_scale = std::max(0.05f, std::strtof(val.c_str(), nullptr));
   }
@@ -497,6 +598,10 @@ class GpuRuntime {
     tree_ = tree;
     head_mode_ = ResolveDFlashHeadMode();
     graph_enabled_ = ResolveDFlashGraphEnabled(exact, head_mode_);
+    hybrid_enabled_ = ResolveDFlashHybridEnabled(exact);
+    dmtp_mode_ = ResolveDFlashDmtpMode(exact, tree);
+    batch_mtp_min_ = ResolveDFlashBatchMtpMin(exact);
+    ewma_arbiter_ = ResolveDFlashEwmaArbiter(exact);
     const LinearStorage dense_mode = ResolveDFlashBitsMode(exact);
 
     pack_bad_.Alloc(sizeof(int));
@@ -651,14 +756,27 @@ class GpuRuntime {
       upload_linear(dst.o_proj, src.o_proj, true);
       lr.o_proj = dst.o_proj.ref;
 
-      // Fuse [Gate, Up] at load time for all dense/G64 checkpoints (2 -> 1 launch/layer!).
+      // Fuse [Gate, Up] at load time; interleave 32-ch [gate32, up32] blocks for Wave 16 Q4BlockSwiGLUKernel!
       if (!src.gate_proj.IsExl3() && !src.up_proj.IsExl3() && (geom_.intermediate % 16) == 0) {
+        const bool interleave = wave16::fused_swiglu && !exact && dense_mode == LinearStorage::kQ4G64 &&
+                                (geom_.intermediate % 32) == 0;
         std::vector<float> cat;
         cat.reserve(src.gate_proj.dense.size() + src.up_proj.dense.size());
-        cat.insert(cat.end(), src.gate_proj.dense.begin(), src.gate_proj.dense.end());
-        cat.insert(cat.end(), src.up_proj.dense.begin(), src.up_proj.dense.end());
+        if (interleave) {
+          const size_t row_elems = size_t(geom_.hidden);
+          for (int b = 0; b < geom_.intermediate; b += 32) {
+            const auto g0 = src.gate_proj.dense.begin() + ptrdiff_t(size_t(b) * row_elems);
+            const auto u0 = src.up_proj.dense.begin() + ptrdiff_t(size_t(b) * row_elems);
+            cat.insert(cat.end(), g0, g0 + ptrdiff_t(32u * row_elems));
+            cat.insert(cat.end(), u0, u0 + ptrdiff_t(32u * row_elems));
+          }
+        } else {
+          cat.insert(cat.end(), src.gate_proj.dense.begin(), src.gate_proj.dense.end());
+          cat.insert(cat.end(), src.up_proj.dense.begin(), src.up_proj.dense.end());
+        }
         upload_dense_raw(dst.gate_up_proj, geom_.hidden, 2 * geom_.intermediate, cat, true);
         lr.fused_gate_up = true;
+        lr.gate_up_interleaved = interleave;
         lr.gate_up_proj = dst.gate_up_proj.ref;
       } else {
         upload_linear(dst.gate_proj, src.gate_proj, true);
@@ -698,8 +816,15 @@ class GpuRuntime {
     mlp_conv_proj_.Alloc(size_t(max_draft_rows) * size_t(NC) * sizeof(float));
     qkv_.Alloc(size_t(max_draft_rows) * size_t(Q + 2 * KV) * sizeof(float));
     att_.Alloc(size_t(max_draft_rows) * size_t(Q) * sizeof(float));
+    if constexpr (wave16::cu40_waves || wave16::bf16_draft_act) {
+      attn_partial_out_.Alloc(size_t(max_draft_rows) * size_t(geom_.q_heads) * size_t(kAttnSplits) *
+                              size_t(geom_.head_dim) * sizeof(float));
+      attn_partial_ml_.Alloc(size_t(max_draft_rows) * size_t(geom_.q_heads) * size_t(kAttnSplits) * 2u * sizeof(float));
+    }
     gate_up_.Alloc(size_t(max_draft_rows) * size_t(2 * I) * sizeof(float));
     gate_.Alloc(size_t(max_draft_rows) * size_t(I) * sizeof(float));
+    const size_t split_elems = size_t(5) * size_t(B) * size_t(std::max(D, NC));
+    q4_split_buf_.Alloc(split_elems * sizeof(float));
 
     const int max_in = std::max({FW, D, Q, I});
     const size_t xh_elems = size_t(std::max(commit_chunk, max_draft_rows)) * size_t(max_in);
@@ -734,8 +859,12 @@ class GpuRuntime {
     ws_.mlp_conv_proj = mlp_conv_proj_.As<float>();
     ws_.qkv = qkv_.As<float>();
     ws_.att = att_.As<float>();
+    ws_.attn_partial_out = attn_partial_out_.As<float>();
+    ws_.attn_partial_ml = attn_partial_ml_.As<float>();
     ws_.gate_up = gate_up_.As<float>();
     ws_.gate = gate_.As<float>();
+    ws_.q4_split_buf = q4_split_buf_.As<float>();
+    ws_.q4_split_buf_elems = split_elems;
     ws_.exl3_xh = exl3_xh_.As<uint16_t>();
     ws_.exl3_xh_elems = xh_elems;
     ws_.logits = logits_.As<float>();
@@ -763,8 +892,130 @@ class GpuRuntime {
     if (slot < 0 || slot >= kMaxSlots) throw std::out_of_range("nemochonk dflash2: slot index out of range");
     if (!slots_[size_t(slot)]) {
       slots_[size_t(slot)] = std::make_unique<OwnedGpuSlot>();
-      slots_[size_t(slot)]->Init(geom_);
+      slots_[size_t(slot)]->Init(geom_, hybrid_enabled_);
     }
+  }
+
+  DFlashHybridArbiter& Arbiter(int slot) {
+    EnsureSlot(slot);
+    return slots_[size_t(slot)]->arbiter;
+  }
+
+  bool HybridEnabled() const noexcept { return hybrid_enabled_; }
+  int DmtpMode() const noexcept { return dmtp_mode_; }
+  int BatchMtpMin() const noexcept { return batch_mtp_min_; }
+  bool EwmaArbiterEnabled() const noexcept { return ewma_arbiter_; }
+
+  void MarkStale(int slot) noexcept {
+    if (slot < 0 || slot >= kMaxSlots || !slots_[size_t(slot)]) return;
+    slots_[size_t(slot)]->pending_count = 0;
+    slots_[size_t(slot)]->pending_pos0 = 0;
+    slots_[size_t(slot)]->stale = true;
+  }
+
+  bool IsStale(int slot) const noexcept {
+    return slot >= 0 && slot < kMaxSlots && slots_[size_t(slot)] && slots_[size_t(slot)]->stale;
+  }
+
+  void AllocQ2Screen(int vocab, int width) {
+    if (vocab <= 0 || width <= 0 || (width % 128) != 0) {
+      throw std::invalid_argument("nemochonk dflash2: Q2 screen requires width % 128 == 0");
+    }
+    const size_t v_pad = size_t((vocab + 127) & ~127);
+    q2_codes_.Alloc(v_pad * size_t(width >> 2));
+    q2_scales_.Alloc(v_pad * size_t(width >> 6) * sizeof(uint16_t));
+    q2_codes_.Zero();
+    q2_scales_.Zero();
+    q2_vocab_ = vocab;
+    q2_width_ = width;
+  }
+
+  void PackQ2ScreenChunk(const uint16_t* src_bf16, int row_offset, int num_rows) {
+    if (num_rows <= 0 || !q2_codes_.ptr) return;
+    LaunchPackQ2G64FromBf16(src_bf16, row_offset, num_rows, q2_width_, q2_codes_.As<uint32_t>(),
+                            q2_scales_.As<uint16_t>(), nullptr);
+  }
+
+  void BuildQ2ScreenFromQ4(const uint8_t* q4_codes, const uint16_t* q4_scales, int vocab, int width) {
+    AllocQ2Screen(vocab, width);
+    LaunchPackQ2G64FromQ4(q4_codes, q4_scales, vocab, width, q2_codes_.As<uint32_t>(), q2_scales_.As<uint16_t>(),
+                          nullptr);
+  }
+
+  bool HasQ2Screen() const noexcept { return q2_codes_.ptr != nullptr && q2_scales_.ptr != nullptr; }
+  const uint32_t* Q2Codes() const noexcept { return q2_codes_.As<uint32_t>(); }
+  const uint16_t* Q2Scales() const noexcept { return q2_scales_.As<uint16_t>(); }
+
+  void FlushPending(int slot) {
+    if (slot < 0 || slot >= kMaxSlots || !slots_[size_t(slot)]) return;
+    auto& s = *slots_[size_t(slot)];
+    if (s.pending_count <= 0) return;
+    const int count = s.pending_count;
+    const int pos0 = s.pending_pos0;
+    s.pending_count = 0;
+    s.pending_pos0 = 0;
+    const int max_w = geom_.MaxLayerWindow();
+    const int skip = count > max_w ? (count - max_w) : 0;
+    LaunchCommitContext(wref_, s.pending_taps.As<uint16_t>(), skip, count - skip, pos0 + skip, s.ref, ws_, exact_,
+                        nullptr);
+  }
+
+  void StagePendingLinear(int slot, int first_row, int count, int pos0) {
+    if (count <= 0) return;
+    EnsureSlot(slot);
+    auto& s = *slots_[size_t(slot)];
+    if (!s.pending_taps.ptr || count > kPendingTapCap) {
+      FlushPending(slot);
+      CommitCapturedLinear(slot, first_row, count, pos0);
+      return;
+    }
+    if (s.pending_count > 0 && (s.pending_pos0 + s.pending_count != pos0 || s.pending_count + count > kPendingTapCap)) {
+      FlushPending(slot);
+    }
+    if (s.pending_count == 0) s.pending_pos0 = pos0;
+    const size_t row_bytes = size_t(geom_.FeatureWidth()) * sizeof(uint16_t);
+    CheckHip(hipMemcpyAsync(s.pending_taps.As<uint16_t>() + size_t(s.pending_count) * size_t(geom_.FeatureWidth()),
+                            ws_.taps_bf16 + size_t(first_row) * size_t(geom_.FeatureWidth()),
+                            size_t(count) * row_bytes, hipMemcpyDeviceToDevice, nullptr),
+             "StagePendingLinear D2D");
+    s.pending_count += count;
+    if (!wave15::defer_taps || s.pending_count >= kPendingTapCap) FlushPending(slot);
+  }
+
+  void StagePendingPath(int slot, int src_row_offset, const int8_t* path, int count, int pos0) {
+    if (count <= 0) return;
+    bool contiguous = true;
+    for (int i = 0; i < count; ++i) {
+      if (path[i] != i) {
+        contiguous = false;
+        break;
+      }
+    }
+    if (contiguous) {
+      StagePendingLinear(slot, src_row_offset, count, pos0);
+      return;
+    }
+    EnsureSlot(slot);
+    auto& s = *slots_[size_t(slot)];
+    if (!s.pending_taps.ptr || count > kPendingTapCap) {
+      FlushPending(slot);
+      CommitCapturedPath(slot, src_row_offset, path, count, pos0);
+      return;
+    }
+    if (s.pending_count > 0 && (s.pending_pos0 + s.pending_count != pos0 || s.pending_count + count > kPendingTapCap)) {
+      FlushPending(slot);
+    }
+    if (s.pending_count == 0) s.pending_pos0 = pos0;
+    const size_t fw = size_t(geom_.FeatureWidth());
+    const size_t row_bytes = fw * sizeof(uint16_t);
+    for (int i = 0; i < count; ++i) {
+      CheckHip(hipMemcpyAsync(s.pending_taps.As<uint16_t>() + size_t(s.pending_count + i) * fw,
+                              ws_.taps_bf16 + size_t(src_row_offset + int(path[i])) * fw, row_bytes,
+                              hipMemcpyDeviceToDevice, nullptr),
+               "StagePendingPath D2D");
+    }
+    s.pending_count += count;
+    if (!wave15::defer_taps || s.pending_count >= kPendingTapCap) FlushPending(slot);
   }
 
   void ResetSlot(int slot) noexcept {
@@ -773,8 +1024,20 @@ class GpuRuntime {
 
   bool RewindSlot(int slot, int target_end) noexcept {
     if (slot < 0 || slot >= kMaxSlots || !slots_[size_t(slot)] || target_end < 0) return false;
-    auto& ref = slots_[size_t(slot)]->ref;
-    if (target_end == ref.end) return true;
+    auto& s = *slots_[size_t(slot)];
+    if (s.pending_count > 0) {
+      if (target_end >= s.pending_pos0 && target_end <= s.pending_pos0 + s.pending_count) {
+        s.pending_count = target_end - s.pending_pos0;
+        return true;
+      }
+      s.pending_count = 0;
+      s.pending_pos0 = 0;
+    }
+    auto& ref = s.ref;
+    if (target_end == ref.end) {
+      s.stale = false;
+      return true;
+    }
     if (target_end > ref.end) return false;
     if (target_end == 0) {
       slots_[size_t(slot)]->Reset();
@@ -791,16 +1054,22 @@ class GpuRuntime {
     ref.layer_valid = next_valid;
     ref.end = target_end;
     ref.valid = max_v;
+    s.stale = false;
     return true;
   }
 
   size_t ExpectedSnapshotBytes(int slot) const noexcept {
     if (slot < 0 || slot >= kMaxSlots || !slots_[size_t(slot)]) return 0;
-    const auto& ref = slots_[size_t(slot)]->ref;
-    if (ref.valid <= 0 || ref.end <= 0) return 0;
+    const auto& s = *slots_[size_t(slot)];
+    const auto& ref = s.ref;
+    const int eff_end = s.pending_count > 0 ? (s.pending_pos0 + s.pending_count) : ref.end;
+    if (eff_end <= 0) return 0;
     size_t total_elems = 0;
     for (int l = 0; l < geom_.layers; ++l) {
-      total_elems += size_t(std::min(ref.layer_valid[size_t(l)], geom_.LayerWindow(l))) * size_t(geom_.KvDim());
+      const int prev = (s.pending_count > 0 && ref.end == s.pending_pos0) ? ref.layer_valid[size_t(l)] : 0;
+      const int lv = s.pending_count > 0 ? std::min(geom_.LayerWindow(l), prev + s.pending_count)
+                                         : std::min(ref.layer_valid[size_t(l)], geom_.LayerWindow(l));
+      total_elems += size_t(lv) * size_t(geom_.KvDim());
     }
     return total_elems * 2u * sizeof(uint16_t);
   }
@@ -808,6 +1077,7 @@ class GpuRuntime {
   bool CopySlot(int dst, int src) {
     if (dst < 0 || dst >= kMaxSlots || src < 0 || src >= kMaxSlots) return false;
     if (dst == src) return true;
+    FlushPending(src);
     if (!slots_[size_t(src)] || slots_[size_t(src)]->ref.valid <= 0 || slots_[size_t(src)]->ref.end <= 0) {
       ResetSlot(dst);
       return true;
@@ -826,11 +1096,16 @@ class GpuRuntime {
     d.ref.layer_valid = s.ref.layer_valid;
     d.ref.end = s.ref.end;
     d.ref.valid = s.ref.valid;
+    d.pending_count = 0;
+    d.pending_pos0 = 0;
+    d.stale = s.stale;
+    d.arbiter = s.arbiter;
     return true;
   }
 
   bool SaveSlot(int slot, DFlashKvSnapshot& out) {
     if (slot < 0 || slot >= kMaxSlots || !slots_[size_t(slot)]) return false;
+    FlushPending(slot);
     const auto& ref = slots_[size_t(slot)]->ref;
     if (ref.valid <= 0 || ref.end <= 0) return false;
     out = {};
@@ -927,6 +1202,10 @@ class GpuRuntime {
       }
       layer_base += size_t(saved_rows) * size_t(snap.kv_dim);
     }
+    slots_[size_t(slot)]->pending_count = 0;
+    slots_[size_t(slot)]->pending_pos0 = 0;
+    slots_[size_t(slot)]->stale = false;
+    slots_[size_t(slot)]->arbiter.Reset();
     ref.layer_valid = next_valid;
     ref.end = target_end;
     ref.valid = max_v;
@@ -936,12 +1215,14 @@ class GpuRuntime {
   float EstimatedDraftMs() const noexcept {
     const bool is_exl3 = (wref_.fc.storage == LinearStorage::kExl3);
     const bool is_q4 = wref_.fc.storage == LinearStorage::kQ4G64, is_wide = geom_.intermediate > 8192;
-    // ponytail: the Q4 times are estimates from the bytes and instructions of Q4BlockKernel. The option curve= takes measured values.
-    const float body_ms = is_exl3 ? 10.0f : is_q4 ? (is_wide ? 2.6f : 1.7f) : (is_wide ? 4.7f : 3.1f);
-    const float head_ms = (head_mode_ == DFlashHeadMode::kFusedQ4Full) ? 2.4f
+    const bool fast_w16 = wave16::fused_swiglu && wave16::bf16_draft_act && wave16::cu40_waves;
+    const float body_ms = is_exl3 ? 10.0f : is_q4 ? (is_wide ? (fast_w16 ? 1.75f : wave16::cu40_waves ? 2.1f : 2.6f) : 1.5f)
+                                                  : (is_wide ? 4.7f : 3.1f);
+    const float head_ms = (head_mode_ == DFlashHeadMode::kFusedQ2Full && HasQ2Screen()) ? 0.98f
+                          : (head_mode_ == DFlashHeadMode::kFusedQ4Full) ? 2.4f
                           : (head_mode_ == DFlashHeadMode::kQ8Readout) ? 4.2f
                           : 0.9f;
-    return body_ms + head_ms + (is_exl3 ? 2.2f : 0.6f);
+    return body_ms + head_ms + (is_exl3 ? 2.2f : 0.25f);
   }
 
   GpuKvSlotRef& Slot(int slot) {
@@ -951,6 +1232,7 @@ class GpuRuntime {
 
   BatchSlotDesc MakeSlotDesc(int slot_idx, int anchor_token, int pos, int max_d, double temperature, uint64_t seed,
                              const float* prior) {
+    FlushPending(slot_idx);
     const auto& st = Slot(slot_idx);
     BatchSlotDesc d{};
     d.anchor_token = anchor_token;
@@ -967,24 +1249,45 @@ class GpuRuntime {
     return d;
   }
 
-  // Runs C=1 fast fused draft (DraftBlock + FusedQ4ScreenTopK + SelHiddenProj + Linear/Tree selector),
-  // using cached HIP Graph replay when graph_enabled_ is true (zero recapture across pos/slot/anchor!).
+  // Runs C=1 fast fused draft (DraftBlock + Q2/Q4 ScreenTopK + Rescore + SelHiddenProj + Linear/Tree selector),
+  // using cached HIP Graph replay when graph_enabled_ is true (zero recapture across pos/slot/anchor/t1_mtp!).
   void RunSingleFastDraft(const uint16_t* target_embedding, const uint8_t* screen_codes, const uint16_t* screen_scales,
                           const SingleStepArgs& host_args, bool run_tree, DraftLinearOut* out_linear,
-                          dflash::TreeWindow<dflash::kBlockRows, dflash::kBlockRows - 1>* out_tree) {
+                          dflash::TreeWindow<dflash::kBlockRows, dflash::kBlockRows - 1>* out_tree,
+                          const NativeHeadRef* native_head = nullptr, const uint16_t* bf16_head = nullptr) {
     const int P = geom_.Proposals();
+    const int requested = run_tree ? host_args.tree.max_nodes : host_args.slot.max_d;
+    const bool narrow = (wave15::full_screen || wave16::l4_short8) && requested > 0 && requested <= kLookupRows - 1;
+    const int P_active = narrow ? std::min(P, kLookupRows - 1) : P;
+    const int active_q = (narrow && wave16::l4_short8 && geom_.block_size > kLookupRows) ? kLookupRows : 0;
+    const bool skip_row0 = !run_tree && (host_args.slot.dmtp_mode == 1 || host_args.slot.dmtp_mode == 3) &&
+                           host_args.slot.t1_mtp_dev != nullptr && P_active > 1;
+    const int row_off = skip_row0 ? 1 : 0;
+    const int P_screen = P_active - row_off;
+    const bool use_q2 = (head_mode_ == DFlashHeadMode::kFusedQ2Full) && HasQ2Screen();
+    const DFlashHeadMode q4_mode = use_q2 ? DFlashHeadMode::kFusedQ4Full : head_mode_;
+    const int D = geom_.hidden;
+
     auto emit_sequence = [&](hipStream_t st) {
-      LaunchDraftBlockBatch(wref_, &ws_.step_args->slot, 1, target_embedding, ws_, /*force_exact=*/false, st);
-      LaunchFusedQ4ScreenTopK(screen_codes, screen_scales, geom_.vocab, geom_.hidden, ws_.draft_out,
-                              ws_.draft_out_bf16, P, geom_.selector_top_k, geom_.output_multiplier,
-                              geom_.final_logit_softcap, head_mode_, &ws_.step_args->slot, 1, P, ws_.topk_tmp_ids,
-                              ws_.topk_tmp_vals, ws_.cand_ids, ws_.unary, st);
-      LaunchLinear(wref_.sel_hidden_proj, ws_.draft_out, P, ws_.hproj, geom_.selector_rank, ws_.exl3_xh,
+      LaunchDraftBlockBatch(wref_, &ws_.step_args->slot, 1, target_embedding, ws_, /*force_exact=*/false, st, active_q);
+      const float* x_fp32 = ws_.draft_out + size_t(row_off) * size_t(D);
+      const uint16_t* x_bf16 = ws_.draft_out_bf16 + size_t(row_off) * size_t(D);
+      if (use_q2) {
+        LaunchFusedQ2ScreenTopK(Q2Codes(), Q2Scales(), geom_.vocab, D, x_fp32, x_bf16, P_screen, geom_.selector_top_k,
+                                geom_.output_multiplier, geom_.final_logit_softcap, native_head, bf16_head,
+                                ws_.topk_tmp_ids, ws_.topk_tmp_vals, ws_.cand_ids, ws_.unary, st);
+      } else {
+        LaunchFusedQ4ScreenTopK(screen_codes, screen_scales, geom_.vocab, D, x_fp32, ws_.draft_out_bf16, P_screen,
+                                geom_.selector_top_k, geom_.output_multiplier, geom_.final_logit_softcap, q4_mode,
+                                &ws_.step_args->slot, 1, P_screen, ws_.topk_tmp_ids, ws_.topk_tmp_vals, ws_.cand_ids,
+                                ws_.unary, st);
+      }
+      LaunchLinear(wref_.sel_hidden_proj, x_fp32, P_screen, ws_.hproj, geom_.selector_rank, ws_.exl3_xh,
                    ws_.exl3_xh_elems, /*force_exact=*/false, st);
       if (run_tree) {
         LaunchPlanTreeStep(wref_, ws_.hproj, ws_.cand_ids, ws_.unary, ws_.step_args, ws_.sel_tree_out, st);
       } else {
-        LaunchLinearWalkStep(wref_, ws_.hproj, ws_.cand_ids, ws_.unary, ws_.step_args, ws_.sel_linear_out, st);
+        LaunchLinearWalkStep(wref_, ws_.hproj, ws_.cand_ids, ws_.unary, ws_.step_args, ws_.sel_linear_out, st, row_off);
       }
     };
 
@@ -992,23 +1295,25 @@ class GpuRuntime {
       CheckHip(hipMemcpyAsync(ws_.step_args, &host_args, sizeof(host_args), hipMemcpyHostToDevice, nullptr),
                "step_args H2D");
       emit_sequence(nullptr);
-      if (run_tree) {
-        CheckHip(hipMemcpy(out_tree, ws_.sel_tree_out, sizeof(*out_tree), hipMemcpyDeviceToHost), "tree D2H");
-      } else {
-        CheckHip(hipMemcpy(out_linear, ws_.sel_linear_out, sizeof(*out_linear), hipMemcpyDeviceToHost), "linear D2H");
-      }
+      if (run_tree) CheckHip(hipMemcpy(out_tree, ws_.sel_tree_out, sizeof(*out_tree), hipMemcpyDeviceToHost), "tree D2H");
+      else CheckHip(hipMemcpy(out_linear, ws_.sel_linear_out, sizeof(*out_linear), hipMemcpyDeviceToHost), "linear D2H");
       return;
     }
 
-    // Invalidate captured graphs only if screen pointers or embedding pointer ever change.
-    if (graph_emb_ != target_embedding || graph_codes_ != screen_codes || graph_scales_ != screen_scales) {
+    const uint32_t* n_words = native_head ? native_head->words : nullptr;
+    if (graph_emb_ != target_embedding || graph_codes_ != screen_codes || graph_scales_ != screen_scales ||
+        graph_q2_codes_ != Q2Codes() || graph_native_words_ != n_words || graph_bf16_head_ != bf16_head) {
       DestroyGraphExecsOnly();
       graph_emb_ = target_embedding;
       graph_codes_ = screen_codes;
       graph_scales_ = screen_scales;
+      graph_q2_codes_ = Q2Codes();
+      graph_native_words_ = n_words;
+      graph_bf16_head_ = bf16_head;
     }
 
-    hipGraphExec_t& exec = run_tree ? graph_tree_ : graph_linear_;
+    const int gidx = (run_tree ? 4 : 0) + (narrow ? 2 : 0) + (skip_row0 ? 1 : 0);
+    hipGraphExec_t& exec = graphs_[size_t(gidx)];
     if (!exec) {
       hipGraph_t graph = nullptr;
       CheckHip(hipStreamBeginCapture(draft_stream_, hipStreamCaptureModeThreadLocal), "hipStreamBeginCapture");
@@ -1025,7 +1330,7 @@ class GpuRuntime {
       (void)hipGraphDestroy(graph);
     }
 
-    // Order draft_stream_ after default stream (e.g. Target() & CommitContext) via lightweight event.
+    // Order draft_stream_ after default stream (Target / CommitContext / MTP-1) via zero-sync device event.
     CheckHip(hipEventRecord(sync_event_, nullptr), "hipEventRecord");
     CheckHip(hipStreamWaitEvent(draft_stream_, sync_event_, 0), "hipStreamWaitEvent");
     CheckHip(hipMemcpyAsync(ws_.step_args, &host_args, sizeof(host_args), hipMemcpyHostToDevice, draft_stream_),
@@ -1062,6 +1367,7 @@ class GpuRuntime {
 
   void CommitCapturedLinear(int slot, int first_row, int count, int pos0) {
     if (count <= 0) return;
+    FlushPending(slot);
     const int max_w = geom_.MaxLayerWindow();
     const int skip = count > max_w ? (count - max_w) : 0;
     LaunchCommitContext(wref_, ws_.taps_bf16, first_row + skip, count - skip, pos0 + skip, Slot(slot), ws_, exact_,
@@ -1092,18 +1398,15 @@ class GpuRuntime {
 
   void CommitFromFp32(int slot, int count, int pos0) {
     if (count <= 0) return;
+    FlushPending(slot);
     LaunchCommitContextFp32(wref_, ws_.commit_feats, count, pos0, Slot(slot), ws_, exact_, nullptr);
   }
 
  private:
   void DestroyGraphExecsOnly() noexcept {
-    if (graph_linear_) {
-      (void)hipGraphExecDestroy(graph_linear_);
-      graph_linear_ = nullptr;
-    }
-    if (graph_tree_) {
-      (void)hipGraphExecDestroy(graph_tree_);
-      graph_tree_ = nullptr;
+    for (auto& g : graphs_) {
+      if (g) (void)hipGraphExecDestroy(g);
+      g = nullptr;
     }
   }
 
@@ -1120,6 +1423,9 @@ class GpuRuntime {
     graph_emb_ = nullptr;
     graph_codes_ = nullptr;
     graph_scales_ = nullptr;
+    graph_q2_codes_ = nullptr;
+    graph_native_words_ = nullptr;
+    graph_bf16_head_ = nullptr;
   }
 
   NemoDFlashGeometry geom_{};
@@ -1127,15 +1433,21 @@ class GpuRuntime {
   bool tree_ = false;
   DFlashHeadMode head_mode_ = DFlashHeadMode::kFusedQ4Full;
   bool graph_enabled_ = false;
+  bool hybrid_enabled_ = false;
+  int dmtp_mode_ = 0;
+  int batch_mtp_min_ = 0;
+  bool ewma_arbiter_ = false;
 
   OwnedGpuLinear fc_, sel_hidden_proj_;
   DevBuf hidden_norm_, norm_, sel_pred_, sel_succ_;
+  DevBuf q2_codes_, q2_scales_;
+  int q2_vocab_ = 0, q2_width_ = 0;
   std::vector<OwnedGpuLayer> layers_;
   GpuWeightsRef wref_{};
 
   DevBuf taps_bf16_, commit_feats_, commit_ctx_, commit_kv_;
   DevBuf residual_, h_, y_, m_, draft_out_, draft_out_bf16_, conv_proj_, mlp_conv_proj_;
-  DevBuf qkv_, att_, gate_up_, gate_, exl3_xh_;
+  DevBuf qkv_, att_, attn_partial_out_, attn_partial_ml_, gate_up_, gate_, q4_split_buf_, exl3_xh_;
   DevBuf logits_, topk_tmp_ids_, topk_tmp_vals_, cand_ids_, unary_, hproj_;
   DevBuf sel_linear_out_, sel_tree_out_, step_args_, batch_descs_;
   DevBuf pack_bad_, gather_idx_, wide_gdp_saved_;
@@ -1144,11 +1456,13 @@ class GpuRuntime {
 
   hipStream_t draft_stream_ = nullptr;
   hipEvent_t sync_event_ = nullptr;
-  hipGraphExec_t graph_linear_ = nullptr;
-  hipGraphExec_t graph_tree_ = nullptr;
+  std::array<hipGraphExec_t, 8> graphs_{};
   const uint16_t* graph_emb_ = nullptr;
   const uint8_t* graph_codes_ = nullptr;
   const uint16_t* graph_scales_ = nullptr;
+  const uint32_t* graph_q2_codes_ = nullptr;
+  const uint32_t* graph_native_words_ = nullptr;
+  const uint16_t* graph_bf16_head_ = nullptr;
 };
 
 #endif  // __HIPCC__

@@ -70,9 +70,12 @@ third_party/xgrammar/3rdparty/dlpack/LICENSE).
 Model weights
 -------------
 
-This source tree does not include model weights.
+This source tree does not include model weights or speculative drafter weights.
+Official Mistral 5 Nano target weights (mistralai/NemoChonk-Nano-95B-A7B-Preview)
+and optional DFlash-2 drafter weights (TensorFold/NemoChonk-Nano-95B-A7B-DFlash2)
+are distributed separately under the Mistral 5 Ecosystem Open-Weight License.
 The Qwen3.8-Flash-Next EXL3 checkpoint packs use the Qwen Community License 1.0.
-That license covers the model artifacts. It does not cover this engine.
+Those licenses cover the model artifacts. They do not cover this engine.
 See docs/THIRD_PARTY.md for the pack revisions and the license sources.
 
 Other dependencies

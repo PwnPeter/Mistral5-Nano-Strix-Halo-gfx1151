@@ -46,6 +46,14 @@ void CheckPipeline() {
       pool.Run(jobs);
       for (int j=0;j<4;++j) Require(data[j]==0x7000+j,"stale vision worker");
     }
+    if constexpr (wave16::fast_vision_pool) {
+      // Exercise 6-way concurrent pool dispatch (matching 3x 24 MiB FFN striped reads).
+      std::array<uint16_t,6> six{};
+      VisionIoPool::Read jobs6[6];
+      for (int j=0;j<6;++j) jobs6[j]={file.get(),size_t(j)*extent*2,reinterpret_cast<uint8_t*>(&six[j]),2};
+      pool.Run(jobs6);
+      for (int j=0;j<6;++j) Require(six[j]==0x7000+j,"6-way vision pool mismatch");
+    }
     std::puts("PASS vision helper and caller failure, drain and pool reuse");
   }
   tmp.reset();
@@ -54,6 +62,7 @@ void CheckPipeline() {
   Require(ahead.valid()==wave13::vision_ahead && !source.ReadAhead(2,2).valid(),"vision advice dispatch");
   gpu::vision_detail::LayerPipeline pipeline;
   Require(pipeline.Init(),"coherent mapping unavailable in emulation");
+  Require((pipeline.Pool() != nullptr) == wave16::fast_vision_pool,"persistent vision IO pool mismatch");
   auto warm = pipeline.Prime(source,0);
   constexpr bool alternate = wave9::vision_pipeline;
   const int count = pipeline.WarmSlots();

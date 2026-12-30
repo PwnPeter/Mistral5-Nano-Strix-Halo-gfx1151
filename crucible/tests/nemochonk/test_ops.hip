@@ -445,7 +445,10 @@ void CheckIndexRuns() {
   }
   fixture::Buffer<float> want(n*context),got(n*context+16);
   check(hipMemset(got.ptr,0xa5,got.n*sizeof(float)));
-  dsa_detail::index_scores<6,gpu::AttentionView><<<dim3(pages,n),128>>>(queries.ptr,nullptr,want.ptr,view);
+  if constexpr (wave16::fast_index_100k)
+    dsa_detail::index_scores_f16<6,gpu::AttentionView><<<dim3(pages,n),128>>>(queries.ptr,nullptr,want.ptr,view);
+  else
+    dsa_detail::index_scores<6,gpu::AttentionView><<<dim3(pages,n),128>>>(queries.ptr,nullptr,want.ptr,view);
   gpu::ScoreBatch<false>(queries.ptr,got.ptr,view,rows.data(),n);
   check(hipGetLastError());
   const auto a=want.Get(),b=got.Get();
@@ -454,6 +457,30 @@ void CheckIndexRuns() {
       throw std::runtime_error("paired index scores differ");
   for (size_t i=a.size();i<b.size();++i)
     if (std::bit_cast<unsigned>(b[i])!=0xa5a5a5a5u) throw std::runtime_error("paired index overrun");
+  if constexpr (wave16::fast_index_100k) {
+    // Also verify FP16 fdot2 accuracy against exact int64_t reference and DraftPairs n=2 bit parity.
+    fixture::Buffer<float> ref64(n*context);
+    dsa_detail::index_scores<6,gpu::AttentionView><<<dim3(pages,n),128>>>(queries.ptr,nullptr,ref64.ptr,view);
+    check(hipGetLastError());
+    const auto exact=ref64.Get();
+    for (int i=0;i<n;++i) {
+      float peak=1e-6f;
+      for (int p=0;p<=pos[i];++p) peak=std::max(peak,std::abs(exact[size_t(i)*context+p]));
+      for (int p=0;p<=pos[i];++p) {
+        const float err=std::abs(b[size_t(i)*context+p]-exact[size_t(i)*context+p]);
+        if (!(err/peak<1e-5f)) throw std::runtime_error("fdot2 index accuracy exceeded 1e-5 relative");
+      }
+    }
+    const DsaBatch db{2,context,context-2,ids.ptr,nullptr,nullptr};
+    fixture::Buffer<float> draft_single(2*context), draft_paired(2*context);
+    check((launch_dsa_index_scores_f16<6,true>(queries.ptr,storage.ptr,draft_single.ptr,db,nullptr)));
+    gpu::DraftPairs dp{db,{uint8_t(1u<<5)}};
+    dsa_detail::index_scores_f16<6,gpu::DraftPairs,true><<<dim3(pages,1),128>>>(queries.ptr,storage.ptr,draft_paired.ptr,dp);
+    check(hipGetLastError());
+    const auto ds=draft_single.Get(), dpv=draft_paired.Get();
+    if (std::memcmp(ds.data(),dpv.data(),ds.size()*sizeof(float)))
+      throw std::runtime_error("DraftPairs n=2 scores differ from single draft fdot2");
+  }
   std::puts("paired DSA 100003 context 3+1+2+2 scores bit-identical");
 }
 

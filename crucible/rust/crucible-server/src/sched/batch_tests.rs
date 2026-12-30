@@ -4316,6 +4316,21 @@ fn nemochonk_dflash_count_rounds_validates_pass_rows_and_preserves_telemetry() {
     assert!(s.batch.count_rounds(&toks1, "verify_step", Some(&Value::Int(4))).is_ok());
     assert!(s.batch.count_rounds(&toks1, "verify_step", Some(&Value::Int(17))).is_err());
 
+    // Hybrid MTP may use lateral nodes even with lookup disabled. They
+    // stop adding rows once the native eight-row tree fits the DFlash budget.
+    for (spec, rows) in [(2, 3), (3, 6), (4, 7), (5, 8), (6, 8), (7, 8), (8, 9)] {
+        let j = job(&format!(r#"{{"ids":[1,2],"max_tokens":32,"spec":{spec},"lookup":0}}"#));
+        s.batch.stamp(&j);
+        let mut live = LiveRequest::new(j);
+        live.ready = true;
+        s.batch.active.insert(5, live);
+        let mut one = IndexMap::new();
+        one.insert(5, vec![10]);
+        assert!(s.batch.count_rounds(&one, "verify_step", Some(&Value::Int(rows))).is_ok());
+        assert!(s.batch.count_rounds(&one, "verify_step", Some(&Value::Int(rows + 1))).is_err());
+        s.batch.active.shift_remove(&5);
+    }
+
     // C=4 with spec=15 (capped to 7 proposals/slot = 8 rows/slot -> 32 total): accepts 32, rejects 33.
     let mut toks4 = IndexMap::new();
     toks4.insert(1, vec![10]);

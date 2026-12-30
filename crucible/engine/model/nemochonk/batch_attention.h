@@ -39,7 +39,9 @@ inline void TargetAttention(const float* query,const k::DsaKvRow* cache,const in
     Require(queue.slots>0 && queue.slots<=320 &&
             k::ValidRouteStorage(queue.ids,queue.slots,queue.tiles,queue.perm,queue.ordinal,queue.slots),
             "invalid attention route queue");
-    const dim3 grid=wave12::compact_queue && std::is_same_v<Batch,k::DsaBatch> && splits==64 ? dim3(64*n+1) : dim3(splits+1,n);
+    constexpr int kFlatSplits = wave16::fast_mqa_100k ? 32 : 64;
+    const dim3 grid=wave12::compact_queue && std::is_same_v<Batch,k::DsaBatch> && splits==kFlatSplits
+        ? dim3(kFlatSplits*n+1) : dim3(splits+1,n);
     mqa<k::DsaKvRow,false><<<grid,512>>>(query,cache,ids,out,nullptr,batch,count,splits,partials,queue);
   } else {
     mqa<k::DsaKvRow,false><<<dim3(splits,n),512>>>(query,cache,ids,out,nullptr,batch,count,splits,partials);
@@ -76,12 +78,18 @@ inline void ScoreBatch(const k::DsaIndexQuery* query,float* scores,AttentionView
       IndexRuns plan{view,{}};
       const int groups=plan.Group(host,n);
       if (groups<n) {
-        k::dsa_detail::index_scores<6,IndexRuns><<<dim3(pages,groups),128>>>(query,nullptr,scores,plan);
+        if constexpr (wave16::fast_index_100k)
+          k::dsa_detail::index_scores_f16<6,IndexRuns><<<dim3(pages,groups),128>>>(query,nullptr,scores,plan);
+        else
+          k::dsa_detail::index_scores<6,IndexRuns><<<dim3(pages,groups),128>>>(query,nullptr,scores,plan);
         return;
       }
     }
   }
-  k::dsa_detail::index_scores<6,AttentionView,Draft><<<dim3(pages,n),128>>>(query,nullptr,scores,view);
+  if constexpr (wave16::fast_index_100k)
+    k::dsa_detail::index_scores_f16<6,AttentionView,Draft><<<dim3(pages,n),128>>>(query,nullptr,scores,view);
+  else
+    k::dsa_detail::index_scores<6,AttentionView,Draft><<<dim3(pages,n),128>>>(query,nullptr,scores,view);
 }
 
 // Write every KV and index key before any query can use it. Each block
@@ -154,7 +162,7 @@ inline void AttendBatch(const AttentionMap& map, AttentionScratch* a, const floa
     const int limit=AttentionScratch::kScoreCount/map.context;
     // Omit only empty splits. The order within a nonempty split and the
     // lane of every term in the final sum stay identical to scalar decode.
-    const int splits=std::min(AttentionScratch::kSplits,(count+7)/8);
+    const int splits=std::min(AttentionScratch::kDecodeSplits,(count+7)/8);
     auto* partials=reinterpret_cast<Partial*>(a->partials);
     for (int i=0;i<map.count;i+=limit) {
       const int n=std::min(limit,map.count-i);

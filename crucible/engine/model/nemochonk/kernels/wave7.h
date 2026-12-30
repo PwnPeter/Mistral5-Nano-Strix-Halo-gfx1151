@@ -114,3 +114,41 @@ inline constexpr bool parallel_merge = NEMOCHONK_WAVE14 & 32;
 inline constexpr bool index_weights = NEMOCHONK_WAVE14 & 64;
 inline constexpr bool striped_bins = NEMOCHONK_WAVE14 & 128;
 }  // namespace crucible::nemochonk::wave14
+
+#ifndef NEMOCHONK_WAVE15
+#define NEMOCHONK_WAVE15 255
+#endif
+static_assert(NEMOCHONK_WAVE15 >= 0 && NEMOCHONK_WAVE15 <= 255);
+namespace crucible::nemochonk::wave15 {
+inline constexpr bool early_advice = NEMOCHONK_WAVE15 & 1;
+inline constexpr bool compact_codes = NEMOCHONK_WAVE15 & 2;
+inline constexpr bool small_outputs = NEMOCHONK_WAVE15 & 4;
+inline constexpr bool draft_lds = NEMOCHONK_WAVE15 & 8;
+inline constexpr bool full_screen = NEMOCHONK_WAVE15 & 16;
+inline constexpr bool sorted_merge = NEMOCHONK_WAVE15 & 32;
+inline constexpr bool think_mtp = NEMOCHONK_WAVE15 & 64;
+inline constexpr bool defer_taps = NEMOCHONK_WAVE15 & 128;
+}  // namespace crucible::nemochonk::wave15
+
+#ifndef NEMOCHONK_WAVE16
+#define NEMOCHONK_WAVE16 255
+#endif
+static_assert(NEMOCHONK_WAVE16 >= 0 && NEMOCHONK_WAVE16 <= 255);
+namespace crucible::nemochonk::wave16 {
+inline constexpr bool fast_index_100k = NEMOCHONK_WAVE16 & 1;
+inline constexpr bool fast_select_100k = NEMOCHONK_WAVE16 & 2;
+inline constexpr bool fast_mqa_100k = NEMOCHONK_WAVE16 & 4;
+inline constexpr bool prefill_no_128_fallback = NEMOCHONK_WAVE16 & 8;
+inline constexpr bool prefill_overlap = NEMOCHONK_WAVE16 & 16;
+inline constexpr bool prefill_epilogue_100k = NEMOCHONK_WAVE16 & 32;
+inline constexpr bool fast_vision_pool = NEMOCHONK_WAVE16 & 64;
+inline constexpr bool fast_boot_stream = NEMOCHONK_WAVE16 & 128;
+inline constexpr bool dmtp_seed = NEMOCHONK_WAVE16 & 1;
+inline constexpr bool batch_mtp_gate = NEMOCHONK_WAVE16 & 2;
+inline constexpr bool ewma_arbiter = NEMOCHONK_WAVE16 & 4;
+inline constexpr bool q2_screen = NEMOCHONK_WAVE16 & 8;
+inline constexpr bool l4_short8 = NEMOCHONK_WAVE16 & 16;
+inline constexpr bool fused_swiglu = NEMOCHONK_WAVE16 & 32;
+inline constexpr bool bf16_draft_act = NEMOCHONK_WAVE16 & 64;
+inline constexpr bool cu40_waves = NEMOCHONK_WAVE16 & 128;
+}  // namespace crucible::nemochonk::wave16

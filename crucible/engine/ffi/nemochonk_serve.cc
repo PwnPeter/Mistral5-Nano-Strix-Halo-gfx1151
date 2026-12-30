@@ -600,7 +600,10 @@ class NemoServe final : public ServeBackend {
         const int max_dflash = info_.max_spec > 0 ? info_.max_spec : nemochonk::kTreeDepth;
         const int tree = info_.has_dflash ? (remaining > 0 ? 1 + std::min(slot.mtp, max_dflash) : 1)
                                           : nemochonk::TreeRows(std::min(slot.mtp, remaining));
-        const int proposals = std::max(std::min(slot.spec, remaining), tree - 1);
+        // A hybrid C1 turn can use the native MTP tree, including
+        // lateral siblings that do not extend the verifier's depth.
+        const int native = nemochonk::TreeRows(std::min({slot.mtp, remaining, nemochonk::kTreeDepth}));
+        const int proposals = std::max({std::min(slot.spec, remaining), tree - 1, native - 1});
         if (out.proposed < slot.proposed + out.count - 1 || out.proposed > slot.proposed + proposals)
           throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk draft count");
         rows += 1 + out.proposed - slot.proposed;

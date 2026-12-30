@@ -123,12 +123,18 @@ inline hipError_t ProjectMx8AttentionPrepared(Mx8Matrix q, Mx8Matrix k, Mx8Matri
     return hipErrorInvalidValue;
   }
   constexpr size_t query = size_t(4096) * 3072, narrow = size_t(256) * 3072;
-  auto status = native_prefill::ExpandMx8(q, tile);
-  if (status != hipSuccess) return status;
-  status = native_prefill::ExpandMx8(k, tile + query);
-  if (status != hipSuccess) return status;
-  status = native_prefill::ExpandMx8(v, tile + query + narrow);
-  if (status != hipSuccess) return status;
+  hipError_t status;
+  if constexpr (wave16::prefill_epilogue_100k) {
+    status = native_prefill::ExpandMx8Attention(q, k, v, tile);
+    if (status != hipSuccess) return status;
+  } else {
+    status = native_prefill::ExpandMx8(q, tile);
+    if (status != hipSuccess) return status;
+    status = native_prefill::ExpandMx8(k, tile + query);
+    if (status != hipSuccess) return status;
+    status = native_prefill::ExpandMx8(v, tile + query + narrow);
+    if (status != hipSuccess) return status;
+  }
   return native_tile::MultiplyAttention(x_prep_panel, tile, yq, yk, yv, rows);
 }
 

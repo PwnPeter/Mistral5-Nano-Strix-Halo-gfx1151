@@ -40,3 +40,4 @@ wave13_stdout.md
 wave13_stderr.log
 wave13_last_message.md
 wave13_done.flag
+tests/deps/

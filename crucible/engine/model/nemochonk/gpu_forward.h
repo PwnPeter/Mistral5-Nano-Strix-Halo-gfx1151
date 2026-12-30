@@ -34,6 +34,7 @@ constexpr int kCandidates = 256;
 struct AttentionScratch {
   static constexpr int kScoreCount = 8*kNemoContext;
   static constexpr int kSplits = 64;
+  static constexpr int kDecodeSplits = wave16::fast_mqa_100k ? 32 : kSplits;
   static constexpr size_t kBytes = k::dsa_workspace_bytes(kBatchRows,kSplits);
   // Selection finishes before the first MQA block writes partials.
   union {
@@ -736,6 +737,11 @@ __global__ void MaskSiblings(float* scores,int context,int pos,TreeFork fork) {
   if (j<row && !fork.IsAncestor(j,row)) scores[size_t(row)*context+pos+j]=-INFINITY;
 }
 
+struct DraftPairs : k::DsaBatch {
+  static constexpr int kMaxWidth = 2;
+  uint8_t runs[1];
+};
+
 class Cache {
  public:
   void Bind(void* kv, k::DsaIndexPage* pages,
@@ -857,7 +863,7 @@ class Cache {
     // Keep the reduction identical across verify widths.
     using namespace k::dsa_detail;
     const bool panel = !exact && (prefill || m > kLookupRows);
-    const int splits = panel ? 2 : AttentionScratch::kSplits;
+    const int splits = panel ? 2 : AttentionScratch::kDecodeSplits;
     // Beyond the 32K single-panel boundary, streaming windowed FP16 selection keeps a 32 MiB
     // window score tile + running top-k inside scratch (48 MiB <= 108 MiB) across 512 queries
     // while retaining up to 475,136 keys (29,696 compact FP16 key panels) in a->retained.
@@ -905,13 +911,30 @@ class Cache {
       const bool tiled = r >= first;
       const int boundary = tiled ? m : std::min(m, first);
       k::DsaBatch batch{std::min(limit, boundary - r), context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
+      auto score_decode = [&](const k::DsaIndexQuery* qp, k::DsaBatch b) {
+        if constexpr (wave16::fast_index_100k) {
+          if (!exact) {
+            if (draft && wave8::decode && wave12::multi_index && b.queries == 2 && b.context >= kMwgMinContext) {
+              DraftPairs plan{b, {uint8_t(1u << 5)}};
+              index_scores_f16<6, DraftPairs, true><<<dim3((b.context + 63) / 64, 1), 128>>>(qp, pages_, a->scores, plan);
+              HIP_OK(hipGetLastError());
+            } else if (draft) {
+              HIP_OK((k::launch_dsa_index_scores_f16<6, true>(qp, pages_, a->scores, b, nullptr)));
+            } else {
+              HIP_OK((k::launch_dsa_index_scores_f16<6, false>(qp, pages_, a->scores, b, nullptr)));
+            }
+            return;
+          }
+        }
+        if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(qp, pages_, a->scores, b, nullptr)));
+        else HIP_OK((k::launch_dsa_index_scores<6, false>(qp, pages_, a->scores, b, nullptr)));
+      };
       if (fork.Branched()) {
         // An eight-row tree fits in a single score batch, even at 1M.
         Require(!panel && batch.queries == m, "invalid tree attention pass");
         if (context <= k::kDsaTopK) TreeIds<<<dim3((count + 255) / 256, m), 256>>>(a->ids, count, pos, fork);
         else {
-          if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries, pages_, a->scores, batch, nullptr)));
-          else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries, pages_, a->scores, batch, nullptr)));
+          score_decode(a->queries, batch);
           MaskSiblings<<<m, 32>>>(a->scores, context, pos, fork);
           HIP_OK(k::launch_dsa_select_fast(a->scores, a->ids, batch, batch.queries, count,
                                            a->retained, sizeof(a->retained), nullptr));
@@ -935,8 +958,7 @@ class Cache {
           packed_keys = true;
           HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr));
         } else {
-          if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, pages_, a->scores, batch, nullptr)));
-          else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, a->scores, batch, nullptr)));
+          score_decode(a->queries + r, batch);
           const bool scratch_free = (wide || (!packed_keys && scratch != nullptr));
           void* mwg_scratch = !panel ? static_cast<void*>(a->retained) : (scratch_free ? scratch : nullptr);
           const size_t mwg_bytes = !panel ? sizeof(a->retained) : (scratch_free ? kScratchBytes : 0);
@@ -962,7 +984,8 @@ class Cache {
   template <bool Pow2Q = false>
   void AttendNative(AttentionScratch* a, const float* q, const float* key, const float* value,
                     const float* iq, const float* ik, const float* iw, float* out,
-                    uint16_t* panel_out, int pos, int m, uint16_t* scratch, int max_queries = 256) {
+                    uint16_t* panel_out, int pos, int m, uint16_t* scratch, int max_queries = 256,
+                    size_t scratch_bytes = size_t(k::kGdpInput) * kWidth * sizeof(uint16_t)) {
     HIP_OK(k::launch_dsa_pack_kv(key, value, static_cast<k::DsaKvRow*>(kv_), m, nullptr, dev_page_ids_, pos, dev_kv_segs_));
     const int context = pos + m, count = std::min(context, k::kDsaTopK);
     if (context <= k::kDsaTopK) {
@@ -973,14 +996,20 @@ class Cache {
     using namespace k::dsa_detail;
     namespace na = k::native_attend;
     namespace ng = k::native_gather;
-    constexpr size_t kScratchBytes = size_t(k::kGdpInput) * kWidth * sizeof(uint16_t);
-    constexpr int kStreamBatch = kStreamMaxQueries, kStreamWin = kStreamWindowF16;
+    constexpr int kStreamWin = kStreamWindowF16;
+    const int stream_batch =
+        (wave16::prefill_epilogue_100k &&
+         dsa_stream_select_bytes(kStreamMaxQueriesFast, k::kDsaTopK, kStreamWin) <= scratch_bytes)
+            ? kStreamMaxQueriesFast
+            : kStreamMaxQueries;
     constexpr int kExtMaxQ = 1024;
     constexpr size_t kExtIdsBytes = size_t(kExtMaxQ) * k::kDsaTopK * sizeof(int);
     constexpr size_t kExtScoreFloats = (sizeof(a->retained) - kExtIdsBytes) / sizeof(float);
     static_assert(kExtIdsBytes % 32 == 0 && kExtScoreFloats >= size_t(kExtMaxQ) * 16384u);
     static_assert(na::CompactWorkspaceBytes(kExtMaxQ, 2) <= sizeof(a->partials));
     static_assert(k::native_select::kSelectContext == kPanelLimit);
+    static_assert(k::dsa_panel_scratch_panels(kNemoContext, kStreamMaxQueriesFast, kStreamWin) *
+                      sizeof(IndexPanelF16) <= sizeof(a->scores));
 
     // A pass straddling 32K still has a causal prefix eligible for the register selector.
     // The two selectors pack keys in different buffers, with independent lifetimes.
@@ -994,12 +1023,12 @@ class Cache {
 
     for (int r = 0; r < m;) {
       if (start_wide || r >= prefix) {
-        const int q_batch = std::min(kStreamBatch, m - r);
+        const int q_batch = std::min(stream_batch, m - r);
         k::DsaBatch sb{q_batch, context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
         int* selected_ids = nullptr;
         HIP_OK(k::launch_dsa_panel_select_f16(a->queries + r, pages_, sb, count,
                                               reinterpret_cast<IndexPanelF16*>(a->scores), !packed_wide,
-                                              scratch, kScratchBytes, &selected_ids, nullptr, kStreamWin, retained_f16));
+                                              scratch, scratch_bytes, &selected_ids, nullptr, kStreamWin, retained_f16));
         packed_wide = true;
         const int g_step = std::min(q_batch, std::min(kExtMaxQ, std::max(256, max_queries)));
         for (int sub = 0; sub < q_batch; sub += g_step) {
@@ -1057,10 +1086,14 @@ class Cache {
         packed_keys = true;
         HIP_OK(k::launch_dsa_select(scores_buf, ids_buf, batch, count, nullptr));
       } else {
-        HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, scores_buf, batch, nullptr)));
+        if constexpr (wave16::fast_index_100k) {
+          HIP_OK((k::launch_dsa_index_scores_f16<6, false>(a->queries + r, pages_, scores_buf, batch, nullptr)));
+        } else {
+          HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, scores_buf, batch, nullptr)));
+        }
         const bool scratch_free = (!packed_keys && scratch != nullptr);
         HIP_OK(k::launch_dsa_select_fast(scores_buf, ids_buf, batch, batch.queries, count,
-                                         scratch_free ? scratch : nullptr, scratch_free ? kScratchBytes : 0, nullptr));
+                                         scratch_free ? scratch : nullptr, scratch_free ? scratch_bytes : 0, nullptr));
       }
 
       if (tiled) {

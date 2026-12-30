@@ -82,7 +82,7 @@ __device__ __forceinline__ void Accumulate(float (&sum)[Cols][Rows],const U32x4 
 template<int K,bool Packed,int Cols,int Rows>
 __device__ __forceinline__ void AccumulateHalf(float (&sum)[Cols][Rows],int col_base,const U32x4 (&w)[4],
                                                __amdgpu_buffer_rsrc_t x,unsigned lane,unsigned block,int rows) {
-  constexpr int slice=(Rows==6 ? 1 : 2);
+  constexpr int slice=(Rows<=6 ? 1 : 2);
 #pragma unroll
   for (int first=0;first<Rows;first+=slice) {
     if (first>=rows) continue;
@@ -395,7 +395,8 @@ __device__ __forceinline__ void StrandBlock(const strand::View& w,const void* x,
       if (t+1<steps) ReadStrip<Mx,cols>(data,t+1,lane,next);
     } else ReadStrip<Mx,cols>(data,t,lane,raw);
     // Bound the live inputs and decoded weights on the eight-output up projection.
-    constexpr bool half_sliced=wave13::compact_outputs && cols==8 && Rows>=6;
+    constexpr bool half_sliced=cols==8 && ((wave13::compact_outputs && Rows>=6) ||
+                                         (wave15::small_outputs && (Rows==4 || Rows==5)));
     constexpr bool sliced=!half_sliced && cols==8 && Rows>=8;
     if constexpr (half_sliced) {
       static_assert(cols==8);

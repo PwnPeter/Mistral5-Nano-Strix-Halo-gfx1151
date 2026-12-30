@@ -11,6 +11,7 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #include "dflash2_gpu.h"
 #include "kernels/draft_q4.h"
+#include "kernels/draft_q2_screen.h"
 #include "../../exl3/exl3.h"
 #include "../../exl3/kernels/exl3_gemm.h"
 #include "../../gfx1151/common.h"
@@ -981,7 +982,10 @@ __global__ void __launch_bounds__(256) EmbedInitNormBatchKernel(const uint16_t* 
   const int r = int(blockIdx.x);
   const int slot = int(blockIdx.y);
   const int row_idx = slot * block_size + r;
-  const int tok = (r == 0) ? descs[slot].anchor_token : mask_token;
+  const auto& desc = descs[slot];
+  const int tok = (r == 0) ? desc.anchor_token
+                           : ((r == 1 && desc.dmtp_mode == 3 && desc.t1_mtp_dev != nullptr) ? *desc.t1_mtp_dev
+                                                                                           : mask_token);
   const uint16_t* row = emb_table + size_t(tok) * size_t(d);
   float vals[kNormPer];
   float ss = 0.0f;
@@ -1045,13 +1049,14 @@ __global__ void __launch_bounds__(256) ConvBatchKernel(const float* __restrict__
 __global__ void __launch_bounds__(256) ConvFinishAddNormBatchKernel(
     const float* __restrict__ x, const float* __restrict__ proj, const uint16_t* __restrict__ base,
     float* __restrict__ residual, const uint16_t* __restrict__ norm_w, int d, int block_size, int taps, int group_size,
-    float eps, int row_begin, float* __restrict__ y_norm) {
+    float eps, int row_begin, float* __restrict__ y_norm, uint16_t* __restrict__ y_norm_bf16 = nullptr,
+    int out_rows_override = 0) {
   __shared__ float smem[8];
   const int local_out = int(blockIdx.x);
   const int slot = int(blockIdx.y);
   const int t = local_out + row_begin;
   const int row = slot * block_size + t;
-  const int out_stride_rows = block_size - row_begin;
+  const int out_stride_rows = out_rows_override > 0 ? out_rows_override : (block_size - row_begin);
   const int out_row = slot * out_stride_rows + local_out;
   const int groups = d / group_size, nc = 2 * taps * groups;
   float vals[kNormPer];
@@ -1077,7 +1082,11 @@ __global__ void __launch_bounds__(256) ConvFinishAddNormBatchKernel(
 #pragma unroll
   for (int k = 0; k < kNormPer; ++k) {
     const int c = k * 256 + int(threadIdx.x);
-    if (c < d) y_norm[size_t(out_row) * d + c] = NemoDFlashRoundBf16(vals[k] * inv * NemoDFlashBf16ToF32(norm_w[c]));
+    if (c < d) {
+      const uint16_t yb = NemoDFlashF32ToBf16(vals[k] * inv * NemoDFlashBf16ToF32(norm_w[c]));
+      y_norm[size_t(out_row) * d + c] = NemoDFlashBf16ToF32(yb);
+      if (y_norm_bf16) y_norm_bf16[size_t(out_row) * d + c] = yb;
+    }
   }
 }
 
@@ -1150,143 +1159,8 @@ __global__ void __launch_bounds__(64) CtxKvWriteKernel(const float* __restrict__
   v_ring[off + i + half] = NemoDFlashF32ToBf16(vr[i + half]);
 }
 
-// Cooperative FlashAttention-style block attention: 8 waves/WG (8 query rows sharing 1 KV head),
-// cooperatively loading 16 KV tokens per tile via coalesced 256B U32x4 bursts into 8 KiB LDS (20-30x faster!).
-__global__ void __launch_bounds__(256) BlockAttnBatchKernel(const float* __restrict__ qkv, int qkv_stride,
-                                                            const BatchSlotDesc* __restrict__ descs, int layer,
-                                                            int q_heads, int kv_heads, int head_dim, int block_size,
-                                                            int window, bool is_causal, float* __restrict__ out) {
-  __shared__ uint16_t k_lds[16][128];
-  __shared__ uint16_t v_lds[16][128];
-
-  const int tid = int(threadIdx.x), wave = tid >> 5, lane = tid & 31;
-  const int t_tok = tid >> 4, t_seg = tid & 15;
-  const int qh = int(blockIdx.x), r_base = int(blockIdx.y) * 8, slot = int(blockIdx.z);
-  const int r = r_base + wave;
-  const bool row_live = (r < block_size);
-  const int kvh = qh / (q_heads / kv_heads), kvd = kv_heads * head_dim, q_dim = q_heads * head_dim;
-  const int per = head_dim >> 5;  // 1..4
-  const float scale = rsqrtf(float(head_dim));
-  const int row0 = slot * block_size;
-  const int row = row0 + r;
-
-  const auto& desc = descs[slot];
-  const uint16_t* k_ring = desc.k_ring[layer];
-  const uint16_t* v_ring = desc.v_ring[layer];
-  const int pos = desc.pos;
-  const int ctx_rows = desc.ctx_rows[layer];
-
-  float qv[4] = {}, acc[4] = {};
-  if (row_live) {
-    const float* qp = qkv + size_t(row) * size_t(qkv_stride) + size_t(qh) * head_dim + size_t(lane) * per;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      if (j < per) qv[j] = qp[j];
-    }
-  }
-
-  float m = -INFINITY, l = 0.0f;
-  auto step_lds = [&](int tk) {
-    float d = 0.0f, vv[4] = {};
-    if (per == 4) {
-      const uint2 kw = *reinterpret_cast<const uint2*>(&k_lds[tk][lane * 4]);
-      const uint2 vw = *reinterpret_cast<const uint2*>(&v_lds[tk][lane * 4]);
-      const float k0 = __uint_as_float(kw.x << 16), k1 = __uint_as_float(kw.x & 0xFFFF0000u);
-      const float k2 = __uint_as_float(kw.y << 16), k3 = __uint_as_float(kw.y & 0xFFFF0000u);
-      d = fmaf(qv[0], k0, fmaf(qv[1], k1, fmaf(qv[2], k2, qv[3] * k3)));
-      vv[0] = __uint_as_float(vw.x << 16);
-      vv[1] = __uint_as_float(vw.x & 0xFFFF0000u);
-      vv[2] = __uint_as_float(vw.y << 16);
-      vv[3] = __uint_as_float(vw.y & 0xFFFF0000u);
-    } else {
-      const int off = lane * per;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        if (j < per) {
-          d += qv[j] * NemoDFlashBf16ToF32(k_lds[tk][off + j]);
-          vv[j] = NemoDFlashBf16ToF32(v_lds[tk][off + j]);
-        }
-      }
-    }
-    const float s = crucible::WaveSum(d) * scale;
-    const float m_new = fmaxf(m, s);
-    const float alpha = l > 0.0f ? __expf(m - m_new) : 0.0f;
-    const float beta = __expf(s - m_new);
-    l = fmaf(l, alpha, beta);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) acc[j] = fmaf(acc[j], alpha, beta * vv[j]);
-    m = m_new;
-  };
-
-  const int wg_first = max(pos - ctx_rows, pos + r_base - window + 1);
-  const int r_first = max(pos - ctx_rows, pos + r - window + 1);
-  const int seg = head_dim >> 4;
-  for (int p0 = wg_first; p0 < pos; p0 += 16) {
-    const int tile_n = min(16, pos - p0);
-    if (t_tok < tile_n) {
-      const int p = p0 + t_tok;
-      const size_t row_off = size_t(p % window) * size_t(kvd) + size_t(kvh) * size_t(head_dim) + size_t(t_seg) * seg;
-      if (head_dim == 128) {
-        *reinterpret_cast<U32x4*>(&k_lds[t_tok][t_seg * 8]) = *reinterpret_cast<const U32x4*>(k_ring + row_off);
-        *reinterpret_cast<U32x4*>(&v_lds[t_tok][t_seg * 8]) = *reinterpret_cast<const U32x4*>(v_ring + row_off);
-      } else {
-        for (int j = 0; j < seg; ++j) {
-          k_lds[t_tok][t_seg * seg + j] = k_ring[row_off + j];
-          v_lds[t_tok][t_seg * seg + j] = v_ring[row_off + j];
-        }
-      }
-    }
-    __syncthreads();
-    if (row_live) {
-      for (int tk = 0; tk < tile_n; ++tk) {
-        if (p0 + tk >= r_first) step_lds(tk);
-      }
-    }
-    __syncthreads();
-  }
-
-  // Cooperative load of all block_size (<=16) self-KV rows into LDS (values are already BF16-rounded).
-  if (t_tok < block_size) {
-    const size_t base = size_t(row0 + t_tok) * size_t(qkv_stride) + size_t(q_dim) + size_t(kvh) * size_t(head_dim) +
-                        size_t(t_seg) * seg;
-    if (head_dim == 128) {
-      const float4 ka = *reinterpret_cast<const float4*>(qkv + base);
-      const float4 kb = *reinterpret_cast<const float4*>(qkv + base + 4);
-      const float4 va = *reinterpret_cast<const float4*>(qkv + base + kvd);
-      const float4 vb = *reinterpret_cast<const float4*>(qkv + base + kvd + 4);
-      U32x4 kp = {
-          (__float_as_uint(ka.x) >> 16) | (__float_as_uint(ka.y) & 0xFFFF0000u),
-          (__float_as_uint(ka.z) >> 16) | (__float_as_uint(ka.w) & 0xFFFF0000u),
-          (__float_as_uint(kb.x) >> 16) | (__float_as_uint(kb.y) & 0xFFFF0000u),
-          (__float_as_uint(kb.z) >> 16) | (__float_as_uint(kb.w) & 0xFFFF0000u),
-      };
-      U32x4 vp = {
-          (__float_as_uint(va.x) >> 16) | (__float_as_uint(va.y) & 0xFFFF0000u),
-          (__float_as_uint(va.z) >> 16) | (__float_as_uint(va.w) & 0xFFFF0000u),
-          (__float_as_uint(vb.x) >> 16) | (__float_as_uint(vb.y) & 0xFFFF0000u),
-          (__float_as_uint(vb.z) >> 16) | (__float_as_uint(vb.w) & 0xFFFF0000u),
-      };
-      *reinterpret_cast<U32x4*>(&k_lds[t_tok][t_seg * 8]) = kp;
-      *reinterpret_cast<U32x4*>(&v_lds[t_tok][t_seg * 8]) = vp;
-    } else {
-      for (int j = 0; j < seg; ++j) {
-        k_lds[t_tok][t_seg * seg + j] = NemoDFlashF32ToBf16(qkv[base + j]);
-        v_lds[t_tok][t_seg * seg + j] = NemoDFlashF32ToBf16(qkv[base + kvd + j]);
-      }
-    }
-  }
-  __syncthreads();
-
-  if (row_live) {
-    const int blk_end = is_causal ? (r + 1) : block_size;
-    for (int jrow = 0; jrow < blk_end; ++jrow) step_lds(jrow);
-    const float inv_l = 1.0f / l;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      if (j < per) out[(size_t(row) * q_heads + qh) * head_dim + lane * per + j] = NemoDFlashRoundBf16(acc[j] * inv_l);
-    }
-  }
-}
+#include "kernels/draft_attn_split.h"
+#include "kernels/draft_bf16_ops.h"
 
 __global__ void __launch_bounds__(256) SiluMulStridedKernel(const float* __restrict__ gate_up, int inter, int rows,
                                                             float* __restrict__ dst_gate) {
@@ -1409,6 +1283,42 @@ __global__ void __launch_bounds__(256) TopKMergeKernel(const int* __restrict__ t
   const int r = int(blockIdx.x), m = num_chunks * k;
   const int* ids = tmp_ids + size_t(r) * size_t(m);
   const float* vals = tmp_vals + size_t(r) * size_t(m);
+  // Every chunk is already sorted by descending score and ascending ID.
+  // Assign one cursor per chunk. Stage its first eight entries coalesced,
+  // then only the winning cursor advances. The global tail stays exact
+  // even when a single chunk contributes all 32 winners.
+  if constexpr (wave15::sorted_merge) {
+    constexpr int lead = 8;
+    static_assert(kMaxTopKChunks <= 256);
+    __shared__ int front_ids[lead * kMaxTopKChunks];
+    __shared__ float front_vals[lead * kMaxTopKChunks];
+    const int t = int(threadIdx.x), n = min(k, lead);
+    for (int i = t; i < num_chunks * n; i += 256) {
+      const int ch = i / n, rank = i % n, src = ch * k + rank;
+      front_ids[i] = ids[src];
+      front_vals[i] = vals[src];
+    }
+    __syncthreads();
+    int cursor = 0;
+    int id = t < num_chunks ? front_ids[t * n] : -1;
+    float value = t < num_chunks ? front_vals[t * n] : -INFINITY;
+    for (int j = 0; j < k; ++j) {
+      int winner = id;
+      float score = value;
+      BlockArgmax256(score, winner, sv, si);
+      if (!t) {
+        cand_ids[r * k + j] = winner >= 0 ? winner : 0;
+        unary[r * k + j] = winner >= 0 ? score : -INFINITY;
+      }
+      if (winner >= 0 && id == winner && j + 1 < k) {
+        ++cursor;
+        // A cursor advances at most once per output, so cursor <= j+1 < k.
+        id = cursor < n ? front_ids[t * n + cursor] : ids[t * k + cursor];
+        value = cursor < n ? front_vals[t * n + cursor] : vals[t * k + cursor];
+      }
+    }
+    return;
+  }
   float prev_v = INFINITY;
   int prev_id = -1;
   bool have_prev = false;
@@ -1442,7 +1352,8 @@ __device__ __forceinline__ void RunLinearWalkDevice(
     const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, const float* __restrict__ hproj,
     const int* __restrict__ cand_ids, const float* __restrict__ unary, int max_d, int k, int rank, int anchor,
     float softcap, double temperature, uint64_t seed, int pos, const AdaptiveVerifyCurve& curve,
-    DraftLinearOut* __restrict__ out_slot) {
+    DraftLinearOut* __restrict__ out_slot, int dmtp_mode = 0, const int* t1_mtp_dev = nullptr,
+    const float* t1_mtp_prob_dev = nullptr, int row_offset = 0) {
   __shared__ float smem[8];
   __shared__ float raw_sc[kDFlashMaxTopK];
   __shared__ int shared_pred;
@@ -1454,32 +1365,50 @@ __device__ __forceinline__ void RunLinearWalkDevice(
   __shared__ float best_tps;
   __shared__ int best_d;
   const int t = int(threadIdx.x);
+  const bool seed_t1 = (dmtp_mode == 1 || dmtp_mode == 3) && t1_mtp_dev != nullptr && max_d > 0;
   if (t == 0) {
     shared_pred = anchor;
     p_cum = 1.0f;
     e_acc = 1.0f;
     best_tps = -1.0f;
     best_d = max_d;
+    if (seed_t1) {
+      const int t1 = max(*t1_mtp_dev, 0);
+      out_slot->tokens[0] = t1;
+      shared_pred = t1;
+      if (curve.enabled) {
+        float p0 = t1_mtp_prob_dev ? *t1_mtp_prob_dev : 0.85f;
+        if (!(p0 > 0.0f && p0 <= 1.0f)) p0 = 0.85f;
+        p_cum = p0;
+        e_acc = 1.0f + p_cum;
+        if (1 >= min(max(curve.min_d, 1), max_d)) {
+          const float denom = curve.draft_ms + curve.verify_ms[2];
+          best_tps = (denom > 0.0f) ? (e_acc / denom) : 0.0f;
+          best_d = 1;
+        }
+      }
+    }
   }
   __syncthreads();
 
-  for (int e = 0; e < max_d; ++e) {
+  for (int e = seed_t1 ? 1 : 0; e < max_d; ++e) {
+    const int row = e - row_offset;
     const int pred = shared_pred;
     const float ph = t < rank ? NemoDFlashRoundBf16(NemoDFlashBf16ToF32(pred_cb[size_t(pred) * rank + t]) *
-                                                    hproj[size_t(e) * rank + t])
+                                                    hproj[size_t(row) * rank + t])
                               : 0.0f;
     if (t == 0) {
       best_s = -INFINITY;
       best_c = 0;
-      best_tok = cand_ids[e * k];
+      best_tok = cand_ids[row * k];
     }
     __syncthreads();
     for (int c = 0; c < k; ++c) {
-      const int cid = cand_ids[e * k + c];
+      const int cid = cand_ids[row * k + c];
       const float part = t < rank ? ph * NemoDFlashBf16ToF32(succ_cb[size_t(cid) * rank + t]) : 0.0f;
       const float dot = BlockSum256(part, smem);
       if (t == 0) {
-        float raw = unary[e * k + c] + NemoDFlashRoundBf16(dot);
+        float raw = unary[row * k + c] + NemoDFlashRoundBf16(dot);
         if (softcap > 0.0f) raw = softcap * tanhf(raw / softcap);
         raw_sc[c] = raw;
         float sc = raw;
@@ -1534,9 +1463,10 @@ __global__ void __launch_bounds__(256) LinearWalkKernel(
     const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, const float* __restrict__ hproj,
     const int* __restrict__ cand_ids, const float* __restrict__ unary, int max_d, int k, int rank, int anchor,
     float softcap, double temperature, uint64_t seed, int pos, AdaptiveVerifyCurve curve,
-    DraftLinearOut* __restrict__ out_dev) {
+    DraftLinearOut* __restrict__ out_dev, int dmtp_mode, const int* t1_mtp_dev, const float* t1_mtp_prob_dev,
+    int row_offset) {
   RunLinearWalkDevice(pred_cb, succ_cb, hproj, cand_ids, unary, max_d, k, rank, anchor, softcap, temperature, seed, pos,
-                      curve, out_dev);
+                      curve, out_dev, dmtp_mode, t1_mtp_dev, t1_mtp_prob_dev, row_offset);
 }
 
 __global__ void __launch_bounds__(256) LinearWalkBatchKernel(
@@ -1556,11 +1486,11 @@ __global__ void __launch_bounds__(256) LinearWalkBatchKernel(
 __global__ void __launch_bounds__(256) LinearWalkStepKernel(
     const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, const float* __restrict__ hproj,
     const int* __restrict__ cand_ids, const float* __restrict__ unary, int proposals_per_slot, int k, int rank,
-    float softcap, const SingleStepArgs* __restrict__ args, DraftLinearOut* __restrict__ out_dev) {
+    float softcap, const SingleStepArgs* __restrict__ args, DraftLinearOut* __restrict__ out_dev, int row_offset) {
   const auto& d = args->slot;
   const int max_d = min(max(d.max_d, 0), proposals_per_slot);
   RunLinearWalkDevice(pred_cb, succ_cb, hproj, cand_ids, unary, max_d, k, rank, d.anchor_token, softcap, d.temperature,
-                      d.seed, d.pos, args->curve, out_dev);
+                      d.seed, d.pos, args->curve, out_dev, d.dmtp_mode, d.t1_mtp_dev, d.t1_mtp_prob_dev, row_offset);
 }
 
 __device__ __forceinline__ void RunPlanTreeDevice(
@@ -1685,6 +1615,23 @@ __device__ __forceinline__ void RunPlanTreeDevice(
           }
           if (ins >= 0) {
             frontier[ins] = {cand_ids[cur_slot * k + best_c], exp_row, cur_slot, cp, true};
+          }
+        }
+        // Wave 16 dmtp-tree8: merge MTP-1 token-0 at root (agreement boost or dual-root {T1_mtp, T1_df2} sibling!).
+        if (exp_row == 0 && cur_slot == 0 && params.dmtp_mode == 2 && params.t1_mtp_dev != nullptr) {
+          const int t1_m = *params.t1_mtp_dev;
+          if (t1_m >= 0 && t1_m < vocab) {
+            float pm = params.t1_mtp_prob_dev ? *params.t1_mtp_prob_dev : 0.80f;
+            if (!(pm > 0.0f && pm <= 1.0f)) pm = 0.80f;
+            int found = -1;
+            for (int j = 0; j < f_len; ++j)
+              if (frontier[j].live && frontier[j].parent == 0 && frontier[j].tok == t1_m) { found = j; break; }
+            if (found >= 0) {
+              frontier[found].cp = fmaxf(frontier[found].cp, fminf(0.98f, pm + (1.0f - pm) * frontier[found].cp));
+            } else {
+              const int dst = (f_len < kFMax) ? f_len++ : (kFMax - 1);
+              frontier[dst] = {t1_m, 0, 0, fmaxf(pm, params.min_prob), true};
+            }
           }
         }
       }
@@ -1980,6 +1927,39 @@ void LaunchPackBf16Tiled(const uint16_t* src_bf16, uint16_t* dst_tiled, int out_
   CheckHip(hipGetLastError(), "LaunchPackBf16Tiled");
 }
 
+void LaunchPackQ2G64FromBf16(const uint16_t* src_bf16, int row_offset, int num_rows, int width, uint32_t* dst_codes,
+                             uint16_t* dst_scales, void* stream) {
+  kernels::draft_q2::LaunchPackFromBf16(src_bf16, row_offset, num_rows, width, dst_codes, dst_scales,
+                                        static_cast<hipStream_t>(stream));
+  CheckHip(hipGetLastError(), "LaunchPackQ2G64FromBf16");
+}
+
+void LaunchPackQ2G64FromQ4(const uint8_t* q4_codes, const uint16_t* q4_scales, int vocab, int width,
+                           uint32_t* dst_codes, uint16_t* dst_scales, void* stream) {
+  kernels::draft_q2::LaunchPackFromQ4(q4_codes, q4_scales, vocab, width, dst_codes, dst_scales,
+                                      static_cast<hipStream_t>(stream));
+  CheckHip(hipGetLastError(), "LaunchPackQ2G64FromQ4");
+}
+
+void LaunchFusedQ2ScreenTopK(const uint32_t* q2_codes, const uint16_t* q2_scales, int vocab, int width,
+                             const float* x_fp32, const uint16_t* x_bf16, int rows, int top_k, float output_multiplier,
+                             float softcap, const NativeHeadRef* native_head, const uint16_t* bf16_head, int* tmp_ids,
+                             float* tmp_vals, int* cand_ids, float* unary, void* stream) {
+  if (rows <= 0) return;
+  kernels::draft_q2::NativeHeadRef nh{};
+  if (native_head && native_head->Valid()) {
+    nh = {native_head->words, native_head->index, native_head->table, native_head->word_count, native_head->rows,
+          native_head->escape_bits};
+  }
+  auto merge_cb = [](const int* ti, const float* tv, int r, int nc, int k, int* ci, float* u, hipStream_t st) {
+    TopKMergeKernel<<<r, 256, 0, st>>>(ti, tv, nc, k, ci, u);
+  };
+  kernels::draft_q2::LaunchScreenAndRescore(q2_codes, q2_scales, vocab, width, x_fp32, x_bf16, rows, top_k,
+                                            output_multiplier, softcap, nh.Valid() ? &nh : nullptr, bf16_head, tmp_ids,
+                                            tmp_vals, cand_ids, unary, merge_cb, static_cast<hipStream_t>(stream));
+  CheckHip(hipGetLastError(), "LaunchFusedQ2ScreenTopK");
+}
+
 void LaunchLinear(const GpuLinearRef& lin, const float* x, int rows, float* out, int out_stride,
                   uint16_t* exl3_xh, size_t exl3_xh_elems, bool force_exact, void* stream) {
   if (rows <= 0) return;
@@ -2217,8 +2197,12 @@ void LaunchCommitContextFp32(const GpuWeightsRef& w, const float* feats_fp32, in
 void LaunchCommitContext(const GpuWeightsRef& w, const uint16_t* taps_bf16, int first_row, int count, int pos0,
                          GpuKvSlotRef& slot, const GpuWorkspaceRef& ws, bool force_exact, void* stream) {
   if (count <= 0) return;
-  const auto& g = w.geom;
   hipStream_t s = static_cast<hipStream_t>(stream);
+  if (CanUseBf16Commit(w, force_exact)) {
+    LaunchCommitContextBf16(w, taps_bf16, first_row, count, pos0, slot, ws, s);
+    return;
+  }
+  const auto& g = w.geom;
   const int fw = g.FeatureWidth();
   const int chunk_max = ws.commit_chunk;
   for (int off = 0; off < count; off += chunk_max) {
@@ -2233,14 +2217,19 @@ void LaunchCommitContext(const GpuWeightsRef& w, const uint16_t* taps_bf16, int 
 
 void LaunchDraftBlockBatch(const GpuWeightsRef& w, const BatchSlotDesc* descs_dev, int num_slots,
                            const uint16_t* target_embedding, const GpuWorkspaceRef& ws, bool force_exact,
-                           void* stream) {
+                           void* stream, int active_q_rows) {
   if (num_slots <= 0) return;
+  hipStream_t s = static_cast<hipStream_t>(stream);
+  if (CanUseBf16Proposer(w, ws, force_exact)) {
+    LaunchDraftBlockBatchBf16(w, descs_dev, num_slots, target_embedding, ws, s, active_q_rows);
+    return;
+  }
   const auto& g = w.geom;
   const int Bk = g.block_size, D = g.hidden, Q = g.QDim(), KV = g.KvDim(), I = g.intermediate;
   const int NC = g.ConvProjOut();
   const int qkv_stride = Q + 2 * KV;
   const int total_rows = num_slots * Bk;
-  hipStream_t s = static_cast<hipStream_t>(stream);
+  const int l4_rows = (num_slots == 1 && active_q_rows > 0 && active_q_rows < Bk) ? active_q_rows : Bk;
 
   EmbedInitNormBatchKernel<<<dim3(Bk, num_slots), 256, 0, s>>>(
       target_embedding, descs_dev, g.mask_token_id, w.layers[0].input_norm, D, Bk, g.rms_norm_eps, ws.residual, ws.h);
@@ -2250,6 +2239,9 @@ void LaunchDraftBlockBatch(const GpuWeightsRef& w, const BatchSlotDesc* descs_de
   for (int l = 0; l < g.layers; ++l) {
     const auto& L = w.layers[size_t(l)];
     const bool apply_rope = !g.layer_no_rope[size_t(l)];
+    const bool last = (l == g.layers - 1);
+    const int q_r = last ? l4_rows : Bk;
+    const int post_total = last ? (num_slots * l4_rows) : total_rows;
     if (l > 0) {
       ConvFinishAddNormBatchKernel<<<dim3(Bk, num_slots), 256, 0, s>>>(
           ws.m, ws.mlp_conv_proj, prev_mlp_base, ws.residual, L.input_norm, D, Bk, g.conv_taps, g.conv_group_size,
@@ -2277,40 +2269,57 @@ void LaunchDraftBlockBatch(const GpuWeightsRef& w, const BatchSlotDesc* descs_de
         descs_dev, apply_rope);
     CheckHip(hipGetLastError(), "BlockQkNormRopeBatchKernel");
 
-    BlockAttnBatchKernel<<<dim3(g.q_heads, (Bk + 7) / 8, num_slots), 256, 0, s>>>(
-        ws.qkv, qkv_stride, descs_dev, l, g.q_heads, g.kv_heads, g.head_dim, Bk, g.LayerWindow(l), g.is_causal, ws.att);
-    CheckHip(hipGetLastError(), "BlockAttnBatchKernel");
+    if (!force_exact && wave16::cu40_waves && ws.attn_partial_out && ws.attn_partial_ml) {
+      BlockAttnSplitKernel<<<dim3(g.q_heads, (q_r + 7) / 8, num_slots * kAttnSplits), 256, 0, s>>>(
+          ws.qkv, qkv_stride, descs_dev, l, g.q_heads, g.kv_heads, g.head_dim, Bk, q_r, g.LayerWindow(l), g.is_causal,
+          ws.attn_partial_out, ws.attn_partial_ml);
+      CheckHip(hipGetLastError(), "BlockAttnSplitKernel");
+      BlockAttnMergeKernel<<<dim3(g.q_heads, q_r, num_slots), 32, 0, s>>>(
+          ws.attn_partial_out, ws.attn_partial_ml, g.q_heads, g.head_dim, Bk, q_r, ws.att);
+      CheckHip(hipGetLastError(), "BlockAttnMergeKernel");
+    } else {
+      BlockAttnBatchKernel<<<dim3(g.q_heads, (q_r + 7) / 8, num_slots), 256, 0, s>>>(
+          ws.qkv, qkv_stride, descs_dev, l, g.q_heads, g.kv_heads, g.head_dim, Bk, q_r, g.LayerWindow(l), g.is_causal,
+          ws.att);
+      CheckHip(hipGetLastError(), "BlockAttnBatchKernel");
+    }
 
-    LaunchLinear(L.o_proj, ws.att, total_rows, ws.m, D, ws.exl3_xh, ws.exl3_xh_elems, force_exact, stream);
-    ConvFinishAddNormBatchKernel<<<dim3(Bk, num_slots), 256, 0, s>>>(
+    LaunchLinear(L.o_proj, ws.att, post_total, ws.m, D, ws.exl3_xh, ws.exl3_xh_elems, force_exact, stream);
+    ConvFinishAddNormBatchKernel<<<dim3(q_r, num_slots), 256, 0, s>>>(
         ws.m, ws.conv_proj, L.attn_conv_base, ws.residual, L.post_attn_norm, D, Bk, g.conv_taps, g.conv_group_size,
-        g.rms_norm_eps, 0, ws.h);
+        g.rms_norm_eps, 0, ws.h, nullptr, Bk);
     CheckHip(hipGetLastError(), "ConvFinishAddNormBatchKernel post_attn");
 
-    LaunchLinear(L.mlp_conv_proj, ws.h, total_rows, ws.mlp_conv_proj, NC, ws.exl3_xh, ws.exl3_xh_elems, force_exact,
+    LaunchLinear(L.mlp_conv_proj, ws.h, post_total, ws.mlp_conv_proj, NC, ws.exl3_xh, ws.exl3_xh_elems, force_exact,
                  stream);
-    ConvBatchKernel<<<dim3((D + 255) / 256, Bk, num_slots), 256, 0, s>>>(
+    ConvBatchKernel<<<dim3((D + 255) / 256, q_r, num_slots), 256, 0, s>>>(
         ws.h, ws.mlp_conv_proj, L.mlp_conv_base, 0, D, Bk, g.conv_taps, g.conv_group_size, ws.y);
     CheckHip(hipGetLastError(), "ConvBatchKernel mlp side 0");
 
-    if (L.fused_gate_up) {
-      LaunchLinear(L.gate_up_proj, ws.y, total_rows, ws.gate_up, 2 * I, ws.exl3_xh, ws.exl3_xh_elems, force_exact,
-                   stream);
+    if (L.fused_gate_up && L.gate_up_interleaved && L.gate_up_proj.storage == LinearStorage::kQ4G64) {
+      kernels::draft_q4::LaunchSwiGLU<float>(ws.y, post_total, reinterpret_cast<const uint32_t*>(L.gate_up_proj.data),
+                                             L.gate_up_proj.scales, I, D, ws.gate, I, s);
     } else {
-      LaunchLinear(L.gate_proj, ws.y, total_rows, ws.gate_up, 2 * I, ws.exl3_xh, ws.exl3_xh_elems, force_exact, stream);
-      LaunchLinear(L.up_proj, ws.y, total_rows, ws.gate_up + I, 2 * I, ws.exl3_xh, ws.exl3_xh_elems, force_exact,
-                   stream);
+      if (L.fused_gate_up) {
+        LaunchLinear(L.gate_up_proj, ws.y, post_total, ws.gate_up, 2 * I, ws.exl3_xh, ws.exl3_xh_elems, force_exact,
+                     stream);
+      } else {
+        LaunchLinear(L.gate_proj, ws.y, post_total, ws.gate_up, 2 * I, ws.exl3_xh, ws.exl3_xh_elems, force_exact, stream);
+        LaunchLinear(L.up_proj, ws.y, post_total, ws.gate_up + I, 2 * I, ws.exl3_xh, ws.exl3_xh_elems, force_exact,
+                     stream);
+      }
+      SiluMulStridedKernel<<<(post_total * I + 255) / 256, 256, 0, s>>>(ws.gate_up, I, post_total, ws.gate);
+      CheckHip(hipGetLastError(), "SiluMulStridedKernel");
     }
-    SiluMulStridedKernel<<<(total_rows * I + 255) / 256, 256, 0, s>>>(ws.gate_up, I, total_rows, ws.gate);
-    CheckHip(hipGetLastError(), "SiluMulStridedKernel");
-    LaunchLinear(L.down_proj, ws.gate, total_rows, ws.m, D, ws.exl3_xh, ws.exl3_xh_elems, force_exact, stream);
+    LaunchLinear(L.down_proj, ws.gate, post_total, ws.m, D, ws.exl3_xh, ws.exl3_xh_elems, force_exact, stream);
     prev_mlp_base = L.mlp_conv_base;
   }
 
-  // Final side-1 conv + residual add + final norm on proposal rows 1..Bk-1, packed contiguously [num_slots * P, D].
-  ConvFinishAddNormBatchKernel<<<dim3(Bk - 1, num_slots), 256, 0, s>>>(
+  // Final side-1 conv + residual add + final norm on proposal rows 1..l4_rows-1 (writes both FP32 and BF16!).
+  const int final_out = l4_rows - 1;
+  ConvFinishAddNormBatchKernel<<<dim3(final_out, num_slots), 256, 0, s>>>(
       ws.m, ws.mlp_conv_proj, prev_mlp_base, ws.residual, w.norm, D, Bk, g.conv_taps, g.conv_group_size, g.rms_norm_eps,
-      1, ws.draft_out);
+      1, ws.draft_out, ws.draft_out_bf16, final_out);
   CheckHip(hipGetLastError(), "ConvFinishAddNormBatchKernel final");
 }
 
@@ -2341,11 +2350,13 @@ void LaunchTopK32(const float* logits, int rows, int vocab, int k, int* tmp_ids,
 
 void LaunchLinearWalk(const GpuWeightsRef& w, const float* hproj, const int* cand_ids, const float* unary,
                       int proposals, int anchor, double temperature, uint64_t seed, int pos,
-                      const AdaptiveVerifyCurve& curve, DraftLinearOut* out_dev, void* stream) {
+                      const AdaptiveVerifyCurve& curve, DraftLinearOut* out_dev, void* stream, int dmtp_mode,
+                      const int* t1_mtp_dev, const float* t1_mtp_prob_dev, int row_offset) {
   const auto& g = w.geom;
   LinearWalkKernel<<<1, 256, 0, static_cast<hipStream_t>(stream)>>>(
       w.sel_pred, w.sel_succ, hproj, cand_ids, unary, proposals, g.selector_top_k, g.selector_rank, anchor,
-      g.final_logit_softcap, temperature, seed, pos, curve, out_dev);
+      g.final_logit_softcap, temperature, seed, pos, curve, out_dev, dmtp_mode, t1_mtp_dev, t1_mtp_prob_dev,
+      row_offset);
   CheckHip(hipGetLastError(), "LinearWalkKernel");
 }
 
@@ -2361,11 +2372,11 @@ void LaunchLinearWalkBatch(const GpuWeightsRef& w, const float* hproj, const int
 }
 
 void LaunchLinearWalkStep(const GpuWeightsRef& w, const float* hproj, const int* cand_ids, const float* unary,
-                          const SingleStepArgs* args_dev, DraftLinearOut* out_dev, void* stream) {
+                          const SingleStepArgs* args_dev, DraftLinearOut* out_dev, void* stream, int row_offset) {
   const auto& g = w.geom;
   LinearWalkStepKernel<<<1, 256, 0, static_cast<hipStream_t>(stream)>>>(
       w.sel_pred, w.sel_succ, hproj, cand_ids, unary, g.Proposals(), g.selector_top_k, g.selector_rank,
-      g.final_logit_softcap, args_dev, out_dev);
+      g.final_logit_softcap, args_dev, out_dev, row_offset);
   CheckHip(hipGetLastError(), "LinearWalkStepKernel");
 }
 

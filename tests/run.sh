@@ -25,7 +25,7 @@ TMPDIR=$(cd "${TMPDIR:-/tmp}" && pwd -P) && export TMPDIR  # The engine follows 
 mkdir -p "$build/logs" "$build/src"
 xattr -w 'com.apple.fileprovider.ignore#P' 1 "$build"
 copy_sources() {
-  rsync -a --delete --exclude /tests/build "$@" "$root"/{crucible,tests,Dockerfile,.containerignore,SHA256SUMS} "$root"/*.{md,sh} "$build/src/"
+  rsync -a --delete --exclude /tests/build "$@" "$root"/{crucible,tests,docs,Dockerfile,.containerignore,SHA256SUMS} "$root"/*.{md,sh} "$build/src/"
 }
 copy_sources -n --out-format=%n | (cd "$root" && tr '\n' '\0' | xargs -0 -n 4 -P 48 cat > /dev/null 2>&1)
 copy_sources || exit 1
@@ -91,7 +91,7 @@ gfx1151() {  # SOURCE OUTPUT: compile the GPU code of a source to assembly
   local rocm=$build/core-10.2
   "$LLVM/bin/clang++" -x hip --cuda-device-only --offload-arch=gfx1151 --no-gpu-bundle-output -std=c++20 -O3 -w -S -mcode-object-version=6 \
     --rocm-path="$rocm" --hip-path="$rocm" --hip-version=10.2.0 --rocm-device-lib-path="$rocm/lib/llvm/amdgcn/bitcode" \
-    -D__HIP_PLATFORM_AMD__ -DMODULAR_BUILD=1 -DNEMOCHONK_PREFILL_16K=1 -isystem "$rocm/include" -isystem "$tests/compat/macos" \
+    -D__HIP_PLATFORM_AMD__ -DMODULAR_BUILD=1 -DNEMOCHONK_PREFILL_16K=1 -DNEMOCHONK_WAVE16="${NEMOCHONK_WAVE16:-255}" -isystem "$rocm/include" -isystem "$tests/compat/macos" \
     -include "$tests/compat/compat.h" -include hip/hip_runtime.h -include "$tests/isa/prelude.h" \
     -o "$2" "$1"
 }

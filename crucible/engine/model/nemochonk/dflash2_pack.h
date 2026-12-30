@@ -453,6 +453,8 @@ inline uint64_t NemoDFlashReservationBytes(const std::string& dir, int slots = 1
   const std::string cfg_path = dir + "/config.json";
   const std::string st_path = dir + "/model.safetensors";
   const NemoDFlashGeometry g = ParseNemoDFlashConfigJson(cfg_path, allow_synthetic_target, global_window_override);
+  // Reject an incompatible pack before loading the native target.
+  (void)ValidateNemoDFlashPack(st_path, g, allow_synthetic_target);
   std::ifstream f(st_path, std::ios::binary | std::ios::ate);
   if (!f) throw std::runtime_error("nemochonk dflash2: cannot open " + st_path);
   const auto sz = f.tellg();

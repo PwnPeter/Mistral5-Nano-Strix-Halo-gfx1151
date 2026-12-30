@@ -23,6 +23,8 @@
 
 #include "workspace.h"
 
+#include <chrono>
+
 namespace crucible::nemochonk {
 #ifdef NEMOCHONK_TRUNK_CAPTURE
 // Only the offline calibration TU observes exact pre-projection buffers.
@@ -575,6 +577,7 @@ class Network final : public Model {
 #ifdef __HIPCC__
     dflash_gpu_ = std::make_unique<dflash2_gpu::GpuRuntime>();
     dflash_gpu_->Init(loaded, PassRows(), exact_, tree);
+    BuildDFlashQ2Screen();
     for (int i = 0; i < kMaxSlots; ++i) {
       if (slots_[i]) dflash_gpu_->EnsureSlot(i);
     }
@@ -588,6 +591,25 @@ class Network final : public Model {
   bool HasDFlash() const override { return dflash_active_; }
   int DFlashMaxSpec() const override { return dflash_active_ ? dflash_geom_.Proposals() : 0; }
   bool DFlashTreeEnabled() const override { return dflash_active_ && dflash_tree_; }
+  bool DFlashHybrid() const override {
+#ifdef __HIPCC__
+    return dflash_active_ && dflash_gpu_ && dflash_gpu_->HybridEnabled();
+#else
+    return false;
+#endif
+  }
+  int DFlashBatchMtpMin() const override {
+#ifdef __HIPCC__
+    return (dflash_active_ && dflash_gpu_ && dflash_gpu_->HybridEnabled()) ? dflash_gpu_->BatchMtpMin() : 0;
+#else
+    return 0;
+#endif
+  }
+#ifdef __HIPCC__
+  void ObserveDFlashStep(int slot, double dt_ms, int proposed, int accepted, int emitted, bool used_mtp) override;
+#else
+  void ObserveDFlashStep(int, double, int, int, int, bool) override {}
+#endif
   uint64_t DFlashKvBytesPerSlot() const override { return dflash_active_ ? dflash_geom_.RingKvBytesPerSlot() : 0; }
   size_t DFlashExpectedSnapshotBytes(int slot) const override {
     if (!dflash_active_ || slot < 0 || slot >= kMaxSlots || !slots_[slot]) return 0;
@@ -1243,7 +1265,8 @@ class Network final : public Model {
   void NativeRecurrent(const RecurrentWeights&, int, int, bool, kernels::native_wide::BufFormat*, int, const uint16_t*);
   void NativeAttention(const AttentionWeights&, int, int, int, kernels::native_wide::WideOutLayout = {}, kernels::native_wide::BufFormat* = nullptr);
   void NativeDense(const DenseWeights&, int, bool = false, uint16_t* = nullptr, bool = false, uint16_t* = nullptr, bool = false, kernels::native_wide::BufFormat* = nullptr);
-  void NativeMixture(const ExpertWeights&, int, bool, bool = false, kernels::native_wide::BufFormat* = nullptr);
+  void NativeMixture(const ExpertWeights&, int, bool, bool = false, kernels::native_wide::BufFormat* = nullptr,
+                     const RecurrentWeights* = nullptr, uint16_t* = nullptr);
   void NativeHead(const float*, int, bool);
   // A shorter pass cannot amortize expanding the weights. Both paths
   // use the same ordered FP16 WMMA chain and output transform.
@@ -2229,7 +2252,7 @@ class Network final : public Model {
       kernels::DsaBatch batch{m, context, pos, row.page_ids, row.kv_segs, row.idx_segs};
       HIP_OK((kernels::launch_dsa_mqa<false, kernels::DsaKvRow>(
           a_->q, static_cast<const kernels::DsaKvRow*>(row.kv), att->ids, a_->heads, nullptr, batch, count,
-          gpu::AttentionScratch::kSplits, att->partials, sizeof(att->partials), nullptr)));
+          gpu::AttentionScratch::kDecodeSplits, att->partials, sizeof(att->partials), nullptr)));
     } else {
       HIP_OK(kernels::launch_dsa_pack_index(a_->iq, a_->ik, a_->iw, att->queries, row.pages, m, pos, nullptr,
                                             row.page_ids, 0, row.idx_segs));
@@ -2237,13 +2260,29 @@ class Network final : public Model {
       for (int r = 0; r < m; r += limit) {
         const int q_batch = std::min(limit, m - r);
         kernels::DsaBatch batch{q_batch, context, pos + r, row.page_ids, row.kv_segs, row.idx_segs};
-        HIP_OK((kernels::launch_dsa_index_scores<6, false>(att->queries + r, row.pages, att->scores, batch, nullptr)));
+        if constexpr (wave16::fast_index_100k) {
+          if (!exact_) {
+            if (wave8::decode && q_batch >= 2 && context >= kernels::dsa_detail::kMwgMinContext) {
+              gpu::IndexPairs plan{batch, {}, {}};
+              const int groups = plan.Group(q_batch);
+              kernels::dsa_detail::index_scores_f16<6, gpu::IndexPairs><<<dim3((context + 63) / 64, groups), 128>>>(
+                  att->queries + r, row.pages, att->scores, plan);
+              HIP_OK(hipGetLastError());
+            } else {
+              HIP_OK((kernels::launch_dsa_index_scores_f16<6, false>(att->queries + r, row.pages, att->scores, batch, nullptr)));
+            }
+          } else {
+            HIP_OK((kernels::launch_dsa_index_scores<6, false>(att->queries + r, row.pages, att->scores, batch, nullptr)));
+          }
+        } else {
+          HIP_OK((kernels::launch_dsa_index_scores<6, false>(att->queries + r, row.pages, att->scores, batch, nullptr)));
+        }
         dflash2_gpu::LaunchMaskSiblings16(att->scores, context, pos, r, q_batch, dflash_wide_fork_, nullptr);
         HIP_OK(kernels::launch_dsa_select_fast(att->scores, att->ids, batch, q_batch, count,
                                                att->retained, sizeof(att->retained), nullptr));
         HIP_OK((kernels::launch_dsa_mqa<false, kernels::DsaKvRow>(
             a_->q + r * 4096, static_cast<const kernels::DsaKvRow*>(row.kv), att->ids, a_->heads + r * 4096, nullptr,
-            batch, count, gpu::AttentionScratch::kSplits, att->partials, sizeof(att->partials), nullptr)));
+            batch, count, gpu::AttentionScratch::kDecodeSplits, att->partials, sizeof(att->partials), nullptr)));
       }
     }
   }
@@ -2259,131 +2298,13 @@ class Network final : public Model {
     }
     return nullptr;
   }
+  void BuildDFlashQ2Screen();
+  void LaunchDmtpStep0(int token, int pos);
   void DraftDFlash2One(int slot_idx, int anchor_token, int pos, int max_d, int route_k, bool allow_tree,
-                       std::vector<int>& out_input, DFlashTreeFork& out_fork) {
-    const auto& g = dflash_geom_;
-    const auto& w = dflash_gpu_->Weights();
-    const auto& ws = dflash_gpu_->Ws();
-    const int P = g.Proposals();
-    const bool run_tree = allow_tree && dflash_tree_ && max_d > 1;
-    const auto curve = dflash2_gpu::ResolveAdaptiveCurve(route_k, exact_, dflash_gpu_->EstimatedDraftMs(), native_);
-
-    out_input.clear();
-    out_fork = {};
-
-    if (!exact_ && !dflash_gpu_->UseQ8Head()) {
-      dflash2_gpu::SingleStepArgs args{};
-      args.slot = dflash_gpu_->MakeSlotDesc(slot_idx, anchor_token, pos, max_d, slots_[slot_idx]->race.temperature,
-                                            slots_[slot_idx]->race.seed, DFlashSlotPrior(slot_idx));
-      args.curve = curve;
-      if (run_tree) {
-        args.tree.anchor = anchor_token;
-        args.tree.max_nodes = max_d;
-        args.tree.temperature = slots_[slot_idx]->race.temperature;
-        args.tree.seed = slots_[slot_idx]->race.seed;
-        args.tree.pos = pos;
-        args.tree.couple_noise = true;
-        args.tree.curve = curve;
-      }
-      dflash2_gpu::DraftLinearOut lin_out{};
-      dflash::TreeWindow<dflash::kBlockRows, dflash::kBlockRows - 1> tree{};
-      dflash_gpu_->RunSingleFastDraft(plan_.embedding, Screen()->codes, Screen()->scales, args, run_tree, &lin_out,
-                                      &tree);
-      if (run_tree) {
-        out_input.assign(tree.tokens.begin(), tree.tokens.begin() + tree.count);
-        out_fork = tree.fork;
-      } else {
-        const int d = std::clamp(lin_out.count, 0, max_d);
-        out_input.resize(size_t(d + 1));
-        out_input[0] = anchor_token;
-        for (int j = 0; j < d; ++j) out_input[size_t(1 + j)] = lin_out.tokens[j];
-      }
-      return;
-    }
-
-    // Exact (CRUCIBLE_EXACT=1) or Q8 readout head path.
-    const auto& st = dflash_gpu_->Slot(slot_idx);
-    dflash2_gpu::LaunchDraftBlock(w, st, plan_.embedding, anchor_token, pos, ws, exact_, nullptr);
-    if (exact_) {
-      gpu::ExactHead(plan_.head, ws.draft_out, ws.logits, P);
-    } else {
-      ReadHead(ws.draft_out, ws.logits, P);
-    }
-    dflash2_gpu::LaunchScaleSoftcapLogits(ws.logits, P, kVocab, g.output_multiplier, g.final_logit_softcap, nullptr);
-    dflash2_gpu::LaunchTopK32(ws.logits, P, kVocab, g.selector_top_k, ws.topk_tmp_ids, ws.topk_tmp_vals,
-                              ws.cand_ids, ws.unary, nullptr);
-    dflash2_gpu::LaunchLinear(w.sel_hidden_proj, ws.draft_out, P, ws.hproj, g.selector_rank, ws.exl3_xh,
-                              ws.exl3_xh_elems, exact_, nullptr);
-
-    if (run_tree) {
-      dflash2_gpu::GpuTreePlanParams params{};
-      params.anchor = anchor_token;
-      params.max_nodes = max_d;
-      params.temperature = slots_[slot_idx]->race.temperature;
-      params.seed = slots_[slot_idx]->race.seed;
-      params.pos = pos;
-      params.couple_noise = true;
-      params.curve = curve;
-      dflash2_gpu::LaunchPlanTree(w, ws.hproj, ws.cand_ids, ws.unary, params, ws.sel_tree_out, nullptr);
-      dflash::TreeWindow<dflash::kBlockRows, dflash::kBlockRows - 1> tree{};
-      Buffer::Fetch(&tree, ws.sel_tree_out, sizeof(tree));
-      out_input.assign(tree.tokens.begin(), tree.tokens.begin() + tree.count);
-      out_fork = tree.fork;
-    } else {
-      dflash2_gpu::LaunchLinearWalk(w, ws.hproj, ws.cand_ids, ws.unary, max_d, anchor_token,
-                                    slots_[slot_idx]->race.temperature, slots_[slot_idx]->race.seed, pos, curve,
-                                    ws.sel_linear_out, nullptr);
-      dflash2_gpu::DraftLinearOut lin_out{};
-      Buffer::Fetch(&lin_out, ws.sel_linear_out, sizeof(lin_out));
-      const int d = std::clamp(lin_out.count, 0, max_d);
-      out_input.resize(size_t(d + 1));
-      out_input[0] = anchor_token;
-      for (int j = 0; j < d; ++j) out_input[size_t(1 + j)] = lin_out.tokens[j];
-    }
-  }
+                       bool run_dmtp, std::vector<int>& out_input, DFlashTreeFork& out_fork);
   // True batched multi-slot DFlash2 drafting (C = 2..8): reads drafter & ScreenHead weights ONCE across all C slots!
   void DraftDFlash2Batch(const std::vector<dflash2_gpu::BatchSlotDesc>& descs, int route_k,
-                         std::vector<dflash2_gpu::DraftLinearOut>& out_slots) {
-    const int n_slots = int(descs.size());
-    out_slots.assign(size_t(n_slots), {});
-    if (n_slots <= 0) return;
-    const auto& g = dflash_geom_;
-    const auto& w = dflash_gpu_->Weights();
-    const auto& ws = dflash_gpu_->Ws();
-    const int P = g.Proposals();
-    const int total_prop = n_slots * P;
-    const auto curve = dflash2_gpu::ResolveAdaptiveCurve(route_k, exact_, dflash_gpu_->EstimatedDraftMs(), native_);
-
-    Buffer::Upload(ws.batch_descs, descs.data(), size_t(n_slots) * sizeof(dflash2_gpu::BatchSlotDesc));
-    dflash2_gpu::LaunchDraftBlockBatch(w, ws.batch_descs, n_slots, plan_.embedding, ws, exact_, nullptr);
-
-    if (!exact_ && !dflash_gpu_->UseQ8Head()) {
-      dflash2_gpu::LaunchFusedQ4ScreenTopK(Screen()->codes, Screen()->scales, kVocab, kWidth, ws.draft_out,
-                                           ws.draft_out_bf16, total_prop, g.selector_top_k, g.output_multiplier,
-                                           g.final_logit_softcap, dflash_gpu_->HeadMode(), ws.batch_descs, n_slots, P,
-                                           ws.topk_tmp_ids, ws.topk_tmp_vals, ws.cand_ids, ws.unary, nullptr);
-    } else {
-      for (int s = 0; s < n_slots; ++s) {
-        const float* x_s = ws.draft_out + size_t(s * P) * size_t(kWidth);
-        if (exact_) {
-          gpu::ExactHead(plan_.head, x_s, ws.logits, P);
-        } else {
-          ReadHead(x_s, ws.logits, P);
-        }
-        dflash2_gpu::LaunchScaleSoftcapLogits(ws.logits, P, kVocab, g.output_multiplier, g.final_logit_softcap,
-                                              nullptr);
-        dflash2_gpu::LaunchTopK32(ws.logits, P, kVocab, g.selector_top_k, ws.topk_tmp_ids, ws.topk_tmp_vals,
-                                  ws.cand_ids + size_t(s * P) * size_t(g.selector_top_k),
-                                  ws.unary + size_t(s * P) * size_t(g.selector_top_k), nullptr);
-      }
-    }
-
-    dflash2_gpu::LaunchLinear(w.sel_hidden_proj, ws.draft_out, total_prop, ws.hproj, g.selector_rank, ws.exl3_xh,
-                              ws.exl3_xh_elems, exact_, nullptr);
-    dflash2_gpu::LaunchLinearWalkBatch(w, ws.hproj, ws.cand_ids, ws.unary, ws.batch_descs, n_slots, curve,
-                                       ws.sel_linear_out, nullptr);
-    Buffer::Fetch(out_slots.data(), ws.sel_linear_out, size_t(n_slots) * sizeof(dflash2_gpu::DraftLinearOut));
-  }
+                         std::vector<dflash2_gpu::DraftLinearOut>& out_slots);
 #endif
   bool dflash_active_ = false;
   bool dflash_tree_ = false;

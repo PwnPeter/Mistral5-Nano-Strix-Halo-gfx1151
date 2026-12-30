@@ -75,7 +75,7 @@ FILE_LOC_CEILINGS: dict[str, int] = {
     'engine/model/glm5next/gpu_model.h': 4433,
     'engine/model/muse_glimmer/gpu_kernels.h': 2172,
     'engine/model/nemochonk/dflash2_kernels.hip': 2480,
-    'engine/model/nemochonk/forward.h': 2436,
+    'engine/model/nemochonk/forward.h': 2332,
     'engine/runtime/kv_page_pool.h': 2503,
     'engine/runtime/qwen4_dflash2.h': 1748,
     'engine/runtime/state_disk.h': 2004,

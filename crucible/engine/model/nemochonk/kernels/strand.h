@@ -45,7 +45,11 @@ struct Packed {
 };
 
 namespace detail {
-struct Code { uint32_t bits; uint8_t length; bool escape; };
+// Direct prefixes have at most ten bits. Keep two adjacent codewords
+// in the footprint of one old entry during the lane-major pass.
+using CodeBits = std::conditional_t<wave15::compact_codes, uint16_t, uint32_t>;
+struct Code { CodeBits bits; uint8_t length; bool escape; };
+static_assert(kTableBits <= 16 && (!wave15::compact_codes || sizeof(Code) == 4));
 constexpr unsigned kLiteral=65536;  // The symbol of the escape code.
 
 inline unsigned Symbol(const uint16_t* w,bool mx) {
@@ -85,7 +89,7 @@ inline std::vector<Code> Train(std::vector<uint32_t> counts,std::array<uint32_t,
       uint32_t bits=0;
       for (unsigned j=0;j<length;++j) bits=bits<<1|(prefix>>j&1);
       const bool escape=symbols[i]==kLiteral;
-      codes[symbols[i]]={bits,uint8_t(length),escape};
+      codes[symbols[i]]={CodeBits(bits),uint8_t(length),escape};
       for (unsigned j=bits;j<kTableSize;j+=1u<<length) table[j]=length|(escape ? kEscape : InPlace(symbols[i]));
       ++prefix;
     }
@@ -140,7 +144,7 @@ inline void Encode(const uint16_t* w,unsigned k,unsigned rows,bool mx,const std:
           uint32_t bits=0, length=0;
           for (unsigned j=0;j<N;++j) {
             const auto c=codes[Symbol(p[j]+lane*8,mx)];
-            bits|=c.bits<<length;
+            bits|=uint32_t(c.bits)<<length;
             length+=c.length;
             escapes[j]|=uint32_t(c.escape)<<lane;
           }

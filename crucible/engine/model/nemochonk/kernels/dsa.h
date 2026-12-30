@@ -211,6 +211,13 @@ using I32x4 = int __attribute__((ext_vector_type(4)));
 using F32x4 = float __attribute__((ext_vector_type(4)));
 inline constexpr float inf = __builtin_inff();
 
+// Convert bytes 0 and 2 of x from E4M3FN to exact normal binary16 values (2^-9 .. 448).
+__device__ __forceinline__ uint32_t half_pair_normal(uint32_t x) {
+  const Half2 v = __builtin_bit_cast(Half2, half_pair(x));
+  const Half2 scaled = v * Half2{_Float16(256.0f), _Float16(256.0f)};
+  return __builtin_bit_cast(uint32_t, scaled);
+}
+
 __device__ __forceinline__ float wave_max(float x) {
 #pragma unroll
   for (int d = 16; d; d >>= 1) x = fmaxf(x, __shfl_xor(x, d, 32));
@@ -422,42 +429,60 @@ __device__ __forceinline__ float prefill_sum(float x) {
 }
 
 using MqaTile=F32x4[2][8][2][32];  // [K/V][selected row][scale group][lane]
-template<class Queue> union MqaStorage {
-  MqaTile tile;
+// Keep the BF16 MTP cache packed until consumption. Each load still
+// moves the same four elements, and the FP32 dot order is unchanged.
+using MqaBf16Tile=uint64_t[2][8][2][32];
+template<class Row> using MqaPanel = std::conditional_t<
+    wave15::draft_lds && std::is_same_v<Row,DsaDraftRow>,MqaBf16Tile,MqaTile>;
+template<class Row,class Queue> union MqaStorage {
+  MqaPanel<Row> tile;
   typename Queue::State routes;
-  static_assert(sizeof(typename Queue::State)<=sizeof(MqaTile));
+  static_assert(sizeof(typename Queue::State)<=sizeof(MqaPanel<Row>));
 };
-template<> union MqaStorage<std::nullptr_t> { MqaTile tile; };
+template<class Row> union MqaStorage<Row,std::nullptr_t> { MqaPanel<Row> tile; };
+
+__device__ __forceinline__ F32x4 mqa_read(F32x4 x) { return x; }
+__device__ __forceinline__ F32x4 mqa_read(uint64_t x) {
+  return {format::Expand(uint32_t(x)),format::Expand(uint32_t(x>>16)),
+          format::Expand(uint32_t(x>>32)),format::Expand(uint32_t(x>>48))};
+}
 
 // Each block covers all 16 heads. Eight waves load K, and eight load V. Each
 // wave then owns one query head. Each lane owns four columns in each 128-group.
 template <class Row, bool Prefill, class Batch=DsaBatch, class Queue=std::nullptr_t>
-__global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, const Row* __restrict__ cache,
+__global__ void __launch_bounds__(512)
+mqa(const float* __restrict__ query, const Row* __restrict__ cache,
                                           const int* __restrict__ ids, float* __restrict__ out,
                                           float* __restrict__ lse, Batch batch, int k, int splits,
                                           Partial* __restrict__ partials, Queue queue={}) {
-  __shared__ MqaStorage<Queue> storage;
+  __shared__ MqaStorage<Row,Queue> storage;
   int split=blockIdx.x, r=blockIdx.y;
   if constexpr (!std::is_same_v<Queue,std::nullptr_t>) {
     // One disjoint block owns the routed queue. No attention block
     // consumes it. The next launch is the global visibility boundary.
-    // The C1 64-way partition needs a single queue block across the
+    // The C1 flat partition needs a single queue block across the
     // entire batch. Keep the two-dimensional mapping for shorter spans.
-    if (wave12::compact_queue && std::is_same_v<Batch,DsaBatch> && splits==64) {
+    constexpr int kFlatSplits = wave16::fast_mqa_100k ? 32 : 64;
+    constexpr int kFlatShift = wave16::fast_mqa_100k ? 5 : 6;
+    if (wave12::compact_queue && std::is_same_v<Batch,DsaBatch> && splits == kFlatSplits) {
       if (blockIdx.x+1==gridDim.x) return queue(storage.routes);
-      split=blockIdx.x & 63;
-      r=blockIdx.x >> 6;
+      split=blockIdx.x & (kFlatSplits - 1);
+      r=blockIdx.x >> kFlatShift;
     } else if (blockIdx.x==unsigned(splits)) {
       if (!blockIdx.y) queue(storage.routes);
       return;
     }
+  }
+  if constexpr (wave16::fast_mqa_100k && !Prefill) {
+    split = __builtin_amdgcn_readfirstlane(split);
+    r = __builtin_amdgcn_readfirstlane(r);
   }
   auto& tile=storage.tile;
   __shared__ int live[8];
   const int lane = threadIdx.x & 31, head = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const int slot = head & 7, part = head >> 3;
   const int h = r * 16 + head;
-  const int visible = batch.visible(r);
+  const int visible = (wave16::fast_mqa_100k && !Prefill) ? __builtin_amdgcn_readfirstlane(batch.visible(r)) : batch.visible(r);
   const int32_t* pt = nullptr;
   void* const* kv_segs = nullptr;
   if constexpr (std::is_same_v<Batch, DsaBatch>) {
@@ -496,28 +521,44 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
       __syncthreads();
     }
     const Row* row_ptr = rows[offset + slot];
+    if constexpr (wave16::fast_mqa_100k && !Prefill) {
+      const uintptr_t bits = reinterpret_cast<uintptr_t>(row_ptr);
+      const uint32_t lo = __builtin_amdgcn_readfirstlane(uint32_t(bits));
+      const uint32_t hi = __builtin_amdgcn_readfirstlane(uint32_t(bits >> 32));
+      row_ptr = reinterpret_cast<const Row*>((uintptr_t(hi) << 32) | lo);
+    }
     const bool valid = row_ptr != nullptr;
     if (!part && !lane) live[slot] = valid;
     const auto resource = __builtin_amdgcn_make_buffer_rsrc(
         const_cast<Row*>(row_ptr), short(0), valid ? unsigned(sizeof(Row)) : 0u, 0x31004000);
 #pragma unroll
     for (int g = 0; g < 2; ++g) {
-      F32x4 x = {};
-      if (valid) {
-        if constexpr (std::is_same_v<Row,DsaDraftRow>) {
-          const auto raw = __builtin_amdgcn_raw_buffer_load_b64(
-              resource, part * 512 + g * 256 + lane * 8, 0, 6);
-          x = {format::Expand(raw[0]),format::Expand(raw[0]>>16),
-               format::Expand(raw[1]),format::Expand(raw[1]>>16)};
-        } else {
-          const unsigned raw = __builtin_amdgcn_raw_buffer_load_b32(
-              resource, part * 256 + g * 128 + lane * 4, 0, Prefill ? 0 : 6);
-          const unsigned bits = __builtin_amdgcn_raw_buffer_load_b32(
-              resource, 512 + (part * 2 + g) * 4, 0, Prefill ? 0 : 6);
-          x = unpack4(raw, __builtin_bit_cast(float, bits));
+      if constexpr (wave15::draft_lds && std::is_same_v<Row,DsaDraftRow>) {
+        uint64_t packed=0;
+        if (valid) {
+          const auto raw=__builtin_amdgcn_raw_buffer_load_b64(
+              resource,part*512+g*256+lane*8,0,6);
+          packed=uint64_t(raw[0])|(uint64_t(raw[1])<<32);
         }
+        tile[part][slot][g][lane]=packed;
+      } else {
+        F32x4 x = {};
+        if (valid) {
+          if constexpr (std::is_same_v<Row,DsaDraftRow>) {
+            const auto raw = __builtin_amdgcn_raw_buffer_load_b64(
+                resource, part * 512 + g * 256 + lane * 8, 0, 6);
+            x = {format::Expand(raw[0]),format::Expand(raw[0]>>16),
+                 format::Expand(raw[1]),format::Expand(raw[1]>>16)};
+          } else {
+            const unsigned raw = __builtin_amdgcn_raw_buffer_load_b32(
+                resource, part * 256 + g * 128 + lane * 4, 0, Prefill ? 0 : 6);
+            const unsigned bits = __builtin_amdgcn_raw_buffer_load_b32(
+                resource, 512 + (part * 2 + g) * 4, 0, Prefill ? 0 : 6);
+            x = unpack4(raw, __builtin_bit_cast(float, bits));
+          }
+        }
+        tile[part][slot][g][lane] = x;
       }
-      tile[part][slot][g][lane] = x;
     }
     __syncthreads();
     float logit[8];
@@ -527,7 +568,7 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
       float dot = 0, dot_error = 0;
 #pragma unroll
       for (int g = 0; g < 2; ++g) {
-        const F32x4 key = tile[0][i][g][lane];
+        const F32x4 key = mqa_read(tile[0][i][g][lane]);
 #pragma unroll
         for (int d = 0; d < 4; ++d) {
           if constexpr (Prefill) dot = fmaf(q[g][d],key[d],dot);
@@ -535,7 +576,11 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
         }
       }
       if constexpr (Prefill) dot=prefill_sum(dot);
-      else dot = wave_sum<32>(dot, dot_error);
+      else {
+        dot = wave_sum<32>(dot, dot_error);
+        if constexpr (wave16::fast_mqa_100k)
+          dot = __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(dot)));
+      }
       logit[i] = live[i] ? dot * 0.0625f : -inf;  // 1/sqrt(256)
       next = fmaxf(next, logit[i]);
     }
@@ -561,7 +606,7 @@ __global__ void __launch_bounds__(512) mqa(const float* __restrict__ query, cons
       add_product(p, 1, denominator, denom_error);
 #pragma unroll
       for (int g = 0; g < 2; ++g) {
-        const F32x4 v = tile[1][i][g][lane];
+        const F32x4 v = mqa_read(tile[1][i][g][lane]);
 #pragma unroll
         for (int d = 0; d < 4; ++d) {
           float a = acc[g][d], e = error[g][d];
@@ -738,13 +783,6 @@ static __global__ void __launch_bounds__(256)
 using B16 = short __attribute__((ext_vector_type(16)));
 using F16x16 = _Float16 __attribute__((ext_vector_type(16)));
 using F8 = float __attribute__((ext_vector_type(8)));
-
-// Convert bytes 0 and 2 of x from E4M3FN to exact normal binary16 values (2^-9 .. 448).
-__device__ __forceinline__ uint32_t half_pair_normal(uint32_t x) {
-  const Half2 v = __builtin_bit_cast(Half2, half_pair(x));
-  const Half2 scaled = v * Half2{_Float16(256.0f), _Float16(256.0f)};
-  return __builtin_bit_cast(uint32_t, scaled);
-}
 
 // Unpack 16 contiguous E4M3FN bytes into 16 exact normal FP16 values.
 __device__ __forceinline__ F16x16 unpack_e4m3_16(DsaU32x4 raw) {

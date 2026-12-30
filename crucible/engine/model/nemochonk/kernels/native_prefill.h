@@ -109,6 +109,63 @@ inline hipError_t ProjectMx8Tiles(Mx8Matrix matrix, const uint16_t* packed, floa
   return g64::MultiplyPanel<true>(packed, tile, y, matrix.n, matrix.k, rows);
 }
 
+// Expand DSA Q (4096x3072), K (256x3072), and V (256x3072) in a single launch.
+__global__ void __launch_bounds__(256) ExpandMx8AttentionTile(
+    Mx8Matrix q, Mx8Matrix k, Mx8Matrix v, uint16_t* __restrict__ dst) {
+  __shared__ U32x4 smem[16][32];
+  const unsigned t = threadIdx.x;
+  const unsigned r = t >> 3;
+  const unsigned c = t & 7u;
+  const unsigned kc = blockIdx.x;
+  const unsigned g_rb = blockIdx.y;
+  const bool is_q = g_rb < 128u;
+  const bool is_k = !is_q && g_rb < 136u;
+  const Mx8Matrix matrix = is_q ? q : (is_k ? k : v);
+  const unsigned rb = is_q ? g_rb : (is_k ? g_rb - 128u : g_rb - 136u);
+  uint16_t* out = dst + (is_q ? size_t(0) : (is_k ? size_t(4096) * 3072u : size_t(4352) * 3072u));
+  constexpr unsigned cols = 3072u;
+  const unsigned row = rb * 32u + r;
+  const unsigned off = row * cols + kc * 128u + c * 16u;
+
+  const auto vr = StreamRsrc(reinterpret_cast<const uint32_t*>(matrix.values), unsigned(matrix.n) * cols);
+  const U32x4 raw = LoadB128<linear::kCold>(vr, off, 0);
+  const uint8_t e = matrix.scales[off >> 5];
+
+  U32x4 vec[2];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const auto f = mx8::Expand4(raw[i], e);
+    vec[i >> 1][(i & 1) * 2 + 0] =
+        __builtin_amdgcn_perm(__float_as_uint(f[1]), __float_as_uint(f[0]), 0x07060302u);
+    vec[i >> 1][(i & 1) * 2 + 1] =
+        __builtin_amdgcn_perm(__float_as_uint(f[3]), __float_as_uint(f[2]), 0x07060302u);
+  }
+
+  smem[c * 2 + 0][r ^ c] = vec[0];
+  smem[c * 2 + 1][r ^ c] = vec[1];
+  linear::PanelSync();
+
+  const unsigned sr = t & 31u;
+  const unsigned sw = t >> 5;
+  const unsigned tile = rb >> 2;
+  const unsigned sub = rb & 3u;
+  auto* d = reinterpret_cast<U32x4*>(out) + (size_t(tile) * size_t(cols >> 3) + size_t(kc * 16u)) * 128u +
+            size_t(sub * 32u);
+  d[size_t(sw) * 128u + sr] = smem[sw][sr ^ (sw >> 1)];
+  d[size_t(sw + 8u) * 128u + sr] = smem[sw + 8u][sr ^ ((sw + 8u) >> 1)];
+}
+
+inline hipError_t ExpandMx8Attention(Mx8Matrix q, Mx8Matrix k, Mx8Matrix v, uint16_t* tile,
+                                     hipStream_t stream = nullptr) {
+  if (!q.values || !q.scales || !k.values || !k.scales || !v.values || !v.scales || !tile ||
+      q.n != 4096 || k.n != 256 || v.n != 256 || q.k != 3072 || k.k != 3072 || v.k != 3072 ||
+      q.striped || k.striped || v.striped) {
+    return hipErrorInvalidValue;
+  }
+  ExpandMx8AttentionTile<<<dim3(3072u / 128u, 4608u / 32u), 256, 0, stream>>>(q, k, v, tile);
+  return hipGetLastError();
+}
+
 // Fused DSA Q + K + V (4096 + 256 + 256 = 4608 x 3072) with fused Prepare + PackInput.
 inline hipError_t ProjectMx8Attention(Mx8Matrix q, Mx8Matrix k, Mx8Matrix v, const float* x,
                                       float* yq, float* yk, float* yv, int rows,
@@ -120,12 +177,17 @@ inline hipError_t ProjectMx8Attention(Mx8Matrix q, Mx8Matrix k, Mx8Matrix v, con
   constexpr size_t query = size_t(4096) * 3072, narrow = size_t(256) * 3072;
   auto status = g64::PackInput<3072, true>(x, packed, rows);
   if (status != hipSuccess) return status;
-  status = ExpandMx8(q, tile);
-  if (status != hipSuccess) return status;
-  status = ExpandMx8(k, tile + query);
-  if (status != hipSuccess) return status;
-  status = ExpandMx8(v, tile + query + narrow);
-  if (status != hipSuccess) return status;
+  if constexpr (wave16::prefill_epilogue_100k) {
+    status = ExpandMx8Attention(q, k, v, tile);
+    if (status != hipSuccess) return status;
+  } else {
+    status = ExpandMx8(q, tile);
+    if (status != hipSuccess) return status;
+    status = ExpandMx8(k, tile + query);
+    if (status != hipSuccess) return status;
+    status = ExpandMx8(v, tile + query + narrow);
+    if (status != hipSuccess) return status;
+  }
   return g64::MultiplyAttention(packed, tile, yq, yk, yv, rows);
 }
 
@@ -402,9 +464,13 @@ inline hipError_t ProjectHuffmanLogits(huffman::View decay, huffman::View beta,
                                        const uint16_t* packed, float* y, int rows, uint16_t* tile) {
   if (rows <= 0 || decay.rows != 24 || beta.rows != 72 || !packed || !y || !tile)
     return hipErrorInvalidValue;
-  auto status = huffman::ExpandRows(decay, 0, 24, tile, nullptr);
-  if (status != hipSuccess) return status;
-  status = huffman::ExpandRows(beta, 0, 72, tile + size_t(24) * 3072, nullptr);
+  hipError_t status;
+  if constexpr (wave16::prefill_epilogue_100k) {
+    status = huffman::ExpandRowsPair(decay, beta, tile, nullptr);
+  } else {
+    status = huffman::ExpandRows(decay, 0, 24, tile, nullptr);
+    if (status == hipSuccess) status = huffman::ExpandRows(beta, 0, 72, tile + size_t(24) * 3072, nullptr);
+  }
   if (status != hipSuccess) return status;
   const dim3 grid(3, (rows + 63) / 64);
   if (rows % 64 == 0) LogitPanelBf16<true><<<grid, 64>>>(tile, packed, y, rows);

@@ -131,7 +131,7 @@ int CheckGenOptions(const GenOptions& o, std::vector<int>& blocks) {
   }
   if (!o.dflash.empty()) {
 #if !defined(__HIPCC__) || !defined(QWEN4_MODEL_TARGET)
-    std::fprintf(stderr, "--dflash is only supported on Qwen4 GPU builds\n");
+    std::fprintf(stderr, "For Mistral 5 Nano use the crucible NemoChonk server with --dflash DIR. Legacy gen requires Qwen4 GPU\n");
     return 2;
 #else
     if (o.spec <= 0) {

@@ -210,4 +210,213 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
   }
 }
 
+__device__ __forceinline__ DsaU32x4 index_group_f16_lo(DsaU32x4 raw) {
+  return {half_pair_normal(raw[0]), half_pair_normal(raw[0] >> 8),
+          half_pair_normal(raw[1]), half_pair_normal(raw[1] >> 8)};
+}
+
+__device__ __forceinline__ DsaU32x4 index_group_f16_hi(DsaU32x4 raw) {
+  return {half_pair_normal(raw[2]), half_pair_normal(raw[2] >> 8),
+          half_pair_normal(raw[3]), half_pair_normal(raw[3] >> 8)};
+}
+
+__device__ __forceinline__ float index_fdot2_u32(uint32_t a, uint32_t b, float acc) {
+  return __builtin_amdgcn_fdot2(__builtin_bit_cast(Half2, a), __builtin_bit_cast(Half2, b), acc, false);
+}
+
+template <int Mask>
+__device__ __forceinline__ float index_peer_f(float x) {
+  return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x160 | Mask, 15, 15, true));
+}
+
+// Non-exact FP16 v_dot2_f32_f16 index scorer for 100K decode across all decode widths
+// (m=1 AR, m=2..8 MTP IndexPairs, m=1..4 C4 IndexRuns, m=1..16 DFlash-2, n=1..2 DraftPairs).
+// Every finite E4M3FN byte (2^-9 .. 448) is exact in normal binary16; identical 8-lane fdot2
+// and DPP reduction order preserves bit-exact parity across AR, MTP, DFlash-2 and C4.
+// Halves LDS (8,192 B for 8-row IndexPairs, 4,096 B for 4-row IndexRuns -> 100% CU occupancy)
+// and replaces quarter-rate v_mad_i64_i32 with dual-issue v_dot2_f32_f16.
+template <int CacheHint, class Batch = DsaBatch, bool DraftShift = false>
+__global__ void __launch_bounds__(128) index_scores_f16(const DsaIndexQuery* __restrict__ query,
+                                                        const DsaIndexPage* __restrict__ pages,
+                                                        float* __restrict__ scores, Batch batch) {
+  constexpr bool paired = requires { batch.runs; };
+  constexpr bool multi = paired && wave12::multi_index;
+  constexpr bool has_fork = requires { batch.fork; };
+  const int lane = threadIdx.x & 7;
+  int r = blockIdx.y;
+  int run_count = 1;
+  bool twin = false;
+  if constexpr (multi) {
+    const unsigned run = batch.runs[r];
+    r = int(run & 31u);
+    run_count = int((run >> 5) + 1u);
+  } else if constexpr (paired) {
+    const unsigned run = batch.runs[r];
+    r = run & 127;
+    twin = run >= 128;
+    run_count = 1 + int(twin);
+  }
+  const int visible = batch.visible(r + run_count - 1);
+  const int32_t* pt = nullptr;
+  DsaIndexPage* const* idx_segs = nullptr;
+  if constexpr (std::is_base_of_v<DsaBatch, Batch>) {
+    pt = batch.page_ids;
+    idx_segs = batch.idx_segs;
+  } else {
+    if (blockIdx.x * 64 >= unsigned(visible)) return;
+    pages = batch.rows[r].pages;
+    pt = batch.rows[r].page_ids;
+    idx_segs = batch.rows[r].idx_segs;
+  }
+  const bool shifted = DraftShift && (pt != nullptr);
+  const int phys0 = pt ? __builtin_amdgcn_readfirstlane(pt[blockIdx.x]) : int(blockIdx.x);
+  const bool has_next = shifted && (blockIdx.x * 64 + 63 < unsigned(visible));
+  const int phys1 = has_next ? __builtin_amdgcn_readfirstlane(pt[blockIdx.x + 1]) : phys0;
+  const DsaIndexPage* pg0 = pt ? resolve_seg_page_const(pages, idx_segs, phys0) : (pages + size_t(phys0));
+  const DsaIndexPage* pg1 = pt ? resolve_seg_page_const(pages, idx_segs, phys1) : (pages + size_t(phys1));
+  const auto resource = __builtin_amdgcn_make_buffer_rsrc(
+      const_cast<DsaIndexPage*>(pg0), short(0), sizeof(DsaIndexPage), 0x31004000);
+  const auto resource1 = __builtin_amdgcn_make_buffer_rsrc(
+      const_cast<DsaIndexPage*>(pg1), short(0), sizeof(DsaIndexPage), 0x31004000);
+  struct Key { DsaU32x4 bytes; unsigned bits; };
+  const auto read = [&](int slot) -> Key {
+    if (blockIdx.x * 64 + slot >= unsigned(visible)) return {};
+    const int offset = slot + int(shifted);
+    if constexpr (DraftShift) {
+      if (offset == 64)
+        return {__builtin_amdgcn_raw_buffer_load_b128(resource1, lane * 16, 0, CacheHint),
+                __builtin_amdgcn_raw_buffer_load_b32(resource1, 8192, 0, CacheHint)};
+    }
+    return {__builtin_amdgcn_raw_buffer_load_b128(resource, offset * 128 + lane * 16, 0, CacheHint),
+            __builtin_amdgcn_raw_buffer_load_b32(resource, 8192 + offset * 4, 0, CacheHint)};
+  };
+  if constexpr (multi) {
+    constexpr int kCap = Batch::kMaxWidth;
+    __shared__ DsaU32x4 qh_lds[kCap][4][2][8];
+#pragma unroll 1
+    for (int idx = int(threadIdx.x); idx < run_count * 32; idx += 128) {
+      const int j = idx >> 5, h = (idx >> 3) & 3, l = idx & 7;
+      DsaU32x4 qraw;
+      __builtin_memcpy(&qraw, query[r + j].q[h] + l * 16, 16);
+      qh_lds[j][h][0][l] = index_group_f16_lo(qraw);
+      qh_lds[j][h][1][l] = index_group_f16_hi(qraw);
+    }
+    auto next = read(threadIdx.x >> 3);
+    __syncthreads();
+#pragma unroll 1
+    for (int step = 0; step < 64; step += 16) {
+      const int slot = step + (threadIdx.x >> 3), p = blockIdx.x * 64 + slot;
+      const auto [raw, bits] = next;
+      if (step < 48) next = read(slot + 16);
+      const DsaU32x4 kv0 = index_group_f16_lo(raw);
+      const DsaU32x4 kv1 = index_group_f16_hi(raw);
+      const float kscale = __builtin_bit_cast(float, bits);
+#pragma unroll 1
+      for (int j = 0; j < run_count; ++j) {
+        // Uniform scalar load of all 4 query weights issued ahead of the fdot2 chain.
+        F32x4 qw;
+        __builtin_memcpy(&qw, query[r + j].weight, 16);
+        float score = -inf;
+        constexpr bool run = wave13::run_visibility && !std::is_base_of_v<DsaBatch, Batch>;
+        const int vis = run ? visible - run_count + 1 + j : batch.visible(r + j);
+        bool keep = p < vis;
+        if constexpr (has_fork) {
+          if (keep && batch.fork.branched && p >= batch.first && p < batch.first + j &&
+              !batch.fork.IsAncestor(p - batch.first, j))
+            keep = false;
+        }
+        if (keep) {
+          float dot[4] = {};
+#pragma unroll
+          for (int h = 0; h < 4; ++h) {
+            const DsaU32x4 q0 = qh_lds[j][h][0][lane];
+            const DsaU32x4 q1 = qh_lds[j][h][1][lane];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) dot[h] = index_fdot2_u32(kv0[i], q0[i], dot[h]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) dot[h] = index_fdot2_u32(kv1[i], q1[i], dot[h]);
+          }
+          score = 0.0f;
+#pragma unroll
+          for (int h = 0; h < 4; ++h) {
+            dot[h] += index_peer_f<4>(dot[h]);
+            dot[h] += index_peer_f<2>(dot[h]);
+            dot[h] += index_peer_f<1>(dot[h]);
+            score += fmaxf(0.0f, dot[h]) * qw[h];
+          }
+          score *= kscale;
+        }
+        if (!lane && p < batch.context) scores[size_t(r + j) * batch.context + p] = score;
+      }
+    }
+    return;
+  }
+  constexpr int width = paired ? 2 : 1;
+  DsaU32x4 qh[width][4][2];
+  F32x4 qw[width];
+#pragma unroll
+  for (int j = 0; j < width; ++j) {
+    if (j && !twin) break;
+    __builtin_memcpy(&qw[j], query[r + j].weight, 16);
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      DsaU32x4 raw;
+      __builtin_memcpy(&raw, query[r + j].q[h] + lane * 16, 16);
+      qh[j][h][0] = index_group_f16_lo(raw);
+      qh[j][h][1] = index_group_f16_hi(raw);
+    }
+  }
+  auto next = read(threadIdx.x >> 3);
+#pragma unroll 1
+  for (int step = 0; step < 64; step += 16) {
+    const int slot = step + (threadIdx.x >> 3), p = blockIdx.x * 64 + slot;
+    const auto [raw, bits] = next;
+    if (step < 48) next = read(slot + 16);
+    const DsaU32x4 kv0 = index_group_f16_lo(raw);
+    const DsaU32x4 kv1 = index_group_f16_hi(raw);
+    const float kscale = __builtin_bit_cast(float, bits);
+#pragma unroll
+    for (int j = 0; j < width; ++j) {
+      if (j && !twin) break;
+      float score = -inf;
+      if (p < batch.visible(r + j)) {
+        float dot[4] = {};
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+#pragma unroll
+          for (int i = 0; i < 4; ++i) dot[h] = index_fdot2_u32(kv0[i], qh[j][h][0][i], dot[h]);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) dot[h] = index_fdot2_u32(kv1[i], qh[j][h][1][i], dot[h]);
+        }
+        score = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+          dot[h] += index_peer_f<4>(dot[h]);
+          dot[h] += index_peer_f<2>(dot[h]);
+          dot[h] += index_peer_f<1>(dot[h]);
+          score += fmaxf(0.0f, dot[h]) * qw[j][h];
+        }
+        score *= kscale;
+      }
+      if (!lane && p < batch.context) scores[size_t(r + j) * batch.context + p] = score;
+    }
+  }
+}
+
 }  // namespace crucible::nemochonk::kernels::dsa_detail
+
+namespace crucible::nemochonk::kernels {
+
+template <int CacheHint = 6, bool DraftShift = false>
+inline hipError_t launch_dsa_index_scores_f16(const DsaIndexQuery* query, const DsaIndexPage* pages,
+                                              float* scores, DsaBatch batch, hipStream_t stream) {
+  static_assert(CacheHint == 6 || CacheHint == 0);
+  if (!batch.valid()) return hipErrorInvalidValue;
+  if (!batch.queries || !batch.context) return hipSuccess;
+  if (!query || (!pages && !batch.idx_segs) || !scores) return hipErrorInvalidValue;
+  const dim3 grid((batch.context + 63) / 64, batch.queries);
+  dsa_detail::index_scores_f16<CacheHint, DsaBatch, DraftShift><<<grid, 128, 0, stream>>>(query, pages, scores, batch);
+  return hipGetLastError();
+}
+
+}  // namespace crucible::nemochonk::kernels

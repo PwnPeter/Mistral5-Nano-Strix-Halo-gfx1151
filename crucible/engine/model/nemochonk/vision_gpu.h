@@ -412,11 +412,12 @@ class LayerPipeline {
   uint8_t *host_ = nullptr, *device_ = nullptr;
   hipEvent_t done_[2*kSlots]{};
   bool busy_[2*kSlots]{};
+  std::unique_ptr<VisionIoPool> pool_;
   int Region(int layer,bool ffn) const { return (layer % slots_)*2 + int(ffn); }
   VisionLayerWeights Fill(const VisionStream& source, int layer, bool ffn, VisionIoPool* pool=nullptr) {
     const size_t start = (layer % slots_)*VisionStream::kLayerBytes + (ffn ? kAttention : 0);
     const size_t size = ffn ? VisionStream::kLayerBytes - kAttention : kAttention;
-    return source.ReadPhase(layer,ffn,{host_+start,size},device_+start,pool);
+    return source.ReadPhase(layer,ffn,{host_+start,size},device_+start,pool ? pool : pool_.get());
   }
  public:
   LayerPipeline() = default;
@@ -446,8 +447,12 @@ class LayerPipeline {
     }
     device_ = static_cast<uint8_t*>(alias);
     for (int i=0;i<2*slots_;++i) HIP_OK(hipEventCreateWithFlags(&done_[i],hipEventDisableTiming));
+    if constexpr (wave16::fast_vision_pool) {
+      if (!pool_) pool_ = std::make_unique<VisionIoPool>();
+    }
     return true;
   }
+  VisionIoPool* Pool() const noexcept { return pool_.get(); }
   // Only after the blocking output fetch on stream zero. A failed
   // image drops the lease instead, joining the reader and draining HIP.
   void Fetched() { for (auto& pending : busy_) pending=false; }
@@ -484,7 +489,8 @@ class VisionPrefetcher {
   LayerPipeline& pipeline_;
   const VisionStream& source_;
   const int first_, phases_;
-  VisionIoPool io_;
+  std::unique_ptr<VisionIoPool> owned_io_;
+  VisionIoPool* io_ = nullptr;
   std::array<VisionLayerWeights,4> ready_{};
   std::mutex mu_;
   std::condition_variable cv_;
@@ -499,7 +505,7 @@ class VisionPrefetcher {
         cv_.wait(lock,[&] { return stop_ || p<released_; });
         if (stop_) return;
         lock.unlock();
-        const auto weights=pipeline_.Read(source_,first_+p/2,p%2,&io_);
+        const auto weights=pipeline_.Read(source_,first_+p/2,p%2,io_);
         lock.lock();
         ready_[p%4]=weights;
         ++completed_;
@@ -515,6 +521,12 @@ class VisionPrefetcher {
   VisionPrefetcher(LayerPipeline& pipeline,const VisionStream& source,int first,int end)
       : pipeline_(pipeline), source_(source), first_(first), phases_(2*(end-first)) {
     Require(pipeline_.WarmSlots()==2 && phases_>=4,"invalid vision ring");
+    if (wave16::fast_vision_pool && pipeline_.Pool()) {
+      io_ = pipeline_.Pool();
+    } else {
+      owned_io_ = std::make_unique<VisionIoPool>();
+      io_ = owned_io_.get();
+    }
     producer_=std::thread([this] { Produce(); });
   }
   ~VisionPrefetcher() {
@@ -647,10 +659,19 @@ inline std::vector<float> GpuEncodeVisionImage(
   const int gw = pw / kVisionMerge;
   const int n_merged = gh * gw;
 
-  // The control advises the whole stream before mapping. The pool
-  // advises only the unprimed tail and owns both slots until drained.
-  std::future<uint64_t> advice;
-  if (ws.source && !wave14::fast_vision_pool) advice=ws.source->ReadAhead(VisionStream::kPrefix,num_layers);
+  // Overlap advice for both cold primes with mapping the two slots.
+  // The reader still waits for each retirement event before reuse.
+  // RAII guard ensures any early exception joins the async advice task before returning.
+  struct AdviceGuard {
+    std::future<uint64_t> future;
+    ~AdviceGuard() {
+      if (future.valid()) {
+        try { (void)future.get(); } catch (...) {}
+      }
+    }
+  } advice;
+  if (ws.source && (wave15::early_advice || wave16::fast_vision_pool || !wave14::fast_vision_pool))
+    advice.future = ws.source->ReadAhead(VisionStream::kPrefix,num_layers);
 
   // Keep the mapping lazy. Ownership stays local until every consumer
   // has completed, including the async reader on an exceptional return.
@@ -667,8 +688,8 @@ inline std::vector<float> GpuEncodeVisionImage(
   std::unique_ptr<vision_detail::VisionPrefetcher> reader;
   auto prime = [&] {
     const bool pooled=wave14::fast_vision_pool && count==2;
-    if (ws.source && wave14::fast_vision_pool)
-      advice=ws.source->ReadAhead(VisionStream::kPrefix+(pooled ? 2 : 0),num_layers);
+    if (ws.source && wave14::fast_vision_pool && !wave15::early_advice && !wave16::fast_vision_pool)
+      advice.future = ws.source->ReadAhead(VisionStream::kPrefix+(pooled ? 2 : 0),num_layers);
     if (pooled)
       reader=std::make_unique<vision_detail::VisionPrefetcher>(pipeline,*ws.source,VisionStream::kPrefix,num_layers);
     else for (int i=0;i<count;++i) warm[i]=pipeline.Prime(*ws.source,VisionStream::kPrefix+i);

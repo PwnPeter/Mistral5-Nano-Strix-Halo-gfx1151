@@ -223,7 +223,8 @@ inline void Network::TeachBatch(std::span<const DecodeRow> rows,const gpu::Windo
   }
   const int m=p.count;
   if (!m) return;
-  if (wave9::route && BudgetC4(int(rows.size()),DecodeRows(),native_ && !exact_ && !HasDFlash()))
+  if (wave9::route && BudgetC4(int(rows.size()), DecodeRows(),
+                               native_ && !exact_ && (!HasDFlash() || (wave16::batch_mtp_gate && DFlashHybrid()))))
     gpu::StageC4Draft(DevicePass(),p);
   else Buffer::Upload(DevicePass(),&p,sizeof(p));
   if (FuseDecode(m))
@@ -315,6 +316,9 @@ inline void Network::VerifyTree(int pos,TreeWindow window,MoeRoute route,const A
 }
 
 inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) {
+  if (dflash_gpu_ && !dflash_capture_taps_) {
+    for (const auto& r : rows) dflash_gpu_->MarkStale(r.slot);
+  }
   if (rows.size()!=4) c4_budget_={};
   if (!exact_ && metadata_.Data() && rows.size()==1 && rows[0].depth>=3 &&
       rows[0].mtp && rows[0].lookup.empty()) {
@@ -384,7 +388,8 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
   // Enforce the physical cap once, including direct callers. Keep the
   // actual depths until CommitBatch so root-only lanes still teach KV.
   std::array<DecodeRow,4> planned;
-  const bool budget=BudgetC4(int(rows.size()),DecodeRows(),native_ && !exact_ && !HasDFlash());
+  const bool budget=BudgetC4(int(rows.size()),DecodeRows(),
+                             native_ && !exact_ && (!HasDFlash() || (wave16::batch_mtp_gate && DFlashHybrid())));
   if (budget) {
     std::copy(rows.begin(),rows.end(),planned.begin());
     for (auto& r:planned) {
@@ -502,24 +507,272 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
   scope.Publish();
 }
 
+inline void Network::BuildDFlashQ2Screen() {
+  if (!dflash_gpu_ || exact_ || !wave16::q2_screen) return;
+  if (native_) {
+    dflash_gpu_->AllocQ2Screen(kVocab, kWidth);
+    const int part = int(std::min<size_t>(kTileWords / size_t(kWidth), size_t(kVocab)));
+    for (int first = 0; first < kVocab; first += part) {
+      const int n = std::min(part, kVocab - first);
+      HIP_OK(kernels::huffman::ExpandRows(plan_.head, first, n, Tiles(), nullptr));
+      dflash_gpu_->PackQ2ScreenChunk(Tiles(), first, n);
+    }
+  } else if (screen_.Data()) {
+    dflash_gpu_->BuildQ2ScreenFromQ4(Screen()->codes, Screen()->scales, kVocab, kWidth);
+  }
+}
+
+inline void Network::ObserveDFlashStep(int slot, double dt_ms, int proposed, int accepted, int emitted, bool used_mtp) {
+  if (!dflash_gpu_ || !dflash_gpu_->HybridEnabled() || exact_) return;
+  dflash_gpu_->Arbiter(slot).ObserveTimed(!used_mtp, proposed, accepted, emitted, float(dt_ms),
+                                          dflash_gpu_->EwmaArbiterEnabled());
+}
+
+inline void Network::LaunchDmtpStep0(int token, int pos) {
+  auto* a = &a_->gpu;
+  const auto race = slot_->race;
+  DecodeDraft({Embedding(token), nullptr, nullptr, slot_->Anchor(), nullptr}, 1, pos - 1, a_->feedback);
+  DraftScores(Scores(), 1, a_->feedback);
+  gpu::TargetWinners(a, Scores(), 1);
+  gpu::Gather<><<<dim3(gpu::kCandidates, 1), 256>>>(Scores(), a->result.ids, a->packets,
+                                                    race.temperature ? race.margin : -6., nullptr, a->result.maxima);
+  gpu::RankProposal<<<1, 32>>>(a->packets, &a->chain, race, pos + 1, 0);
+  HIP_OK(hipGetLastError());
+}
+
+inline void Network::DraftDFlash2One(int slot_idx, int anchor_token, int pos, int max_d, int route_k, bool allow_tree,
+                                     bool run_dmtp, std::vector<int>& out_input, DFlashTreeFork& out_fork) {
+  const auto& g = dflash_geom_;
+  const auto& w = dflash_gpu_->Weights();
+  const auto& ws = dflash_gpu_->Ws();
+  const int P = g.Proposals();
+  const bool run_tree = allow_tree && dflash_tree_ && max_d > 1;
+  const auto curve = dflash2_gpu::ResolveAdaptiveCurve(route_k, exact_, dflash_gpu_->EstimatedDraftMs(), native_);
+
+  out_input.clear();
+  out_fork = {};
+
+  if (!exact_ && !dflash_gpu_->UseQ8Head()) {
+    // Stay on the mapped GDP verifier at the stock adaptive setting (M <= 8) when native!
+    if (wave15::full_screen && native_ && curve.enabled && curve.min_d < kLookupRows)
+      max_d = std::min(max_d, kLookupRows - 1);
+    dflash2_gpu::SingleStepArgs args{};
+    args.slot = dflash_gpu_->MakeSlotDesc(slot_idx, anchor_token, pos, max_d, slots_[slot_idx]->race.temperature,
+                                          slots_[slot_idx]->race.seed, DFlashSlotPrior(slot_idx));
+    args.curve = curve;
+    const int dmtp_mode = run_dmtp ? dflash_gpu_->DmtpMode() : 0;
+    const int* t1_dev = run_dmtp ? &a_->gpu.chain.next[0] : nullptr;
+    const float* t1_prob_dev = run_dmtp ? &a_->gpu.chain.choices[0].primary : nullptr;
+    args.slot.dmtp_mode = dmtp_mode;
+    args.slot.t1_mtp_dev = t1_dev;
+    args.slot.t1_mtp_prob_dev = t1_prob_dev;
+    if (run_tree) {
+      args.tree.anchor = anchor_token;
+      args.tree.max_nodes = max_d;
+      args.tree.temperature = slots_[slot_idx]->race.temperature;
+      args.tree.seed = slots_[slot_idx]->race.seed;
+      args.tree.pos = pos;
+      args.tree.couple_noise = true;
+      args.tree.dmtp_mode = dmtp_mode;
+      args.tree.t1_mtp_dev = t1_dev;
+      args.tree.t1_mtp_prob_dev = t1_prob_dev;
+      args.tree.curve = curve;
+    }
+    dflash2_gpu::NativeHeadRef native_head{};
+    if (native_) {
+      native_head = {plan_.head.words, plan_.head.index, plan_.head.table, plan_.head.word_count, plan_.head.rows,
+                     plan_.head.escape_bits};
+    }
+    dflash2_gpu::DraftLinearOut lin_out{};
+    dflash::TreeWindow<dflash::kBlockRows, dflash::kBlockRows - 1> tree{};
+    dflash_gpu_->RunSingleFastDraft(plan_.embedding, Screen()->codes, Screen()->scales, args, run_tree, &lin_out,
+                                    &tree, native_head.Valid() ? &native_head : nullptr, nullptr);
+    if (run_tree) {
+      out_input.assign(tree.tokens.begin(), tree.tokens.begin() + tree.count);
+      out_fork = tree.fork;
+    } else {
+      const int d = std::clamp(lin_out.count, 0, max_d);
+      out_input.resize(size_t(d + 1));
+      out_input[0] = anchor_token;
+      for (int j = 0; j < d; ++j) out_input[size_t(1 + j)] = lin_out.tokens[j];
+    }
+    return;
+  }
+
+  // Exact (CRUCIBLE_EXACT=1) or Q8 readout head path.
+  const auto& st = dflash_gpu_->Slot(slot_idx);
+  dflash2_gpu::LaunchDraftBlock(w, st, plan_.embedding, anchor_token, pos, ws, exact_, nullptr);
+  if (exact_) gpu::ExactHead(plan_.head, ws.draft_out, ws.logits, P);
+  else ReadHead(ws.draft_out, ws.logits, P);
+  dflash2_gpu::LaunchScaleSoftcapLogits(ws.logits, P, kVocab, g.output_multiplier, g.final_logit_softcap, nullptr);
+  dflash2_gpu::LaunchTopK32(ws.logits, P, kVocab, g.selector_top_k, ws.topk_tmp_ids, ws.topk_tmp_vals,
+                            ws.cand_ids, ws.unary, nullptr);
+  dflash2_gpu::LaunchLinear(w.sel_hidden_proj, ws.draft_out, P, ws.hproj, g.selector_rank, ws.exl3_xh,
+                            ws.exl3_xh_elems, exact_, nullptr);
+  if (run_tree) {
+    dflash2_gpu::GpuTreePlanParams params{};
+    params.anchor = anchor_token;
+    params.max_nodes = max_d;
+    params.temperature = slots_[slot_idx]->race.temperature;
+    params.seed = slots_[slot_idx]->race.seed;
+    params.pos = pos;
+    params.couple_noise = true;
+    params.curve = curve;
+    dflash2_gpu::LaunchPlanTree(w, ws.hproj, ws.cand_ids, ws.unary, params, ws.sel_tree_out, nullptr);
+    dflash::TreeWindow<dflash::kBlockRows, dflash::kBlockRows - 1> tree{};
+    Buffer::Fetch(&tree, ws.sel_tree_out, sizeof(tree));
+    out_input.assign(tree.tokens.begin(), tree.tokens.begin() + tree.count);
+    out_fork = tree.fork;
+  } else {
+    dflash2_gpu::LaunchLinearWalk(w, ws.hproj, ws.cand_ids, ws.unary, max_d, anchor_token,
+                                  slots_[slot_idx]->race.temperature, slots_[slot_idx]->race.seed, pos, curve,
+                                  ws.sel_linear_out, nullptr);
+    dflash2_gpu::DraftLinearOut lin_out{};
+    Buffer::Fetch(&lin_out, ws.sel_linear_out, sizeof(lin_out));
+    const int d = std::clamp(lin_out.count, 0, max_d);
+    out_input.resize(size_t(d + 1));
+    out_input[0] = anchor_token;
+    for (int j = 0; j < d; ++j) out_input[size_t(1 + j)] = lin_out.tokens[j];
+  }
+}
+
+inline void Network::DraftDFlash2Batch(const std::vector<dflash2_gpu::BatchSlotDesc>& descs, int route_k,
+                                       std::vector<dflash2_gpu::DraftLinearOut>& out_slots) {
+  const int n_slots = int(descs.size());
+  out_slots.assign(size_t(n_slots), {});
+  if (n_slots <= 0) return;
+  const auto& g = dflash_geom_;
+  const auto& w = dflash_gpu_->Weights();
+  const auto& ws = dflash_gpu_->Ws();
+  const int P = g.Proposals();
+  const int total_prop = n_slots * P;
+  const auto curve = dflash2_gpu::ResolveAdaptiveCurve(route_k, exact_, dflash_gpu_->EstimatedDraftMs(), native_);
+
+  Buffer::Upload(ws.batch_descs, descs.data(), size_t(n_slots) * sizeof(dflash2_gpu::BatchSlotDesc));
+  dflash2_gpu::LaunchDraftBlockBatch(w, ws.batch_descs, n_slots, plan_.embedding, ws, exact_, nullptr);
+
+  if (!exact_ && !dflash_gpu_->UseQ8Head()) {
+    if (dflash_gpu_->HeadMode() == dflash2_gpu::DFlashHeadMode::kFusedQ2Full && dflash_gpu_->HasQ2Screen()) {
+      dflash2_gpu::NativeHeadRef nh{};
+      if (native_) {
+        nh = {plan_.head.words, plan_.head.index, plan_.head.table, plan_.head.word_count, plan_.head.rows,
+              plan_.head.escape_bits};
+      }
+      dflash2_gpu::LaunchFusedQ2ScreenTopK(dflash_gpu_->Q2Codes(), dflash_gpu_->Q2Scales(), kVocab, kWidth,
+                                           ws.draft_out, ws.draft_out_bf16, total_prop, g.selector_top_k,
+                                           g.output_multiplier, g.final_logit_softcap, nh.Valid() ? &nh : nullptr,
+                                           nullptr, ws.topk_tmp_ids, ws.topk_tmp_vals, ws.cand_ids, ws.unary, nullptr);
+    } else {
+      const auto q4_mode = (dflash_gpu_->HeadMode() == dflash2_gpu::DFlashHeadMode::kFusedQ2Full)
+                               ? dflash2_gpu::DFlashHeadMode::kFusedQ4Full
+                               : dflash_gpu_->HeadMode();
+      dflash2_gpu::LaunchFusedQ4ScreenTopK(Screen()->codes, Screen()->scales, kVocab, kWidth, ws.draft_out,
+                                           ws.draft_out_bf16, total_prop, g.selector_top_k, g.output_multiplier,
+                                           g.final_logit_softcap, q4_mode, ws.batch_descs, n_slots, P,
+                                           ws.topk_tmp_ids, ws.topk_tmp_vals, ws.cand_ids, ws.unary, nullptr);
+    }
+  } else {
+    for (int s = 0; s < n_slots; ++s) {
+      const float* x_s = ws.draft_out + size_t(s * P) * size_t(kWidth);
+      if (exact_) gpu::ExactHead(plan_.head, x_s, ws.logits, P);
+      else ReadHead(x_s, ws.logits, P);
+      dflash2_gpu::LaunchScaleSoftcapLogits(ws.logits, P, kVocab, g.output_multiplier, g.final_logit_softcap, nullptr);
+      dflash2_gpu::LaunchTopK32(ws.logits, P, kVocab, g.selector_top_k, ws.topk_tmp_ids, ws.topk_tmp_vals,
+                                ws.cand_ids + size_t(s * P) * size_t(g.selector_top_k),
+                                ws.unary + size_t(s * P) * size_t(g.selector_top_k), nullptr);
+    }
+  }
+
+  dflash2_gpu::LaunchLinear(w.sel_hidden_proj, ws.draft_out, total_prop, ws.hproj, g.selector_rank, ws.exl3_xh,
+                            ws.exl3_xh_elems, exact_, nullptr);
+  dflash2_gpu::LaunchLinearWalkBatch(w, ws.hproj, ws.cand_ids, ws.unary, ws.batch_descs, n_slots, curve,
+                                     ws.sel_linear_out, nullptr);
+  Buffer::Fetch(out_slots.data(), ws.sel_linear_out, size_t(n_slots) * sizeof(dflash2_gpu::DraftLinearOut));
+}
+
 inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const AcceptWideRows& accept) {
   if (!dflash_gpu_) return Model::DecodeBatchWide(rows, accept);
   const int decode_tap_off = PassRows();
 
-  // Single-stream DFlash2 (supports M = 1..16, both linear and --dflash-tree, exact and fast!).
+  // Wave 16 C >= batch_mtp_min concurrency gate: direct fallback to native DecodeBatch + BudgetC4!
+  const int bmin = dflash_gpu_->BatchMtpMin();
+  if (wave16::batch_mtp_gate && dflash_gpu_->HybridEnabled() && !exact_ && bmin > 0 && int(rows.size()) >= bmin &&
+      std::all_of(rows.begin(), rows.end(), [](const DecodeRow& r) { return r.mtp; })) {
+    std::array<DecodeRow, kMaxSlots> mtp_rows;
+    const int cap_d = BatchDraftDepth(int(rows.size()), exact_, DecodeRows());
+    for (size_t i = 0; i < rows.size(); ++i) {
+      mtp_rows[i] = rows[i];
+      mtp_rows[i].depth = std::min(mtp_rows[i].depth, cap_d);
+    }
+    DecodeBatch(std::span(mtp_rows).first(rows.size()),
+                [&](int i, int off, std::span<const int> in, TreeFork tf) {
+                  DFlashTreeFork wide_tf{};
+                  for (int j = 0; j < kTreeMaxRows; ++j) wide_tf.parent[j] = tf.parent[j];
+                  wide_tf.branched = tf.branched;
+                  return accept(i, off, in, wide_tf);
+                });
+    return;
+  }
+
+  // Single-stream DFlash2 / dmtp / ArbiterV2 (M = 1..16, linear & --dflash-tree, zero-tax THINK/code/prose hybrid!).
   if (rows.size() == 1) {
     const auto& r = rows.front();
     Require(r.slot >= 0 && r.slot < kMaxSlots && slots_[r.slot] && r.pos > 0 && r.pos < cap_,
             "invalid DFlash2 slot");
     Select(r.slot);
+    const auto step_t0 = std::chrono::steady_clock::now();
+    auto& arb = dflash_gpu_->Arbiter(r.slot);
+    const bool hybrid_on = dflash_gpu_->HybridEnabled() && !exact_;
+    const bool stale_slot = dflash_gpu_->IsStale(r.slot);
+    if (hybrid_on) arb.ObservePhase(r.token, r.thinking || r.use_mtp_draft);
+    if (hybrid_on && r.mtp && r.lookup.empty() && r.depth > 0 && (r.use_mtp_draft || stale_slot || arb.UseMtp()) &&
+        r.pos <= cap_ - 2) {
+      struct HybridTapGuard {
+        Network& net;
+        ~HybridTapGuard() {
+          net.dflash_capture_taps_ = false;
+          net.dflash_tap_row_offset_ = 0;
+        }
+      } hguard{*this};
+      dflash_capture_taps_ = !stale_slot;
+      dflash_tap_row_offset_ = decode_tap_off;
+      DecodeRow mtp_row = r;
+      mtp_row.depth = std::min({r.depth, kTreeDepth, cap_ - r.pos - 1});
+      int8_t path_buf[kTreeMaxRows]{};
+      int kept = 0, proposed = 0;
+      DecodeBatch({&mtp_row, 1}, [&](int i, int off, std::span<const int> in, TreeFork tf) {
+        DFlashTreeFork wide_tf{};
+        for (int j = 0; j < kTreeMaxRows; ++j) wide_tf.parent[j] = tf.parent[j];
+        wide_tf.branched = tf.branched;
+        proposed = std::max(0, int(in.size()) - 1);
+        const int end = accept(i, off, in, wide_tf);
+        const int depth = tf.Path(end - 1, path_buf);
+        kept = depth + 1;
+        return end;
+      });
+      if (!stale_slot) {
+        dflash_gpu_->StagePendingPath(r.slot, decode_tap_off, path_buf, kept, r.pos);
+        const float dt_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
+        arb.ObserveTimed(/*used_dflash=*/false, proposed, std::max(0, kept - 1), kept, dt_ms,
+                         dflash_gpu_->EwmaArbiterEnabled());
+      }
+      return;
+    }
+
+    if (hybrid_on) dflash_gpu_->FlushPending(r.slot);
     std::vector<int> input{r.token};
     DFlashTreeFork fork{};
+    bool ran_dmtp = false;
     if (!r.lookup.empty()) {
       input.insert(input.end(), r.lookup.begin(), r.lookup.end());
     } else if (r.depth > 0 && r.pos <= cap_ - 2 && r.pos <= dflash_geom_.max_context - dflash_geom_.block_size) {
       const int max_d = std::min({r.depth, dflash_geom_.Proposals(), cap_ - r.pos - 1});
       if (max_d > 0) {
-        DraftDFlash2One(r.slot, r.token, r.pos, max_d, r.route.top_k, /*allow_tree=*/true, input, fork);
+        const bool have_prior = slot_->prior.Data() ? slot_->prior_valid : (logit_rows_ > 0);
+        ran_dmtp = wave16::dmtp_seed && hybrid_on && r.mtp && !exact_ && metadata_.Data() && have_prior &&
+                   FuseDecode(1) && dflash_gpu_->DmtpMode() != 0;
+        if (ran_dmtp) LaunchDmtpStep0(r.token, r.pos);
+        DraftDFlash2One(r.slot, r.token, r.pos, max_d, r.route.top_k, /*allow_tree=*/true, ran_dmtp, input, fork);
       }
     }
     const int M = int(input.size());
@@ -601,8 +854,23 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
       Buffer::Copy(slot_->prior.Data(), logit_base + depth * kVocab, kVocab * sizeof(float));
       slot_->prior_valid = true;
     }
+    if (hybrid_on && r.mtp && kept > 0) {
+      // Keep the 1-layer MTP draft KV 100% synced; when dmtp ran step 0 at r.pos-1, skip row 0!
+      int committed_toks[dflash::kBlockRows]{};
+      for (int d = 0; d < kept; ++d) committed_toks[d] = input[size_t(path_buf[d])];
+      if (ran_dmtp) {
+        if (kept > 1) Teach({committed_toks + 1, size_t(kept - 1)}, r.pos, /*use_anchor=*/false);
+      } else {
+        Teach({committed_toks, size_t(kept)}, r.pos - 1, /*use_anchor=*/true);
+      }
+    }
     Buffer::Copy(slot_->Anchor(), a_->hidden + depth * kWidth, kWidth * sizeof(float));
     dflash_gpu_->CommitCapturedPath(r.slot, decode_tap_off, path_buf, kept, r.pos);
+    if (hybrid_on) {
+      const float dt_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
+      arb.ObserveTimed(/*used_dflash=*/true, std::max(0, M - 1), std::max(0, kept - 1), kept, dt_ms,
+                       dflash_gpu_->EwmaArbiterEnabled());
+    }
     CheckLaunch();
     return;
   }
@@ -624,6 +892,7 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
             "invalid batched DFlash2 slot window");
     used |= 1u << r.slot;
     max_route_k = std::max(max_route_k, r.route.top_k);
+    dflash_gpu_->FlushPending(r.slot);
     auto& w = windows[i];
     w.input[0] = r.token;
     w.count = 1;
@@ -744,7 +1013,16 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
     }
     dump_scope.Flush(committed_rows);
   }
-  CommitBatch(rows, windows);
+  // No lane ran an MTP proposal. Include each root in teacher forcing
+  // so a batch that contracts to C1 can immediately resume thinking.
+  if (DFlashHybrid()) {
+    std::array<DecodeRow, kMaxSlots> teach;
+    std::copy(rows.begin(), rows.end(), teach.begin());
+    for (size_t i = 0; i < rows.size(); ++i) teach[i].depth = 0;
+    CommitBatch(std::span(teach).first(rows.size()), windows);
+  } else {
+    CommitBatch(rows, windows);
+  }
   for (size_t i = 0; i < rows.size(); ++i) {
     dflash_gpu_->CommitCapturedLinear(rows[i].slot, decode_tap_off + windows[i].first, windows[i].kept, rows[i].pos);
   }

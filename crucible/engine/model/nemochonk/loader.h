@@ -1,6 +1,7 @@
 #pragma once
 
 #include "schema.h"
+#include "kernels/wave7.h"
 #include "../../exl3/safetensors.h"
 #include "../../runtime/sha256.h"
 #include <algorithm>
@@ -57,7 +58,11 @@ class File {
   // advance its offset. The checked pread remains the only source of data.
   void Advise(uint64_t off, uint64_t n) const noexcept {
 #ifdef POSIX_FADV_WILLNEED
-    if (off > size || n > size-off) return;
+    if (!n || off > size || n > size-off) return;
+    if constexpr (wave16::fast_vision_pool) {
+      (void)posix_fadvise(fd_, off_t(off), off_t(n), POSIX_FADV_WILLNEED);
+      return;
+    }
     while (n) {
       const auto bytes=std::min<uint64_t>(n,1u<<20);
       if (posix_fadvise(fd_,off,bytes,POSIX_FADV_WILLNEED)) return;
@@ -197,9 +202,15 @@ inline void ReadStripes(const File& file,uint64_t offset,void* dst,size_t bytes)
 
 // An optional reader transform may replace a piece in place. Zero means
 // unchanged. The byte count travels with the piece, never the buffer slot.
-template<class Staging = std::vector<uint8_t>, class Copy, class Prepare = std::nullptr_t>
+struct NoSlotSync {
+  void Wait(size_t) const noexcept {}
+  void Record(size_t) const noexcept {}
+  void Drain() const noexcept {}
+};
+template<class Staging = std::vector<uint8_t>, class Copy, class Prepare = std::nullptr_t, class SlotSync = NoSlotSync>
 void Stream(const std::string& root, const Layout& schema, const Index& index, Copy copy,
-            size_t chunk = kStage, Prepare prepare = nullptr, const ShardFiles* shards = nullptr) {
+            size_t chunk = kStage, Prepare prepare = nullptr, const ShardFiles* shards = nullptr,
+            SlotSync* slot_sync = nullptr) {
   Require(chunk && chunk <= kStage, "invalid staging size");
   constexpr bool transform = !std::is_same_v<Prepare,std::nullptr_t>;
   struct Piece { const Entry* entry; uint64_t start, bytes, ready = 0; };
@@ -230,9 +241,26 @@ void Stream(const std::string& root, const Layout& schema, const Index& index, C
       }
     }
     std::deque<std::future<void>> reads;
+    struct ReadGuard {
+      std::deque<std::future<void>>& q;
+      SlotSync* sync;
+      ~ReadGuard() {
+        for (auto& f : q) if (f.valid()) try { f.get(); } catch (...) {}
+        if (sync) try { sync->Drain(); } catch (...) {}
+      }
+    } guard{reads, slot_sync};
+    size_t advised = 0;
     for (size_t part = 0, next = 0; part < parts.size(); ++part) {
-      for (; next < std::min(parts.size(),part+kReadAhead); ++next)
-        reads.push_back(std::async(std::launch::async,[&file,&prepare,&p=parts[next],to=staging[next%kReadAhead].data(),base] {
+      if constexpr (wave16::fast_boot_stream) {
+        // Prime ~256 MiB ahead in the shard without evicting warm page cache.
+        const size_t adv_end = std::min(parts.size(), part + kReadAhead + 4);
+        for (; advised < adv_end; ++advised)
+          file.Advise(base + parts[advised].start, parts[advised].bytes);
+      }
+      for (; next < std::min(parts.size(),part+kReadAhead); ++next) {
+        const size_t slot = next % kReadAhead;
+        if (slot_sync) slot_sync->Wait(slot);
+        reads.push_back(std::async(std::launch::async,[&file,&prepare,&p=parts[next],to=staging[slot].data(),base] {
           file.Read(base+p.start, to, p.bytes);
           if constexpr (transform) for (auto& piece : p.pieces) {
             const auto& e = *piece.entry;
@@ -240,14 +268,18 @@ void Stream(const std::string& root, const Layout& schema, const Index& index, C
             Require(piece.ready<=piece.bytes,"oversized staged tensor");
           }
         }));
+      }
       reads.front().get();
       reads.pop_front();
+      const size_t slot = part % kReadAhead;
       for (const auto& [e, start, bytes, ready] : parts[part].pieces) {
-        const auto* src=staging[part%kReadAhead].data()+(start-parts[part].start);
+        const auto* src=staging[slot].data()+(start-parts[part].start);
         if constexpr (transform) copy(e->name,start-e->start,src,bytes,ready);
         else copy(e->name,start-e->start,src,bytes);
       }
+      if (slot_sync) slot_sync->Record(slot);
     }
+    if (slot_sync) slot_sync->Drain();
   }
   Require(count == index.size(), "missing tensors");
 }

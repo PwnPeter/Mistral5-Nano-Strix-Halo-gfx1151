@@ -12,6 +12,8 @@ ARG NEMOCHONK_WAVE11=255
 ARG NEMOCHONK_WAVE12=255
 ARG NEMOCHONK_WAVE13=255
 ARG NEMOCHONK_WAVE14=255
+ARG NEMOCHONK_WAVE15=255
+ARG NEMOCHONK_WAVE16=255
 
 FROM ${BASE_IMAGE} AS engine-build
 ARG NEMOCHONK_WAVE7
@@ -22,6 +24,8 @@ ARG NEMOCHONK_WAVE11
 ARG NEMOCHONK_WAVE12
 ARG NEMOCHONK_WAVE13
 ARG NEMOCHONK_WAVE14
+ARG NEMOCHONK_WAVE15
+ARG NEMOCHONK_WAVE16
 ARG BUILD_JOBS=4
 # The HIP runtime package of the base image has clang, lld and the device libraries. This adds the HIP headers.
 RUN set -eu \
@@ -40,6 +44,8 @@ RUN cmake -S /src -B /build -G Ninja -DGPU_ARCH=gfx1151 -DROCM_PATH=/opt/rocm/co
       -DNEMOCHONK_WAVE12="${NEMOCHONK_WAVE12}" \
       -DNEMOCHONK_WAVE13="${NEMOCHONK_WAVE13}" \
       -DNEMOCHONK_WAVE14="${NEMOCHONK_WAVE14}" \
+      -DNEMOCHONK_WAVE15="${NEMOCHONK_WAVE15}" \
+      -DNEMOCHONK_WAVE16="${NEMOCHONK_WAVE16}" \
  && ninja -C /build -j "${BUILD_JOBS}" crucible_plugin_nemochonk \
  && patchelf --remove-rpath /build/lib/libcrucible_nemochonk.so
 
@@ -47,7 +53,7 @@ RUN cmake -S /src -B /build -G Ninja -DGPU_ARCH=gfx1151 -DROCM_PATH=/opt/rocm/co
 FROM engine-build AS gpu-tests
 ARG SOURCE_ID=""
 LABEL org.opencontainers.image.title="mistral5-nano-gfx1151-tests" \
-      org.opencontainers.image.version="1.2.0" \
+      org.opencontainers.image.version="1.3.0" \
       org.opencontainers.image.revision="${SOURCE_ID}"
 ARG BUILD_JOBS=4
 RUN ninja -C /build -j "${BUILD_JOBS}" nemochonk_gpu_tests nemochonk_dflash2_gpu nemochonk_native_model_gpu nemochonk_kld_long_gpu nemochonk_rollback_gpu
@@ -69,8 +75,8 @@ RUN CRUCIBLE_GIT_SHA="${SOURCE_ID}" CRUCIBLE_STATIC_CODECS=1 NEMOCHONK_PREFILL_1
 FROM ${BASE_IMAGE}
 ARG SOURCE_ID=""
 LABEL org.opencontainers.image.title="mistral5-nano-gfx1151" \
-      org.opencontainers.image.version="1.2.0" \
-      org.opencontainers.image.description="100%-native Mistral 5 Nano 95B A7B engine for AMD Strix Halo (gfx1151) with grouped Strands, MTP-5 and Pixtral vision" \
+      org.opencontainers.image.version="1.3.0" \
+      org.opencontainers.image.description="100%-native Mistral 5 Nano 95B A7B engine for AMD Strix Halo (gfx1151) with MTP-5, optional DFlash-2 / Tree-DFlash2, and Pixtral vision" \
       org.opencontainers.image.revision="${SOURCE_ID}"
 COPY --from=engine-build /build/lib/libcrucible_nemochonk.so /opt/crucible/lib/crucible/libcrucible_nemochonk.so
 COPY --from=server-build /src/rust/target/release/crucible /opt/crucible/bin/crucible

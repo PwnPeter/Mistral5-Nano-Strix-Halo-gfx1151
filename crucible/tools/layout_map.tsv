@@ -585,6 +585,7 @@ engine/model/nemochonk/vision.h	engine/model/nemochonk/vision.h	model/nemochonk	
 engine/model/nemochonk/vision_cache.h	engine/model/nemochonk/vision_cache.h	model/nemochonk	Image validation, staging and digest-verified prefix cache helpers.	Tests: tests/nemochonk/test_session.cc, tests/nemochonk/test_serve.cc.
 engine/model/nemochonk/vision_gpu.h	engine/model/nemochonk/vision_gpu.h	model/nemochonk	Zero-spill Wave32 HIP vision encoder, workspace and override scatter.	Tests: tests/nemochonk/test_vision.hip.
 engine/ffi/nemochonk_backend.h	engine/ffi/nemochonk_backend.h	ffi	Sampling, verification and session lifecycle.	Tests: tests/nemochonk/.
+engine/ffi/nemochonk_phase.h	engine/ffi/nemochonk_phase.h	ffi	Tekken delimiters and DFlash proposal phase.	Tests: tests/nemochonk/test_dflash2.cc.
 engine/ffi/nemochonk_sampling.h	engine/ffi/nemochonk_sampling.h	ffi	Race of a target row and the draw from its packet.	Tests: tests/nemochonk/test_sampling.cc.
 engine/ffi/nemochonk_cache.h	engine/ffi/nemochonk_cache.h	ffi	Tenant-scoped live slot and host snapshots.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_backend.cc	engine/ffi/nemochonk_backend.cc	ffi	Model loader and engine binding.	Tests: tests/nemochonk/.
@@ -592,6 +593,9 @@ engine/ffi/nemochonk_serve.cc	engine/ffi/nemochonk_serve.cc	ffi	Single-stream ba
 engine/model/nemochonk/kernels/README.md	engine/model/nemochonk/kernels/README.md	model/nemochonk/kernels	Module charter for NemoChonk Wave32 HIP kernels.	
 engine/model/nemochonk/kernels/decode.h	engine/model/nemochonk/kernels/decode.h	model/nemochonk/kernels	Wave32 R=1..4 dense and MXFP4 routed decode kernels.	Tests: tests/nemochonk/kernel_linear.hip.
 engine/model/nemochonk/kernels/draft_q4.h	engine/model/nemochonk/kernels/draft_q4.h	model/nemochonk/kernels	4-bit projections of the DFlash2 drafter: blocks of 64 by 64 weights.	Tests: tests/nemochonk/test_dflash2_gpu.hip.
+engine/model/nemochonk/kernels/draft_attn_split.h	engine/model/nemochonk/kernels/draft_attn_split.h	model/nemochonk/kernels	Split-K cooperative FlashAttention kernels for the DFlash2 drafter.	Tests: tests/nemochonk/test_dflash2_gpu.hip.
+engine/model/nemochonk/kernels/draft_q2_screen.h	engine/model/nemochonk/kernels/draft_q2_screen.h	model/nemochonk/kernels	2-bit Lloyd-Max G64 draft screen and 32-row exact native BF16 rescore kernels for the DFlash2 drafter.	Tests: tests/nemochonk/test_dflash2_gpu.hip.
+engine/model/nemochonk/kernels/draft_bf16_ops.h	engine/model/nemochonk/kernels/draft_bf16_ops.h	model/nemochonk/kernels	Packed BF16 proposer activation kernels (norm, conv, RoPE, Split-K attention) for the DFlash2 drafter.	Tests: tests/nemochonk/test_dflash2_gpu.hip.
 engine/model/nemochonk/kernels/dsa.h	engine/model/nemochonk/kernels/dsa.h	model/nemochonk/kernels	FP8 Lightning indexer and split-K sparse MQA kernels.	Tests: tests/nemochonk/kernel_dsa.hip.
 engine/model/nemochonk/kernels/dsa_index.h	engine/model/nemochonk/kernels/dsa_index.h	model/nemochonk/kernels	Exact scalar and paired paged decode index scoring.	Tests: tests/nemochonk/test_ops.hip.
 engine/model/nemochonk/kernels/dsa_select.h	engine/model/nemochonk/kernels/dsa_select.h	model/nemochonk/kernels	Streaming windowed prefill and multi-workgroup decode exact top-k selection for NemoChonk DSA.	Tests: tests/nemochonk/kernel_dsa.hip.
