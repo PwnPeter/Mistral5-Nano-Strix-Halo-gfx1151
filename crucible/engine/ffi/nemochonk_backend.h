@@ -13,6 +13,7 @@
 #include "nemochonk_sampling.h"
 #include "nemochonk_phase.h"
 #include "../runtime/draft_policy.h"
+#include "../runtime/prompt_views.h"
 #include "../serve/serve_limits.h"
 #include "../gfx1151/runtime_memory_policy.h"
 #ifdef __HIPCC__
@@ -57,6 +58,7 @@ struct NemoPagedOptions {
   int state_disk_max_temp_c = 0;
   int state_disk_write_delay_ms = 0;
   int prefill_checkpoint_interval = 0;
+  std::shared_ptr<const prompt_views::TekkenViewVocab> view_vocab;
 };
 
 // The general FifoAdmissionController publishes unmatched blocks at admission.
@@ -262,6 +264,7 @@ class NemoSession final : public ffi::SessionBackend {
     std::vector<int> output;  // the emitted tokens, for the check of Append
     PrefixCache::Resident cache;
     std::optional<LookupIndex> lookup;
+    prompt_views::NemoSlotViews views;
     SpecStats stats;
     std::shared_ptr<Constraint> grammar;
     bool dead_end = false;
@@ -298,7 +301,8 @@ class NemoSession final : public ffi::SessionBackend {
       : model_(model), cache_(model,cache_mib,resume,draft), capacity_(capacity), draft_(draft), hybrid_(draft && model.DFlashHybrid()),
         cache_budget_bytes_(size_t(std::max(0, cache_mib)) << 20), resume_(resume),
         constraints_(std::move(constraints)),
-        prefill_checkpoint_interval_(paged_opts.prefill_checkpoint_interval) {
+        prefill_checkpoint_interval_(paged_opts.prefill_checkpoint_interval),
+        view_vocab_(std::move(paged_opts.view_vocab)) {
     Check(slots>=1 && slots<=kMaxSlots, "invalid slot count");
     try {
       CheckPrefillCheckpointInterval(prefill_checkpoint_interval_, NumericsExact());
@@ -322,9 +326,9 @@ class NemoSession final : public ffi::SessionBackend {
         config.initial_segments = std::max<uint32_t>(min_s, actual_pages / pps);
         config.max_segments = max_s;
       } else {
-        const uint32_t req_pages = paged_opts.kv_pool_pages
-            ? paged_opts.kv_pool_pages
-            : std::max<uint32_t>(1, uint32_t(KvPagePool::PagesForTokens(size_t(capacity))) * uint32_t(slots));
+        // A fixed pool cannot expand. Give small contexts one segment for independent tails.
+        const uint32_t req_pages = paged_opts.kv_pool_pages ? paged_opts.kv_pool_pages
+            : std::max<uint32_t>(kKvDefaultPagesPerSegment, KvPagePool::PagesForTokens(size_t(capacity)));
         config.total_pages = model_.ConfigureKvPool(req_pages, slots, resume);
       }
       config.max_active_sequences = uint32_t(slots);
@@ -917,11 +921,13 @@ class NemoSession final : public ffi::SessionBackend {
     s.encoded_images.assign(s.images.size(), {});
     s.stats = {};
     s.lookup.reset();
+    s.views.Reset();
     // Prefill emits the first token. A copy needs room for a draft and a correction.
     if (r.lookup && r.max_tokens>=3 && r.ids.size()+size_t(r.max_tokens)>size_t(r.lookup_min)+2) {
       // A copied span may start anywhere in the prompt, even after a prefix hit.
       s.lookup.emplace(r.lookup_min,r.ids.size()+size_t(r.max_tokens),LookupIndex::Mode::PrimaryOnly);
       s.lookup->Append(r.ids);
+      s.views.Start(r.ids, view_vocab_);
     }
   }
   // The page sequence and the progress of a request that BindRequest put in the slot.
@@ -1367,6 +1373,7 @@ class NemoSession final : public ffi::SessionBackend {
     s.admit_order = 0;
     s.spilled_pages = 0;
     s.lookup.reset();
+    s.views.Reset();
     s.grammar.reset();
     s.dead_end = false;
     s.held = false;
@@ -1573,7 +1580,9 @@ class NemoSession final : public ffi::SessionBackend {
             : (ids.size() == 1 ? kTreeDepth : BatchDraftDepth(int(ids.size()), exact_batch, model_.DecodeRows()));
         const int depth = verify ? std::min({s.request.spec,remaining-1,slot_depth}) : 0;
         if (verify && s.lookup && remaining>1) {
-          matches[i]=s.lookup->Draft(std::min({limit,s.request.lookup,remaining-1}));
+          const int max_copy = std::min({limit, s.request.lookup, remaining - 1});
+          matches[i] = s.lookup->Draft(max_copy);
+          s.views.DraftInto(matches[i], s.output, size_t(s.request.lookup_min), size_t(max_copy), bool(s.grammar));
           if (spec_stats_) ++s.stats.probes;
         }
         rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
@@ -1590,6 +1599,7 @@ class NemoSession final : public ffi::SessionBackend {
         const auto before=s.progress.draft_accepted;
         const int from=s.cursor;
         const int kept=Accept(s,events[i],offset,input,fork,paged_ ? &committed[i] : nullptr);
+        s.views.ObserveAccepted(size_t(std::max(0, kept - 1)));
         NoteRoute(s,from,rows[i].route.NonNative());
         if (model_.HasDFlash() && s.dflash_lineage.valid) {
           s.dflash_lineage.routes = s.routes;
@@ -2013,6 +2023,7 @@ class NemoSession final : public ffi::SessionBackend {
     victim.admit_order = 0;
     victim.spilled_pages = 0;
     victim.lookup.reset();
+    victim.views.Reset();
     victim.grammar.reset();
     victim.dead_end = false;
     victim.held = false;
@@ -2261,6 +2272,7 @@ class NemoSession final : public ffi::SessionBackend {
   bool resume_ = false;
   ConstraintFactory constraints_;
   int prefill_checkpoint_interval_ = 0;
+  std::shared_ptr<const prompt_views::TekkenViewVocab> view_vocab_;
   uint64_t generation_ = 0;
   uint64_t admit_seq_ = 0;
   static constexpr std::string_view kBypassTag = "crucible-nemochonk-bypass-v1";
@@ -2295,35 +2307,23 @@ class NemoSession final : public ffi::SessionBackend {
   void RememberDFlashSnap(const Slot& s) {
     const auto& lin = s.dflash_lineage;
     if (!model_.HasDFlash() || !lin.valid || !lin.cacheable || lin.ids.empty()) return;
-    // Skip expensive device-to-host copies when the expected ring snapshot exceeds the per-entry cap.
     const size_t expected_bytes = model_.DFlashExpectedSnapshotBytes(s.index);
     if (expected_bytes > kMaxDFlashSnapEntryBytes) return;
-    // Check coverage before copying from device so redundant supersets avoid D2H traffic.
     for (const auto& entry : dflash_snaps_) {
       const auto& old = entry.lineage;
       if (old.ablate == lin.ablate && old.tenant == lin.tenant && old.ids.size() >= lin.ids.size() &&
-          old.routes.Prefix(lin.ids.size()) == lin.routes &&
-          PrefixImages(old.images, lin.ids.size()) == lin.images &&
-          std::equal(lin.ids.begin(), lin.ids.end(), old.ids.begin())) {
-        return;
-      }
+          old.routes.Prefix(lin.ids.size()) == lin.routes && PrefixImages(old.images, lin.ids.size()) == lin.images &&
+          std::equal(lin.ids.begin(), lin.ids.end(), old.ids.begin())) return;
     }
     DFlashKvSnapshot snap;
     if (!model_.SaveDFlash(s.index, snap) || snap.Bytes() > kMaxDFlashSnapEntryBytes) return;
-    // Replace any strict prefix that shares tenant, ablation, routes, and image digests.
     for (auto it = dflash_snaps_.begin(); it != dflash_snaps_.end();) {
       const auto& old = it->lineage;
-      const bool same_env = (old.ablate == lin.ablate && old.tenant == lin.tenant);
-      const bool is_prefix = same_env && old.ids.size() <= lin.ids.size() &&
+      const bool is_prefix = old.ablate == lin.ablate && old.tenant == lin.tenant && old.ids.size() <= lin.ids.size() &&
                              lin.routes.Prefix(old.ids.size()) == old.routes &&
                              PrefixImages(lin.images, old.ids.size()) == old.images &&
                              std::equal(old.ids.begin(), old.ids.end(), lin.ids.begin());
-      if (is_prefix) {
-        dflash_snap_bytes_ -= it->snap.Bytes();
-        it = dflash_snaps_.erase(it);
-      } else {
-        ++it;
-      }
+      if (is_prefix) { dflash_snap_bytes_ -= it->snap.Bytes(); it = dflash_snaps_.erase(it); } else ++it;
     }
     dflash_snap_bytes_ += snap.Bytes();
     dflash_snaps_.push_back({lin, std::move(snap)});
@@ -2363,6 +2363,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
         constraints_(StartConstraintService([ckpt = cfg.checkpoint] {
           return LoadTekkenConstraintVocab(ckpt + "/tekken.json", kVocab, kEos, {kToolCalls, kArgs});
         })),
+        view_vocab_(prompt_views::TekkenViewVocab::LoadFromDir(cfg.checkpoint)),
         network_(cfg.checkpoint,context_,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256) {
     if (!cfg.dflash_dir.empty()) {
       if (!cfg.draft_overlay.empty())
@@ -2401,6 +2402,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     paged_opts.state_disk_max_temp_c = cfg.state_disk_max_temp_c;
     paged_opts.state_disk_write_delay_ms = cfg.state_disk_write_delay_ms;
     paged_opts.prefill_checkpoint_interval = cfg.prefill_checkpoint_interval;
+    paged_opts.view_vocab = view_vocab_;
 #ifdef __HIPCC__
     const auto need =
         AdditionalReservation(context_, cfg.slots, cfg.slot_resume && network_.NeedsRebase(), 0) +
@@ -2426,22 +2428,14 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
       if (max_uma_pages < min_pages || max_uma_segs < uint64_t(min_ctx_segs)) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk unified KV pool needs more free UMA memory for this context");
       }
-      // Phase 2C: Chunked dynamic GPU segments (1024 pages = 402.25 MiB each).
-      // An explicit floor can exceed the non-fit target, but never the UMA limit.
-      // M2: Always round up target_pages to full segments and guarantee max_segs >= min_ctx_segs.
-      const uint64_t target_pages = cfg.fit
-          ? std::min<uint64_t>(max_uma_pages, uint64_t(kKvMaxSegments) * kKvDefaultPagesPerSegment)
-          : std::min<uint64_t>(std::max<uint64_t>(min_pages * uint64_t(std::max(cfg.slots, 2)),
-                                                  min_pages + cache_bytes / kNemoPagePayloadBytes),
-                               max_uma_pages);
-      const uint32_t target_segs = uint32_t((target_pages + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment);
-      const uint32_t max_segs = std::clamp<uint32_t>(
-          std::min<uint32_t>(std::max(target_segs, cfg.kv_min_segments),
-                             uint32_t(std::min<uint64_t>(max_uma_segs, kKvMaxSegments))),
-          min_ctx_segs, kKvMaxSegments);
+      // The fit option controls startup fallback, not how much spare UMA a live pool may use.
+      // Reserve only the floor now. Each growth step checks host pressure again.
+      const auto max_segs = uint32_t(std::min<uint64_t>(max_uma_segs, kKvMaxSegments));
+      if (cfg.kv_min_segments > max_segs)
+        throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk KV segment floor exceeds available UMA memory");
       paged_opts.kv_pages_per_segment = kKvDefaultPagesPerSegment;
       paged_opts.kv_max_segments = max_segs;
-      paged_opts.kv_min_segments = std::min(cfg.kv_min_segments ? cfg.kv_min_segments : 2u, max_segs);
+      paged_opts.kv_min_segments = cfg.kv_min_segments ? cfg.kv_min_segments : 1u;
     }
 #endif
     auto session = std::make_unique<NemoSession>(
@@ -2476,6 +2470,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
   int context_, reserve_mib_;
   bool draft_;
   std::shared_ptr<ConstraintService> constraints_;
+  std::shared_ptr<const prompt_views::TekkenViewVocab> view_vocab_;
   Network network_;
 };
 }  // namespace crucible::nemochonk

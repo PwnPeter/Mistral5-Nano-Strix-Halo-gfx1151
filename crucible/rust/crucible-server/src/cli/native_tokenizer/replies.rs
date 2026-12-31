@@ -1,6 +1,6 @@
 //! What the content string of a returned reply does not show, for the next prompt with this reply.
 use super::*;
-use crucible_chat::reply_marks::reply_text;
+use crucible_chat::reply_marks::{reply_text, Marks};
 use std::borrow::Cow;
 
 #[cfg(test)]
@@ -11,12 +11,13 @@ pub(super) fn memory<T: Copy + PartialEq>() -> ReplyMemory<T> {
     ReplyMemory::new(BREAKPOINT_SENTINEL)
 }
 
-/// The optional calls of the NemoChonk tokenizer. v15 generates its own channel markers. The raw output IDs are its
-/// history, so there is no closed_think_ids.
+/// The optional calls of the NemoChonk tokenizer. v15 generates its own channel markers. History replays reasoning
+/// verbatim in [THINK]...[/THINK], so a forced close re-encodes reasoning for next-turn replay via closed_think_ids.
 pub(super) fn nemochonk_has(name: &str) -> bool {
     matches!(
         name,
         "render_prompt"
+            | "closed_think_ids"
             | "think_close_ids"
             | "encode_images"
             | "cache_prefix_tokens"
@@ -29,10 +30,52 @@ pub(super) fn nemochonk_has(name: &str) -> bool {
     )
 }
 
+/// The v15 history has the end marker directly after the reasoning and the answer directly after the marker.
+/// The encoder gives ordinary IDs only, so the sentence cannot hold a control.
+pub(super) fn nemochonk_close_ids(
+    encode: impl Fn(&str) -> crucible_chat::Result<Vec<u32>>,
+) -> crucible_chat::Result<Vec<i64>> {
+    crucible_chat::thinking::close_ids(encode, "[/THINK]", Some(nemochonk::END_THINK), "", "").map(to_i64)
+}
+
+/// Whether the held IDs are exactly one leading thought: `[THINK]` first, `[/THINK]` last, and no think control or
+/// EOS in between. A thought that opens after answer text, or a second thought, keeps its raw sampled IDs, since
+/// replacing them would erase already-streamed answer tokens (handler.rs keeps the longer continuation either way).
+pub(super) fn is_single_leading_thought(ids: &[i64]) -> bool {
+    let (think, end_think, eos) =
+        (i64::from(nemochonk::THINK), i64::from(nemochonk::END_THINK), i64::from(nemochonk::EOS));
+    ids.len() >= 2
+        && ids.first() == Some(&think)
+        && ids.last() == Some(&end_think)
+        && ids[1..ids.len() - 1].iter().all(|&id| id != think && id != end_think && id != eos)
+}
+
+/// The marks to remember for a NemoChonk reply: the dropped call controls, plus the prefilled `[THINK][/THINK]`
+/// pair when the prompt prefilled it. A reply that already carries a thought (in its IDs or its reasoning), or
+/// whose IDs do not decode to the content, gets empty marks, which also clears any earlier marks for the text.
+pub(super) fn nemo_remember_marks(
+    dropped: Option<Marks<u32>>,
+    ids: &[u32],
+    has_reasoning: bool,
+    thinking_off_prefill: bool,
+) -> Marks<u32> {
+    let Some(mut marks) = dropped else { return Marks::new() };
+    if thinking_off_prefill {
+        let thought = ids.contains(&nemochonk::THINK) || ids.contains(&nemochonk::END_THINK);
+        if thought || has_reasoning {
+            return Marks::new();
+        }
+        marks.insert(0, (0, nemochonk::END_THINK));
+        marks.insert(0, (0, nemochonk::THINK));
+    }
+    marks
+}
+
 impl NativeTokenizer {
     pub(super) fn nemochonk_segments(
         replies: &ReplyMemory<u32>,
         request: &Request,
+        add_generation_prompt: bool,
         messages: Option<&[Value]>,
     ) -> Res<Vec<nemochonk::Segment>> {
         let replies = (request.cache_control != "bypass").then_some(replies);
@@ -47,8 +90,19 @@ impl NativeTokenizer {
             }
         });
         let messages = messages.unwrap_or(&request.messages);
-        nemochonk::prompt_with_replies(messages, tools, effort, request.preserve_thinking.unwrap_or(true), replies)
-            .map_err(|e| map_chat_err(e, request))
+        let mut segments = nemochonk::prompt_with_replies(
+            messages,
+            tools,
+            effort,
+            request.preserve_thinking.unwrap_or(true),
+            replies,
+        )
+        .map_err(|e| map_chat_err(e, request))?;
+        // Prefill an empty [THINK][/THINK] close pair when thinking is disabled so the model answers directly.
+        if add_generation_prompt && !request.enable_thinking {
+            nemochonk::append_empty_think(&mut segments);
+        }
+        Ok(segments)
     }
 
     /// The history as the model wrote it. Only Muse-Glimmer writes a reply as more than one message.
@@ -61,13 +115,37 @@ impl NativeTokenizer {
         }
     }
 
+    /// The canonical `[THINK]...[/THINK]` encoding of a forced-close thought for next-turn replay, but only when
+    /// the held IDs are exactly one leading thought (see `is_single_leading_thought`).
+    pub(super) fn nemochonk_closed_think_ids(&self, reasoning: &str, ids: &[i64]) -> Res<Option<Vec<i64>>> {
+        let Kind::NemoChonk { tokenizer, .. } = &self.kind else { return Ok(None) };
+        if reasoning.is_empty() || !is_single_leading_thought(ids) {
+            return Ok(None);
+        }
+        let segments = [
+            nemochonk::Segment::Control(nemochonk::THINK),
+            nemochonk::Segment::Text(reasoning.to_string()),
+            nemochonk::Segment::Control(nemochonk::END_THINK),
+        ];
+        let out = tokenizer
+            .encode_chat(&segments)
+            .map(to_i64)
+            .map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))?;
+        Ok(Some(out))
+    }
+
     /// Remember what the content string of a reply does not show, for the next prompt with this reply.
-    pub(super) fn remember_marks(&self, ids: &[u32], message: &Value) {
+    pub(super) fn remember_marks(&self, ids: &[u32], message: &Value, thinking_off_prefill: bool) {
         let Some(content) = reply_text(message).filter(|text| !text.is_empty()) else { return };
         match &self.kind {
             Kind::NemoChonk { tokenizer, replies } => {
-                let marks = nemochonk::dropped_controls(ids, |run| tokenizer.decode(run).ok(), &content);
-                marks.into_iter().for_each(|marks| replies.remember(&content, marks));
+                let has_reasoning = message
+                    .get("reasoning_content")
+                    .or_else(|| message.get("reasoning"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                let dropped = nemochonk::dropped_controls(ids, |run| tokenizer.decode(run).ok(), &content);
+                replies.remember(&content, nemo_remember_marks(dropped, ids, has_reasoning, thinking_off_prefill));
             }
             Kind::Hf { tokenizer, template, muse_replies, .. } if template.muse_glimmer => {
                 let marks = tokenizer.decode(ids, false).ok().and_then(|raw| muse_glimmer::reply_marks(&raw, &content));

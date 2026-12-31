@@ -109,7 +109,7 @@ inline constexpr size_t kBank = kGdp * gdp_state_bytes();
 static_assert(gdp_scratch_bytes() == 0 && kBank == 31653888);
 #ifdef __HIPCC__
 // The exact MXFP8 pack saves more than the workspace and snapshot bank.
-static_assert(sizeof(Workspace)<kWorkspaceBudget);
+static_assert(sizeof(Workspace)+gpu::kRoutedBytes<kWorkspaceBudget && offsetof(Workspace,v)%256==0);
 // Keep the scheduler's conservative admission bound. Check the actual 16K allocation separately.
 static_assert(kChunk!=16384 || sizeof(Workspace) <= kWorkspaceBudget - (576ULL<<20));
 // Padding is local to transposed BF16 scratch. Q/O share the tile
@@ -133,7 +133,7 @@ inline constexpr size_t kTileWords = std::max(size_t(kernels::kGdpInput)*kWidth 
 static_assert(size_t(4608+kChunk)*kWidth<=kTileWords);
 static_assert(offsetof(Workspace,mid)%16==0 && offsetof(Workspace,x)%16==0 &&
               offsetof(Workspace,shortcut)%16==0 && offsetof(Workspace,gpu)%16==0);
-static_assert(kBank + gpu::kSnapshots + sizeof(Workspace) < kWorkspaceBudget+(256ULL<<20));
+static_assert(kBank + gpu::kSnapshots + sizeof(Workspace) + gpu::kRoutedBytes < kWorkspaceBudget+(256ULL<<20));
 #else
 static_assert(2*kBank + sizeof(Workspace) + kStage < (256 << 20));
 #endif
@@ -362,7 +362,7 @@ class Network final : public Model {
       }
       Buffer::Fetch(wide_.data(),factors,sizeof(wide_));
       screen_.Allocate(kernels::screen::kBytes);
-      if (native_) HIP_OK(kernels::screen::Build(plan_.head,Screen(),Tiles(),kTileWords));
+      if (native_) HIP_OK(kernels::screen::Build(plan_.head,Screen(),Tiles(),kTileWords,plan_.readout.norm));
       else HIP_OK(kernels::screen::Build(plan_.target_head,plan_.target_tail,Screen()));
     }
 #else
@@ -384,8 +384,6 @@ class Network final : public Model {
     if (dflash_gpu_) {
       for (int i = 0; i < slots; ++i) dflash_gpu_->EnsureSlot(i);
     }
-#endif
-#ifdef __HIPCC__
     for (int i=0;i<slots;++i) {
       if (slots>1 && !exact_ && !slots_[i]->prior.Data()) slots_[i]->prior.Allocate(kVocab*sizeof(float));
       if (slots>1 && resume && NeedsRebase() && !slots_[i]->prompt.Data()) slots_[i]->prompt.Allocate(kBank+kWidth*sizeof(float));
@@ -1360,7 +1358,8 @@ class Network final : public Model {
   }
   void FinishDense(const DenseWeights&,int,size_t);
   void DecodeGdp(const RecurrentWeights&,int,int,const ExpertWeights*);
-  // The fused passes over the checkpoint weights. native_fused.h has the grids.
+  void GdpUpdate(const RecurrentWeights&,int,int,const ExpertWeights*);
+  template<class Main> void QueueExperts(const ExpertWeights*,int,Main);
   template<int K> void NativeUpdate(const gpu::nd::Strands&,int,const ExpertWeights*,bool grouped=false);
   void NativeGdpInputs(const RecurrentWeights&,int,const ExpertWeights*);
   void NativeRoute(const ExpertWeights&,int);
@@ -2226,8 +2225,8 @@ class Network final : public Model {
   trunk::Overlap sidecar_;
   PassWait<StreamEvent> pass_wait_;
   trunk::NativePrefillState native_prefill_{};
-  // The target reads only checkpoint values, in each pass. Its decode kernels take at most gpu::kFusedRows rows.
   const bool native_ = w_.Native();
+  gpu::ExpertQueue expert_queue_{native_ && !exact_};
 #else
   CpuUnifiedKvSlab kv_slab_;
   Buffer scratch_;
@@ -2256,34 +2255,16 @@ class Network final : public Model {
     } else {
       HIP_OK(kernels::launch_dsa_pack_index(a_->iq, a_->ik, a_->iw, att->queries, row.pages, m, pos, nullptr,
                                             row.page_ids, 0, row.idx_segs));
-      const int limit = std::min(gpu::AttentionScratch::kScoreCount / context, 8);
-      for (int r = 0; r < m; r += limit) {
-        const int q_batch = std::min(limit, m - r);
-        kernels::DsaBatch batch{q_batch, context, pos + r, row.page_ids, row.kv_segs, row.idx_segs};
-        if constexpr (wave16::fast_index_100k) {
-          if (!exact_) {
-            if (wave8::decode && q_batch >= 2 && context >= kernels::dsa_detail::kMwgMinContext) {
-              gpu::IndexPairs plan{batch, {}, {}};
-              const int groups = plan.Group(q_batch);
-              kernels::dsa_detail::index_scores_f16<6, gpu::IndexPairs><<<dim3((context + 63) / 64, groups), 128>>>(
-                  att->queries + r, row.pages, att->scores, plan);
-              HIP_OK(hipGetLastError());
-            } else {
-              HIP_OK((kernels::launch_dsa_index_scores_f16<6, false>(att->queries + r, row.pages, att->scores, batch, nullptr)));
-            }
-          } else {
-            HIP_OK((kernels::launch_dsa_index_scores<6, false>(att->queries + r, row.pages, att->scores, batch, nullptr)));
-          }
-        } else {
-          HIP_OK((kernels::launch_dsa_index_scores<6, false>(att->queries + r, row.pages, att->scores, batch, nullptr)));
-        }
-        dflash2_gpu::LaunchMaskSiblings16(att->scores, context, pos, r, q_batch, dflash_wide_fork_, nullptr);
-        HIP_OK(kernels::launch_dsa_select_fast(att->scores, att->ids, batch, q_batch, count,
-                                               att->retained, sizeof(att->retained), nullptr));
-        HIP_OK((kernels::launch_dsa_mqa<false, kernels::DsaKvRow>(
-            a_->q + r * 4096, static_cast<const kernels::DsaKvRow*>(row.kv), att->ids, a_->heads + r * 4096, nullptr,
-            batch, count, gpu::AttentionScratch::kDecodeSplits, att->partials, sizeof(att->partials), nullptr)));
-      }
+      static_assert(kDFlashMaxBlock<=gpu::kFusedRows && gpu::kFusedRows*kNemoContext<=gpu::AttentionScratch::kBatchScoreCount);
+      kernels::DsaBatch batch{m, context, pos, row.page_ids, row.kv_segs, row.idx_segs};
+      if (!exact_ && wave16::fast_index_100k) gpu::ScoreIndexed(att, row.pages, batch, {});
+      else HIP_OK((kernels::launch_dsa_index_scores<6, false>(att->queries, row.pages, att->scores, batch, nullptr)));
+      dflash2_gpu::LaunchMaskSiblings16(att->scores, context, pos, 0, m, dflash_wide_fork_, nullptr);
+      HIP_OK(kernels::launch_dsa_select_fast(att->scores, att->ids, batch, m, count,
+                                             att->retained, sizeof(att->retained), nullptr));
+      HIP_OK((kernels::launch_dsa_mqa<false, kernels::DsaKvRow>(
+          a_->q, static_cast<const kernels::DsaKvRow*>(row.kv), att->ids, a_->heads, nullptr,
+          batch, count, gpu::AttentionScratch::kDecodeSplits, att->partials, sizeof(att->partials), nullptr)));
     }
   }
   const float* DFlashSlotPrior(int slot_idx) const {

@@ -124,6 +124,7 @@ constexpr auto max(A a, B b) { using T = std::common_type_t<A, B>; return T(a) <
 #define atomicExch(...) ::hipemu::AtomicExchange(__VA_ARGS__)
 #define atomicAdd(...) ::hipemu::AtomicAdd(__VA_ARGS__)
 #define atomicMax(...) ::hipemu::AtomicMax(__VA_ARGS__)
+#define atomicOr(p, v) __atomic_fetch_or((p), (v), __ATOMIC_RELAXED)
 #define __HIP_MEMORY_SCOPE_AGENT 4
 #define __HIP_MEMORY_SCOPE_WORKGROUP 3
 #define __hip_atomic_load(p, order, scope) __atomic_load_n(p, order)
@@ -185,7 +186,7 @@ enum hipMemcpyKind {
 };
 struct ihipEvent_t { double at; };
 using hipEvent_t = ihipEvent_t*;
-struct hipDeviceProp_t { char name[256]; char gcnArchName[256]; size_t totalGlobalMem; int integrated; };
+struct hipDeviceProp_t { char name[256]; char gcnArchName[256]; size_t totalGlobalMem; int integrated, multiProcessorCount; };
 constexpr unsigned hipEventDefault = 0, hipEventDisableTiming = 2, hipStreamDefault = 0, hipStreamNonBlocking = 1,
                    hipHostMallocMapped = 2, hipHostMallocCoherent = 0x40000000, hipDeviceScheduleAuto = 0;
 
@@ -223,6 +224,10 @@ inline hipError_t hipMemGetInfo(size_t* free, size_t* total) {
   return hipSuccess;
 }
 inline hipError_t hipDeviceSynchronize() { return hipSuccess; }
+inline uint64_t clock64() { return __builtin_readcyclecounter(); }
+inline hipError_t hipGetDevice(int* id) { *id = 0; return hipSuccess; }
+inline hipError_t hipGetDeviceProperties(hipDeviceProp_t* prop, int) { prop->multiProcessorCount = 20; return hipSuccess; }
+inline hipError_t hipExtStreamCreateWithCUMask(hipStream_t*, unsigned, const uint32_t*) { return hipErrorInvalidValue; }
 inline hipError_t hipStreamSynchronize(hipStream_t) { return hipSuccess; }
 inline hipError_t hipStreamQuery(hipStream_t) { return hipSuccess; }
 inline hipError_t hipStreamCreate(hipStream_t* s) { *s = nullptr; return hipSuccess; }

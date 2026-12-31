@@ -36,4 +36,15 @@ constexpr int Skipped(int m, int read, int tile_min) {
 // The row of the pass that stands first in the input of a sublayer. Only the last sublayer runs without the skipped rows.
 constexpr int First(size_t sublayer, size_t sublayers, int skipped) { return sublayer + 1 == sublayers ? skipped : 0; }
 
+// Direct FP8 windowed selection runs in AttendNative whenever scratch is present and context exceeds one window.
+constexpr bool UseAttendNativeWide(bool has_scratch, int context, int window = 16384) noexcept {
+  return has_scratch && window > 0 && context > window;
+}
+
+// Direct FP8 windowed selection runs in Cache::Attend for non-draft panel passes once pos reaches one window.
+constexpr bool UseAttendWide(bool panel, bool draft, bool has_scratch, int pos, int context,
+                             int window = 16384) noexcept {
+  return panel && !draft && has_scratch && window > 0 && pos >= window && context > window;
+}
+
 }  // namespace crucible::nemochonk::final_rows

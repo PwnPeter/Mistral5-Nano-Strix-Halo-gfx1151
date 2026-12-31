@@ -2,13 +2,14 @@
 #pragma once
 #include "g64.h"
 #include "native_decode.h"
+#include "rabitq_screen.h"
 
 #ifndef NEMOCHONK_SCREEN_VOCAB  // Only a kernel test sets a shorter vocabulary.
 #define NEMOCHONK_SCREEN_VOCAB 262144
 #endif
 
 namespace crucible::nemochonk::kernels::screen {
-constexpr int kScreenWidth=3072, vocab=NEMOCHONK_SCREEN_VOCAB, max_rows=16, seeds=256;
+constexpr int vocab=NEMOCHONK_SCREEN_VOCAB, seeds=256;
 
 // This table never replaces the target. It bounds the score of each
 // vocabulary row in the checkpoint's BF16 head, or in the Q8_G64 and
@@ -21,10 +22,11 @@ struct Table {
   float radius[vocab];
   float peaks[max_rows][seeds];
   float2 cutoff[max_rows];
+  rabitq::Index<vocab> rabitq;  // Of the checkpoint head only.
 };
 constexpr size_t kBytes=sizeof(Table);
 // The original reservation charges a BF16 head. Both target matrices,
-// the draft prefix and this table together still fit in that allocation.
+// the draft prefix and this table with its RaBitQ index together still fit in that allocation.
 static_assert(vocab!=262144 ||
               kBytes+65536ULL*kScreenWidth*33/32+196608ULL*kScreenWidth*13/16+16384ULL*kScreenWidth*17/32<=2ULL*vocab*kScreenWidth);
 
@@ -116,19 +118,29 @@ inline hipError_t Build(g64::Matrix hi,g64::Matrix lo,Table* table) {
   return hipGetLastError();
 }
 
-// The build for the checkpoint head. It expands as many rows at a time as fit in scratch.
-inline hipError_t Build(huffman::View head,Table* table,uint16_t* scratch,size_t capacity) {
+// The build for the checkpoint head. It expands as many rows at a time as fit in scratch. The RaBitQ codes need the
+// statistics of all rows, so they take a second pass. norm: the BF16 output norm, or null. It only tightens the bounds.
+inline hipError_t Build(huffman::View head,Table* table,uint16_t* scratch,size_t capacity,const uint16_t* norm=nullptr) {
   const int part=int(std::min<size_t>(capacity/kScreenWidth,vocab));
   if (!table || !scratch || head.rows!=unsigned(vocab) || !part) return hipErrorInvalidValue;
-  for (int first=0;first<vocab;first+=part) {
+  auto* index=&table->rabitq;
+  auto status=wave17::rabitq_head ? rabitq::Begin(index) : hipSuccess;
+  for (int first=0;first<vocab && status==hipSuccess;first+=part) {
     const int n=std::min(part,vocab-first);
-    auto status=huffman::ExpandRows(head,first,n,scratch,nullptr);
+    status=huffman::ExpandRows(head,first,n,scratch,nullptr);
     if (status!=hipSuccess) return status;
     Pack<16><<<n,128>>>({reinterpret_cast<uint8_t*>(scratch),nullptr,n,kScreenWidth},table,first);
     status=hipGetLastError();
-    if (status!=hipSuccess) return status;
+    if (status==hipSuccess && wave17::rabitq_head) status=rabitq::AddStats(scratch,index,n);
   }
-  return hipSuccess;
+  if (status!=hipSuccess || !wave17::rabitq_head) return status;
+  status=rabitq::FitStats(index,norm);
+  for (int first=0;first<vocab && status==hipSuccess;first+=part) {
+    const int n=std::min(part,vocab-first);
+    status=huffman::ExpandRows(head,first,n,scratch,nullptr);
+    if (status==hipSuccess) status=rabitq::AddCodes(scratch,index,first,n);
+  }
+  return status;
 }
 
 // All scores, for a request that needs more than the likely winners. work holds 16 packed rows.
@@ -148,9 +160,9 @@ inline hipError_t Readout(huffman::View head,const float* x,float* y,int rows,ui
 struct NativeHead {
   huffman::View w;
   const uint32_t* lut=nullptr;
-  __device__ __forceinline__ void Open() {
+  template<int Threads=128> __device__ __forceinline__ void Open() {
     __shared__ uint32_t table[huffman::kTableSize];
-    native_decode::StageTable<128>(w.table,table);
+    native_decode::StageTable<Threads>(w.table,table);
     lut=table;
   }
   __device__ __forceinline__ float Score(const float* x,int id) const {
@@ -313,7 +325,9 @@ inline hipError_t Project(g64::Matrix hi,g64::Matrix lo,Table* table,const float
   return ProjectHead(PackedHead{hi,lo},table,x,rough,sparse,rows,margin);
 }
 inline hipError_t Project(huffman::View head,Table* table,const float* x,float* rough,float* sparse,int rows,double margin) {
-  if (head.rows!=unsigned(vocab)) return hipErrorInvalidValue;
+  if (head.rows!=unsigned(vocab) || !table) return hipErrorInvalidValue;
+  if constexpr (wave17::rabitq_head)
+    return rabitq::Project(NativeHead{head},&table->rabitq,table->hidden,x,rough,sparse,rows,margin);
   return ProjectHead(NativeHead{head},table,x,rough,sparse,rows,margin);
 }
 }  // namespace crucible::nemochonk::kernels::screen

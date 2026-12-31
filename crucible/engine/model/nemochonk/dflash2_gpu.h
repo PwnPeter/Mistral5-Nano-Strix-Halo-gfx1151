@@ -10,11 +10,13 @@
 #include "kernels/wave7.h"
 #include "model.h"
 #include "tree.h"
+#include "verify_plan.h"
 #include "../../switches.h"
 
 #ifdef __HIPCC__
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "../../gfx1151/graph.h"
 #endif
 
 #include <algorithm>
@@ -388,6 +390,7 @@ struct OwnedGpuSlot {
   int pending_count = 0;
   bool stale = false;   // Set when C>=2 native DecodeBatch advances slot without DFlash taps
   DFlashHybridArbiter arbiter{};
+  NemoDraftHistory width_history{};
   GpuKvSlotRef ref{};
 
   void Init(const NemoDFlashGeometry& g, bool alloc_pending = false) {
@@ -417,6 +420,7 @@ struct OwnedGpuSlot {
     pending_count = 0;
     stale = false;
     arbiter.Reset();
+    width_history.Reset();
   }
 };
 
@@ -1326,7 +1330,7 @@ class GpuRuntime {
         throw;
       }
       CheckHip(hipStreamEndCapture(draft_stream_, &graph), "hipStreamEndCapture");
-      CheckHip(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "hipGraphInstantiate");
+      CheckHip(crucible::InstantiateGraph(&exec, graph), "hipGraphInstantiate");
       (void)hipGraphDestroy(graph);
     }
 
@@ -1402,6 +1406,17 @@ class GpuRuntime {
     LaunchCommitContextFp32(wref_, ws_.commit_feats, count, pos0, Slot(slot), ws_, exact_, nullptr);
   }
 
+  int PlanAdaptiveDFlashWidth(std::span<const int> active_slots, std::span<const int> limits) const noexcept {
+    return PlanSlotDraftWidth(exact_, active_slots, limits, width_costs_, [&](int s) -> const NemoDraftHistory* {
+      return (s >= 0 && s < kMaxSlots && slots_[size_t(s)]) ? &slots_[size_t(s)]->width_history : nullptr;
+    });
+  }
+  void ObserveAdaptiveDFlashWidth(int active_count, int slot, int accepted, int used_cap, int max_cap,
+                                  double elapsed_sec) noexcept {
+    auto* h = (slot >= 0 && slot < kMaxSlots && slots_[size_t(slot)]) ? &slots_[size_t(slot)]->width_history : nullptr;
+    ObserveSlotDraftWidth(exact_, active_count, h, width_costs_, accepted, used_cap, max_cap, elapsed_sec);
+  }
+
  private:
   void DestroyGraphExecsOnly() noexcept {
     for (auto& g : graphs_) {
@@ -1453,6 +1468,7 @@ class GpuRuntime {
   DevBuf pack_bad_, gather_idx_, wide_gdp_saved_;
   GpuWorkspaceRef ws_{};
   std::array<std::unique_ptr<OwnedGpuSlot>, kMaxSlots> slots_{};
+  std::array<NemoDraftCosts, kMaxSlots> width_costs_{};
 
   hipStream_t draft_stream_ = nullptr;
   hipEvent_t sync_event_ = nullptr;

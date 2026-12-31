@@ -78,6 +78,7 @@ engine/draft_head_policy.h	engine/runtime/draft_head_policy.h	runtime	Proposal h
 engine/draft_ops.h	engine/runtime/draft_ops.h	runtime	Draft-only sampling kernels.	
 engine/draft_overlap.h	engine/runtime/draft_overlap.h	runtime	Fragment in engine.hip: draft overlap.	
 engine/draft_policy.h	engine/runtime/draft_policy.h	runtime	CPU proposal helpers.	
+engine/runtime/prompt_views.h	engine/runtime/prompt_views.h	runtime	Per-request isolated PromptViews copy drafter (line-number stripping, CRLF/LF, JSON-string body views, Tekken vocab).	Tests: tests/prompt_views_test.cpp.
 engine/draft_value.h	engine/runtime/draft_value.h	runtime	Value-aware draft length.	
 engine/runtime/draft_accept.h	engine/runtime/draft_accept.h	runtime	Draft acceptance prior from the MTP margin (moved down from cli).	
 engine/runtime/dflash_tree.h	engine/runtime/dflash_tree.h	runtime	Shared DFlash2 and NemoChonk verification topology, ancestor paths and row compaction.	Tests: tests/dflash_tree_test.cpp.
@@ -548,14 +549,17 @@ engine/model/nemochonk/native_prefill_forward.h	engine/model/nemochonk/native_pr
 engine/model/nemochonk/batch_forward.h	engine/model/nemochonk/batch_forward.h	model/nemochonk	Batched draft, verification and commit across slots.	Tests: tests/nemochonk/.
 engine/model/nemochonk/batch_pass.h	engine/model/nemochonk/batch_pass.h	model/nemochonk	Row maps for packed decode and draft selection.	Tests: tests/nemochonk/.
 engine/model/nemochonk/c4.h	engine/model/nemochonk/c4.h	model/nemochonk	Confidence gates and row credits for four native streams.	Tests: tests/nemochonk/test_c4.cc.
+engine/model/nemochonk/verify_plan.h	engine/model/nemochonk/verify_plan.h	model/nemochonk	Runtime-measured adaptive DFlash-2 width planner and multi-session marginal-utility BatchVerifyPlanner.	Tests: tests/nemochonk/test_verify_plan.cc.
 engine/model/nemochonk/batch_attention.h	engine/model/nemochonk/batch_attention.h	model/nemochonk	Per-row causal attention over independent KV caches.	Tests: tests/nemochonk/.
 engine/model/nemochonk/tree.h	engine/model/nemochonk/tree.h	model/nemochonk	Draft ranking, tree layout and sibling selection.	Tests: tests/nemochonk/test_tree.hip.
 engine/model/nemochonk/decode_forward.h	engine/model/nemochonk/decode_forward.h	model/nemochonk	Fused decode schedule for GDP, MoE and draft rows.	Tests: tests/nemochonk/test_ops.hip.
+engine/model/nemochonk/expert_queue.h	engine/model/nemochonk/expert_queue.h	model/nemochonk	Native routed expert stream, overlap probe and activation storage.	Tests: tests/nemochonk/test_expert_queue.cc.
 engine/model/nemochonk/decode_rows.h	engine/model/nemochonk/decode_rows.h	model/nemochonk	Attention masks, input packing and draft normalization.	Tests: tests/nemochonk/test_ops.hip.
 engine/model/nemochonk/fused_decode.h	engine/model/nemochonk/fused_decode.h	model/nemochonk	Joint projection grids and residual updates.	Tests: tests/nemochonk/test_ops.hip.
 engine/model/nemochonk/native_fused.h	engine/model/nemochonk/native_fused.h	model/nemochonk	Fused decode kernels of the native mode: GDP update, shared FFN with the expert output, and dense FFN.	Tests: tests/nemochonk/test_native_fused.hip.
 engine/model/nemochonk/kernels/expert_scales.h	engine/model/nemochonk/kernels/expert_scales.h	model/nemochonk/kernels	Lossless UE8M0 code packing and escape handling.	Tests: tests/nemochonk/test_loader.cc.
 engine/model/nemochonk/kernels/head_screen.h	engine/model/nemochonk/kernels/head_screen.h	model/nemochonk/kernels	Certified candidate bounds and exact rescoring.	Tests: tests/nemochonk/kernel_g64.hip.
+engine/model/nemochonk/kernels/rabitq_screen.h	engine/model/nemochonk/kernels/rabitq_screen.h	model/nemochonk/kernels	Three-stage RaBitQ screen of the native head with exact BF16 rescoring, and its scalar host reference.	Tests: tests/nemochonk/test_rabitq_screen.cc and tests/nemochonk/test_native_head.hip.
 engine/model/nemochonk/kernels/batch_decode.h	engine/model/nemochonk/kernels/batch_decode.h	model/nemochonk/kernels	Grouped expert decode for up to 32 rows.	Tests: tests/nemochonk/kernel_batch_decode.hip.
 engine/model/nemochonk/kernels/routed_grouped_decode.h	engine/model/nemochonk/kernels/routed_grouped_decode.h	model/nemochonk/kernels	Grouped expert decode with per-row route widths and normalization.	Tests: tests/nemochonk/test_routed_grouped_moe.cc and tests/nemochonk/kernel_routed_grouped_moe.hip.
 engine/model/nemochonk/kernels/sparse_decode.h	engine/model/nemochonk/kernels/sparse_decode.h	model/nemochonk/kernels	Expert W2 decode that skips exact zero activations, and its load-time reorder.	Tests: tests/nemochonk/kernel_sparse_w2.hip.
@@ -568,6 +572,8 @@ engine/model/nemochonk/kernels/native_scan.h	engine/model/nemochonk/kernels/nati
 engine/model/nemochonk/kernels/native_scan_ring.h	engine/model/nemochonk/kernels/native_scan_ring.h	model/nemochonk/kernels	Balanced native prefill GDP scan: four workgroups for each head with the keys in a ring; bitwise equal to native_scan.h except for SiLU inputs in (-88.73, -87.33), which give 0.	Tests: tests/nemochonk/test_native_scan.hip.
 engine/model/nemochonk/kernels/native_attend.h	engine/model/nemochonk/kernels/native_attend.h	model/nemochonk/kernels	Native prefill DSA attend kernels with compact partials, direct BF16 K=4096 MX panel merge and power-of-two Q scaling.	Tests: tests/nemochonk/test_native_attend.hip.
 engine/model/nemochonk/kernels/native_select.h	engine/model/nemochonk/kernels/native_select.h	model/nemochonk/kernels	Native prefill DSA row selection: causal index scores and a register-resident top-k select.	Tests: tests/nemochonk/test_native_select.hip.
+engine/model/nemochonk/kernels/native_select_fp8.h	engine/model/nemochonk/kernels/native_select_fp8.h	model/nemochonk/kernels	Direct FP8 E4M3FN-to-LDS WMMA DSA index scorers for long-context NemoChonk prefill.	Tests: tests/nemochonk/test_native_select.hip.
+engine/model/nemochonk/kernels/native_select_stream.h	engine/model/nemochonk/kernels/native_select_stream.h	model/nemochonk/kernels	Streaming cutoff-filtered FP8/FP16 DSA index scoring and compact top-k merge past 16K.	Tests: tests/nemochonk/test_native_select.hip.
 engine/model/nemochonk/kernels/native_gather.h	engine/model/nemochonk/kernels/native_gather.h	model/nemochonk/kernels	Native prefill DSA gather with loads ahead of their use; its panel is bitwise equal to the native_attend.h gather.	Tests: tests/nemochonk/test_native_gather.hip.
 engine/model/nemochonk/kernels/native_decode.h	engine/model/nemochonk/kernels/native_decode.h	model/nemochonk/kernels	Decode projections on the lossless strands and Huffman rows of the checkpoint weights for 1 to 16 rows.	Tests: tests/nemochonk/test_native_decode.hip.
 engine/model/nemochonk/kernels/native_experts.h	engine/model/nemochonk/kernels/native_experts.h	model/nemochonk/kernels	Native prefill expert kernels (BF16 stored-order W2 and fused MixNorm panel).	Tests: tests/nemochonk/test_native_experts.hip.
@@ -645,6 +651,7 @@ engine/ffi/muse_glimmer_backend.h	engine/ffi/muse_glimmer_backend.h	ffi	Pure-hos
 engine/ffi/muse_glimmer_backend.cc	engine/ffi/muse_glimmer_backend.cc	ffi	Host plugin LoadEngineBackend and StartServeBackend entry points for libcrucible_muse_glimmer_host.so.	Tests: tests/muse_glimmer/test_muse_glimmer_plugin_abi.cc.
 engine/ffi/muse_glimmer_ffi.hip	engine/ffi/muse_glimmer_ffi.hip	ffi	Real gfx1151 HIP plugin backend for libcrucible_muse_glimmer.so (linear + batched tree DFlash 2).	CMake target crucible_plugin_muse_glimmer.
 engine/gfx1151/limits.h	engine/gfx1151/limits.h	gfx1151	Model-neutral row, stream and launch limits and the EXL3 Hadamard norm.	New file; tests/test_layering.py.
+engine/gfx1151/graph.h	engine/gfx1151/graph.h	gfx1151	HIP graph instantiation with ROCm 10.2 null-stream query barrier submit.	Tests: tests/paged_slabs_raii_host_test.hip.
 engine/exl3/lin_view.h	engine/exl3/lin_view.h	exl3	Device pointer view of one loaded linear weight (Lin).	New file, from model/flashnext/model.h.
 engine/layers/weight_views.h	engine/layers/weight_views.h	layers	Device pointer view of one hyper-connection site (Hc); it includes the linear view.	New file, from model/flashnext/model.h.
 engine/layers/qsa_numerics.h	engine/layers/qsa_numerics.h	layers	QSA storage formats that the environment selects (Flash-Next and Qwen4).	New file, from numerics.h; tests/cache_storage_test.cpp.

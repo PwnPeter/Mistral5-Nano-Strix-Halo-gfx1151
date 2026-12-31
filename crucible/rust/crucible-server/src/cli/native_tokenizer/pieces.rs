@@ -2,7 +2,7 @@
 //! its last BPE merge when a turn appends text. The tokenizer and its vocabulary are immutable
 //! for the lifetime of this cache.
 use crate::cli::startup::{Call, A};
-use crucible_chat::Value;
+use crucible_chat::{nemochonk, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -46,6 +46,31 @@ struct State {
     bytes: usize,
 }
 
+/// Tekken splits on runs of newlines and digits, never across ordinary non-blank lines. Split only where both
+/// must end so breakpoint prefixes can reuse whole pieces of the prompt.
+fn nano_pieces(mut text: &str) -> impl Iterator<Item = &str> {
+    const TARGET: usize = 16 * 1024;
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let start = text.ceil_char_boundary(TARGET);
+        let window = &text[start..text.floor_char_boundary(2 * TARGET)];
+        let end = window
+            .match_indices('\n')
+            .take(32)
+            .map(|(i, _)| i + 1)
+            .find(|&at| {
+                let line = &window[at..];
+                !line.starts_with('/') && line.trim_start_matches([' ', '\t']).starts_with(|c: char| !c.is_whitespace())
+            })
+            .map_or(text.len(), |at| start + at);
+        let (piece, rest) = text.split_at(end);
+        text = rest;
+        Some(piece)
+    })
+}
+
 impl PieceCache {
     pub(crate) fn get(&self, text: &str, special: bool) -> Option<Arc<[u32]>> {
         if !(MIN_BYTES..=self.limits.bytes).contains(&text.len()) {
@@ -75,11 +100,75 @@ impl PieceCache {
         state.order.push_back((Arc::clone(&key), special));
         state.ids[usize::from(special)].insert(key, ids);
     }
+
+    /// Encode Nano Preview chat segments while caching text pieces >= MIN_BYTES.
+    /// Rejects surrogate stand-ins before lookup so thread-local PUA markers cannot hit cached entries.
+    pub(crate) fn encode_nemochonk(
+        cache: Option<&Self>,
+        tokenizer: &nemochonk::Tekken,
+        segs: &[nemochonk::Segment],
+        has_surrogate: impl Fn(&str) -> bool,
+    ) -> crucible_chat::Result<Vec<i64>> {
+        let Some(cache) = cache else {
+            return tokenizer.encode_chat(segs).map(|ids| ids.into_iter().map(i64::from).collect());
+        };
+        let mut ids = Vec::new();
+        for seg in segs {
+            match seg {
+                nemochonk::Segment::Control(id) if nemochonk::is_control(*id) => ids.push(i64::from(*id)),
+                nemochonk::Segment::Control(_) => {
+                    return Err(crucible_chat::Error::Tokenizer("unknown prompt control".into()));
+                }
+                nemochonk::Segment::Text(text) => {
+                    if has_surrogate(text) {
+                        return Err(crucible_chat::Error::Value("Invalid Unicode in prompt.".into()));
+                    }
+                    for text in nano_pieces(text) {
+                        if let Some(hit) = cache.get(text, false) {
+                            ids.extend(hit.iter().copied().map(i64::from));
+                        } else {
+                            let piece = tokenizer.encode(text)?;
+                            cache.insert(text, false, &piece);
+                            ids.extend(piece.into_iter().map(i64::from));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ids)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nano_pieces_keep_newline_runs_and_numeric_groups_intact() {
+        let line = format!("{}\r\n/\n/\n  \n", "雪".repeat(6000));
+        let digits = "1234567890".repeat(2000);
+        let text = format!("{line}{digits}\n    End");
+        let pieces = nano_pieces(&text).collect::<Vec<_>>();
+        assert_eq!(pieces, [line.as_str(), &format!("{digits}\n"), "    End"]);
+        for tail in ["雪", "   // comment", "\t9", "!", "a"] {
+            assert_eq!(nano_pieces(&format!("{line}{tail}")).next(), Some(line.as_str()));
+        }
+        for tail in ["", "/", "  \t", "\r\n", "\u{0085}\n", "\u{00a0}"] {
+            let text = format!("{line}{tail}");
+            assert_eq!(nano_pieces(&text).collect::<Vec<_>>(), [text.as_str()]);
+        }
+        assert_eq!(nano_pieces(&digits).collect::<Vec<_>>(), [digits.as_str()]);
+        assert_eq!(nano_pieces("a\nb").collect::<Vec<_>>(), ["a\nb"]);
+    }
+
+    #[test]
+    fn nano_pieces_fall_back_to_the_whole_segment_without_a_nearby_cut() {
+        let no_line = format!("{}\nNext", "a".repeat(40000));
+        let blank = format!("{}{}Next", "a".repeat(18000), "\n".repeat(33));
+        for text in [&no_line, &blank] {
+            assert_eq!(nano_pieces(text).collect::<Vec<_>>(), [text.as_str()]);
+        }
+    }
 
     #[test]
     fn repeated_piece_skips_encoding_only_for_identical_mode_and_bytes() {

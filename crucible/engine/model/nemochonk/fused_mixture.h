@@ -49,8 +49,9 @@ __global__ void RoutePrepared(vector_ops::Router batch,float* down) {
   RouteRow(batch,down,blockIdx.x);
 }
 
-inline void RouteAndPrepare(int* ids,float* weights,const float* logits,const float* bias,float* down,int m) {
-  RoutePrepared<<<m,kExperts>>>({ids,weights,logits,bias},down);
+inline void RouteAndPrepare(int* ids,float* weights,const float* logits,const float* bias,float* down,int m,
+                            hipStream_t stream=nullptr) {
+  RoutePrepared<<<m,kExperts,0,stream>>>({ids,weights,logits,bias},down);
   HIP_OK(hipGetLastError());
 }
 

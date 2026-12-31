@@ -104,6 +104,28 @@ fn plain_text_never_becomes_control_tokens() {
 }
 
 #[test]
+fn a_remembered_think_pair_does_not_duplicate_a_reasoned_reply() {
+    use crucible_chat::nemochonk::{END_THINK, THINK};
+    let replies = crucible_chat::reply_marks::ReplyMemory::new("");
+    replies.remember("Yes.", vec![(0, THINK), (0, END_THINK)]);
+    let reasoned = list(
+        r#"[{"role":"user","content":"Begin"},
+        {"role":"assistant","reasoning_content":"Because.","content":"Yes."},
+        {"role":"user","content":"Next"}]"#,
+    );
+    let all = render(&prompt_with_replies(&reasoned, &[], None, true, Some(&replies)).unwrap());
+    assert_eq!(all.matches("[THINK]").count(), 1, "{all}");
+    assert!(all.contains("[THINK]Because.[/THINK]Yes.</s>"), "{all}");
+    let plain = list(
+        r#"[{"role":"user","content":"Begin"},
+        {"role":"assistant","content":"Yes."},
+        {"role":"user","content":"Next"}]"#,
+    );
+    let all = render(&prompt_with_replies(&plain, &[], None, true, Some(&replies)).unwrap());
+    assert!(all.contains("[THINK][/THINK]Yes.</s>"), "{all}");
+}
+
+#[test]
 fn the_stream_distinguishes_control_ids_from_literal_text_and_validates_every_call() {
     let mut parser = Parser::default();
     let mut thought = String::new();

@@ -104,6 +104,8 @@ pub struct CompletionResponse {
     inkling: Option<Box<crucible_chat::inkling2::Inkling2StreamParser>>,
     muse_glimmer: Option<Box<crucible_chat::muse_glimmer::MuseGlimmerStreamParser>>,
     nemochonk: Option<Box<crucible_chat::nemochonk::Parser>>,
+    /// Whether the prompt prefilled `[THINK][/THINK]` (thinking off), so the reply memory remembers the pair.
+    thinking_off_prefill: bool,
     /// The reason code of a native call group that went out as content.
     native_invalid: Option<&'static str>,
     /// The runs of the Inkling prose after its first call (NativeCalls::plain), and the stop strings in the latest run.
@@ -238,6 +240,17 @@ fn call_forms(request: &Request) -> CallForms {
     CallForms::Any { strict: request.tools.iter().filter(strict).filter_map(name).collect() }
 }
 
+/// Whether a NemoChonk generation prompt prefilled `[THINK][/THINK]` (thinking off). `append_empty_think` adds the
+/// pair only after `[/INST]` or `[/TOOL_RESULTS]`, so the actual prompt IDs decide, not the request flag alone.
+fn prefilled_empty_think(nemochonk: bool, enable_thinking: bool, prompt_ids: &[i64]) -> bool {
+    nemochonk
+        && !enable_thinking
+        && prompt_ids.ends_with(&[
+            i64::from(crucible_chat::nemochonk::THINK),
+            i64::from(crucible_chat::nemochonk::END_THINK),
+        ])
+}
+
 impl CompletionResponse {
     pub fn new(
         service: &Service,
@@ -291,6 +304,7 @@ impl CompletionResponse {
         if nemochonk.is_some() {
             think.enabled = false;
         }
+        let thinking_off_prefill = prefilled_empty_think(nemochonk.is_some(), request.enable_thinking, prompt_ids);
         Ok(CompletionResponse {
             request: request.clone(),
             prompt_count: prompt_ids.len() as i64,
@@ -309,6 +323,7 @@ impl CompletionResponse {
             inkling,
             muse_glimmer,
             nemochonk,
+            thinking_off_prefill,
             native_invalid: None,
             held_prose: vec![String::new()],
             held_stop: StopSequences::new(&stop),
@@ -881,7 +896,7 @@ impl CompletionResponse {
         // A bypass leaves no state that a later prompt can match.
         let reusable = self.request.kind == "chat" && self.request.cache_control != "bypass";
         if reusable && service.tokenizer.has("remember_output") {
-            service.tokenizer.remember_output(&self.ids, &message)?;
+            service.tokenizer.remember_output(&self.ids, &message, self.thinking_off_prefill)?;
         }
         let n = self.ids.len() as i64;
         let mut usage = dict! {"prompt_tokens" => self.prompt_count, "completion_tokens" => n, "total_tokens" => self.prompt_count + n};
@@ -1124,7 +1139,7 @@ mod tests {
         fn has(&self, name: &str) -> bool {
             name == "remember_output"
         }
-        fn remember_output(&self, _: &[i64], _: &Value) -> Res<()> {
+        fn remember_output(&self, _: &[i64], _: &Value, _: bool) -> Res<()> {
             self.remembered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }

@@ -152,3 +152,11 @@ inline constexpr bool fused_swiglu = NEMOCHONK_WAVE16 & 32;
 inline constexpr bool bf16_draft_act = NEMOCHONK_WAVE16 & 64;
 inline constexpr bool cu40_waves = NEMOCHONK_WAVE16 & 128;
 }  // namespace crucible::nemochonk::wave16
+
+#ifndef NEMOCHONK_WAVE17
+#define NEMOCHONK_WAVE17 255
+#endif
+static_assert(NEMOCHONK_WAVE17 >= 0 && NEMOCHONK_WAVE17 <= 255);
+namespace crucible::nemochonk::wave17 {
+inline constexpr bool rabitq_head = NEMOCHONK_WAVE17 & 1;
+}  // namespace crucible::nemochonk::wave17

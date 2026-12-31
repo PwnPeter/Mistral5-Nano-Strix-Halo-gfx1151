@@ -1,4 +1,5 @@
 #pragma once
+#include "model.h"
 
 namespace crucible::nemochonk::gpu {
 // Windows always follow request order. The draft grid indexes them by descending
@@ -14,6 +15,50 @@ using Windows=std::array<Window,kMaxSlots>;
 struct AcceptedRows {
   struct Destination { float* anchor; float* prior; int last; } slot[kMaxSlots];
 };
+
+// Exact verification keeps linear windows. Only multi-row windows have
+// snapshots. Compact those independently of the request-ordered anchors.
+struct AcceptedBatch {
+  AcceptedRows rows;
+  struct Prefix { float* live; const float* saved; int row; } gdp[kMaxSlots];
+  int count=0, restores=0;
+
+  int Append(const Window& w,float* anchor,float* prior,uint8_t* live,const uint8_t* saved) {
+    const int last=w.first+w.kept-1;
+    rows.slot[count++]={anchor,prior,last};
+    if (live && w.count>1)
+      gdp[restores++]={reinterpret_cast<float*>(live),reinterpret_cast<const float*>(saved),w.kept-1};
+    return last;
+  }
+};
+
+#ifdef __HIPCC__
+// A linear prefix has three consecutive history taps. Tree commits keep
+// AcceptPrefix's explicit ancestor slots. One block copies 512 floats.
+inline constexpr int kAcceptSpan=512;
+static __global__ void AcceptBatch(AcceptedBatch plan,const float* hidden) {
+  constexpr int matrix=k::kGdpMatrix, ch=k::kGdpChannels, words=k::kGdpLiveFloats;
+  static_assert(kWidth%kAcceptSpan==0 && matrix%kAcceptSpan==0 && ch%kAcceptSpan==0);
+  const int at=blockIdx.x*kAcceptSpan, offset=threadIdx.x*4;
+  if (at<plan.count*kWidth) {
+    const auto dst=plan.rows.slot[at/kWidth];
+    const int i=at%kWidth+offset;
+    __builtin_memcpy(dst.anchor+i,hidden+dst.last*kWidth+i,4*sizeof(float));
+    return;
+  }
+  const int base=at-plan.count*kWidth, layer=base/words%kGdp;
+  const auto dst=plan.gdp[base/(words*kGdp)];
+  const int i=base%words+offset;
+  const float* src=dst.saved+layer*kSnapshotFloats;
+  src+=i<matrix ? dst.row*matrix+i : kLookupRows*matrix+dst.row*ch+(i-matrix);
+  __builtin_memcpy(dst.live+layer*words+i,src,4*sizeof(float));
+}
+
+inline void PublishExact(const AcceptedBatch& plan,const float* hidden) {
+  const int words=plan.count*kWidth+plan.restores*kGdp*k::kGdpLiveFloats;
+  AcceptBatch<<<words/kAcceptSpan,kAcceptSpan/4>>>(plan,hidden);
+  HIP_OK(hipGetLastError());
+}
 
 static __global__ void PublishRows(AcceptedRows plan, const float* hidden, const float* scores) {
   constexpr int span=256*4;
@@ -248,4 +293,5 @@ inline void SelectDraft(Scratch* a, const float* logits, int n, const Pass* plan
   if (finish) Argmax<true><<<last,256>>>(maxima,a->winners,nullptr,a->result.ids);
   HIP_OK(hipGetLastError());
 }
+#endif
 }  // namespace crucible::nemochonk::gpu

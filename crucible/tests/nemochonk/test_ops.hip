@@ -402,7 +402,7 @@ void CheckIndexRuns() {
   using namespace kernels;
   constexpr int context=100003, pages=(context+63)/64, n=8;
   std::vector<DsaIndexPage> keys(pages);
-  std::vector<DsaIndexQuery> q(n);
+  std::vector<DsaIndexQuery> q(gpu::kFusedRows);
   unsigned seed=471;
   auto byte=[&] {
     seed=1664525u*seed+1013904223u;
@@ -458,6 +458,20 @@ void CheckIndexRuns() {
   for (size_t i=a.size();i<b.size();++i)
     if (std::bit_cast<unsigned>(b[i])!=0xa5a5a5a5u) throw std::runtime_error("paired index overrun");
   if constexpr (wave16::fast_index_100k) {
+    // Two runs share one dispatch. The second crosses a page boundary.
+    for (int width : {9,15,16}) {
+      constexpr int end=130;
+      const DsaBatch batch{width,end,end-width,ids.ptr};
+      gpu::IndexPairs runs{batch,{},{}};
+      const int groups=runs.Group(width);
+      fixture::Buffer<float> separate(width*end), together(width*end);
+      check((launch_dsa_index_scores_f16<6,false>(queries.ptr,storage.ptr,separate.ptr,batch,nullptr)));
+      dsa_detail::index_scores_f16<6,gpu::IndexPairs><<<dim3((end+63)/64,groups),128>>>(
+          queries.ptr,storage.ptr,together.ptr,runs);
+      check(hipGetLastError());
+      if (std::memcmp(separate.Get().data(),together.Get().data(),width*end*sizeof(float)))
+        throw std::runtime_error("wide index run scores differ");
+    }
     // Also verify FP16 fdot2 accuracy against exact int64_t reference and DraftPairs n=2 bit parity.
     fixture::Buffer<float> ref64(n*context);
     dsa_detail::index_scores<6,gpu::AttentionView><<<dim3(pages,n),128>>>(queries.ptr,nullptr,ref64.ptr,view);

@@ -19,6 +19,7 @@ W13 = int(os.getenv("NEMOCHONK_WAVE13", "255"))
 W14 = int(os.getenv("NEMOCHONK_WAVE14", "255"))
 W15 = int(os.getenv("NEMOCHONK_WAVE15", "255"))
 W16 = int(os.getenv("NEMOCHONK_WAVE16", "255"))
+W17 = int(os.getenv("NEMOCHONK_WAVE17", "255"))
 # HIP instantiates the ten-row launch even when the host never dispatches
 # it. Audit all generated kernels. Check the fused and control bodies below.
 ROWS = {1, 2, 3, 4, 5, 6, 8, 10, 12, 16}
@@ -162,7 +163,9 @@ def main(*paths):
 
     if (w7, w8, W9, W10, W11) == (239, 255, 255, 255, 255):
         expected = 934 + 4 + 28 + (3 if W16 & 1 else 0) - (4 if W16 & 2 else 0)
-        assert len(found) == expected, f"unexpected Wave 16 release kernel inventory: {len(found)} != {expected}"
+        # RaBitQ: the two build kernels, and sixteen widths of stage 1 with the five other kernels of a pass.
+        expected += 2 + (21 if W17 & 1 else 0)
+        assert len(found) == expected, f"unexpected release kernel inventory: {len(found)} != {expected}"
 
     def matching(part):
         hits = [(code, int(meta["group_segment_fixed_size"]))
@@ -249,6 +252,17 @@ def main(*paths):
         if W14 & 8:
             assert head_regs <= 62 and rescore.count("global_store_b32") == 2
         print(f"TEST OK native rescore {head_regs} VGPRs, {head_lds} B LDS")
+        if W17 & 1:
+            used = []
+            for width in range(1, 17):
+                body, regs, lds = shape(f"screen::rabitq::ScreenKernel<{width}, ")
+                assert lds == 64 * width and body.count("v_dot8_i32_iu4") == body.count("v_bcnt_u32_b32") * 4, width
+                assert "v_writelane_b32" not in body, f"stage 1 at {width} rows spills scalar registers"
+                used.append(regs)
+            assert max(used) <= 96, used
+            exact, exact_regs, exact_lds = shape("screen::rabitq::ScreenExact<")
+            assert exact_lds == 4096 and exact_regs <= 96 and "v_dot2_f32_bf16" in exact
+            print(f"TEST OK RaBitQ stage 1 {min(used)}..{max(used)} VGPRs at 1..16 rows, exact stage {exact_regs} VGPRs")
         if not (W16 & 1):
             runs, _, _ = shape("gpu::IndexRuns, false>")
             assert len(re.findall(r"\bs_load_b32\b", runs)) == (2 if W13 & 128 else 3)

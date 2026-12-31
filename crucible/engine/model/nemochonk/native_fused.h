@@ -16,19 +16,38 @@ template<int R> __host__ __device__ constexpr int WideGroups(int rows) {
   return kWideUpdate<R> ? (rows*kTop+31)/32 : 0;
 }
 
+template<int Rows>
+__device__ __forceinline__ void NativeW1Block(ExpertGrid e,int rows,int groups) {
+  if (blockIdx.y<unsigned(groups)) return ExpertBlock<Rows>(e,rows,groups);
+  if constexpr (kWideUpdate<Rows>)
+    k::linear::DecodeQueue<kLatent,kInner,false,8,2,true>(e.table,e.scratch->tiles,e.scratch->perm,
+        e.x,e.y,true,rows*kTop,blockIdx.y-groups,WideGroups<Rows>(rows));
+}
+
+// Keep the strand projection's registers and LDS out of the side grid.
+template<int Rows>
+__global__ void __launch_bounds__(k::linear::kNemoThreads) QueuedW1(ExpertGrid e,int rows,int groups) {
+  NativeW1Block<Rows>(e,rows,groups);
+}
+
+inline void ProjectNativeW1(ExpertGrid e,int rows,hipStream_t stream) {
+  if (rows>1) HIP_OK(k::GroupRoutes<true>(e.ids,rows*kTop,e.scratch->tiles,e.scratch->perm,e.scratch->ordinal,stream));
+  HIP_OK(nd::DecodeWidth(rows,[&]<int R>() {
+    const int groups=ExpertRows<R>(rows);
+    const dim3 grid(kInner/(k::linear::kWaves*2),groups+WideGroups<R>(rows));
+    QueuedW1<R><<<grid,k::linear::kNemoThreads,0,stream>>>(e,rows,groups);
+    HIP_OK(hipGetLastError());
+    if constexpr (!kWideUpdate<R>) WideExperts<R>(e,rows,stream);
+  }));
+}
+
 // Routed W1 beside the output projection of the GDP layer (K=1536) or DSA layer (K=4096) in front of the experts.
 template<int Rows,int K>
 __global__ void __launch_bounds__(k::linear::kNemoThreads) NativeUpdate(ExpertGrid e,nd::Strands p,int rows,int groups) {
-  if (blockIdx.y<unsigned(groups)) return ExpertBlock<Rows>(e,rows,groups);
-  if constexpr (kWideUpdate<Rows>) {
-    const int wide=WideGroups<Rows>(rows);
-    if (blockIdx.y<unsigned(groups+wide))
-      return k::linear::DecodeQueue<kLatent,kInner,false,8,2,true>(e.table,e.scratch->tiles,e.scratch->perm,
-          e.x,e.y,true,rows*kTop,blockIdx.y-groups,wide);
-    groups+=wide;
-  }
+  const int first=groups+WideGroups<Rows>(rows);
+  if (blockIdx.y<unsigned(first)) return NativeW1Block<Rows>(e,rows,groups);
   if constexpr (kShareUpdate<Rows>)
-    nd::ProjectBlock<K,Rows,false,K==4096,k::linear::kWaves>(p,(blockIdx.y-groups)*gridDim.x+blockIdx.x,rows);
+    nd::ProjectBlock<K,Rows,false,K==4096,k::linear::kWaves>(p,(blockIdx.y-first)*gridDim.x+blockIdx.x,rows);
 }
 
 // A layer without experts, or with their routes in another grid, has a null ExpertGrid.

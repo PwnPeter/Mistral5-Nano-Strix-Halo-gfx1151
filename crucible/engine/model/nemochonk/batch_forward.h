@@ -1,4 +1,5 @@
 #pragma once
+#include "verify_plan.h"
 
 namespace crucible::nemochonk {
 // A pass points into the caller's stack. Drafts and interrupted target
@@ -164,6 +165,39 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
     }
     gpu::DraftStep steps[3*kMaxSlots];
     Buffer::Fetch(steps,a_->gpu.steps,used*sizeof(*steps));
+    if (active >= 2 && active <= BatchVerifyPlanner::kMaxVerifyBatch) {
+      std::array<int, kMaxSlots> max_drafts{};
+      std::array<std::array<int, 3>, kMaxSlots> cand_toks{};
+      for (int i = 0; i < active; ++i) {
+        max_drafts[size_t(i)] = !rows[size_t(i)].lookup.empty()
+            ? int(rows[size_t(i)].lookup.size())
+            : BatchProposeDepth(rows[size_t(i)].depth, active, exact_, DecodeRows());
+      }
+      BatchVerifyPlanner planner(active, std::span<const int>(max_drafts.data(), size_t(active)), DecodeRows());
+      for (int i = 0; i < active; ++i) {
+        if (!rows[size_t(i)].lookup.empty()) planner.Found(size_t(i), int(rows[size_t(i)].lookup.size()), true);
+      }
+      for (int i = 0; i < count[0]; ++i) {
+        const int lane = order[i];
+        const auto& row = rows[size_t(lane)];
+        const float ema = (row.tail_batch == active && !row.budgeted) ? row.tail_ema : row.c4_ema;
+        int at = i;
+        for (int j = 0; j < 3 && i < count[j]; ++j) {
+          if (!(steps[at].lead >= 0) || unsigned(steps[at].token) >= kVocab) break;
+          cand_toks[size_t(lane)][size_t(j)] = steps[at].token;
+          planner.Add(size_t(lane), LogisticLeadAccept(steps[at].lead, j, ema));
+          at += count[j];
+        }
+      }
+      const auto chosen = planner.Choose();
+      for (int i = 0; i < count[0]; ++i) {
+        const int lane = order[i];
+        auto& w = windows[lane];
+        const int take = std::min(chosen[size_t(lane)], 3);
+        for (int j = 0; j < take; ++j) w.input[w.count++] = cand_toks[size_t(lane)][size_t(j)];
+      }
+      return;
+    }
     for (int i=0;i<count[0];++i) {
       auto& w=windows[order[i]];
       int at=i;
@@ -242,27 +276,23 @@ inline void Network::TeachBatch(std::span<const DecodeRow> rows,const gpu::Windo
 
 inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Windows& windows) {
   TeachBatch(rows,windows);
-  gpu::AcceptedRows accepted{};
+  gpu::AcceptedBatch accepted{};
   logit_rows_=0;
   for (size_t i=0;i<rows.size();++i) {
     const auto& w=windows[i];
     auto& s=*slots_[rows[i].slot];
-    if (w.count>1) {
-      if (exact_) gpu::Accept(s.live.Data(),s.saved.Data(),w.kept);
-      else s.gdp_map.Commit(w.kept);
-    }
-    const int last=w.first+w.kept-1;
-    if (exact_) Buffer::Copy(s.Anchor(),a_->hidden+last*kWidth,kWidth*sizeof(float));
-    else {
-      // A one-slot lookup miss returns to scalar drafting on the next pass.
-      float* prior=slots_[1] ? reinterpret_cast<float*>(s.prior.Data()) : a_->logits;
-      accepted.slot[i]={s.Anchor(),prior,last};
+    // A one-slot lookup miss returns to scalar drafting on the next pass.
+    float* prior=exact_ ? nullptr : slots_[1] ? reinterpret_cast<float*>(s.prior.Data()) : a_->logits;
+    const int last=accepted.Append(w,s.Anchor(),prior,exact_ ? s.live.Data() : nullptr,s.saved.Data());
+    if (!exact_) {
+      if (w.count>1) s.gdp_map.Commit(w.kept);
       if (slots_[1]) s.prior_valid=true;
     }
     // The ABI may copy only emitted rows, never a rejected suffix.
     for (int j=w.first;j<=last;++j) published_[logit_rows_++]=j;
   }
-  if (!exact_) gpu::Publish(accepted,a_->hidden,Scores(),int(rows.size()));
+  if (exact_) gpu::PublishExact(accepted,a_->hidden);
+  else gpu::Publish(accepted.rows,a_->hidden,Scores(),accepted.count);
   compacted_=true;
   CheckLaunch();
 }
@@ -763,16 +793,21 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
     std::vector<int> input{r.token};
     DFlashTreeFork fork{};
     bool ran_dmtp = false;
+    int planned_d = 0;
+    int max_d_full = 0;
     if (!r.lookup.empty()) {
       input.insert(input.end(), r.lookup.begin(), r.lookup.end());
     } else if (r.depth > 0 && r.pos <= cap_ - 2 && r.pos <= dflash_geom_.max_context - dflash_geom_.block_size) {
-      const int max_d = std::min({r.depth, dflash_geom_.Proposals(), cap_ - r.pos - 1});
-      if (max_d > 0) {
+      max_d_full = std::min({r.depth, dflash_geom_.Proposals(), cap_ - r.pos - 1});
+      if (max_d_full > 0) {
+        const int s_arr[1] = {r.slot};
+        const int l_arr[1] = {max_d_full};
+        planned_d = exact_ ? max_d_full : dflash_gpu_->PlanAdaptiveDFlashWidth(s_arr, l_arr);
         const bool have_prior = slot_->prior.Data() ? slot_->prior_valid : (logit_rows_ > 0);
         ran_dmtp = wave16::dmtp_seed && hybrid_on && r.mtp && !exact_ && metadata_.Data() && have_prior &&
                    FuseDecode(1) && dflash_gpu_->DmtpMode() != 0;
         if (ran_dmtp) LaunchDmtpStep0(r.token, r.pos);
-        DraftDFlash2One(r.slot, r.token, r.pos, max_d, r.route.top_k, /*allow_tree=*/true, ran_dmtp, input, fork);
+        DraftDFlash2One(r.slot, r.token, r.pos, planned_d, r.route.top_k, /*allow_tree=*/true, ran_dmtp, input, fork);
       }
     }
     const int M = int(input.size());
@@ -866,10 +901,16 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
     }
     Buffer::Copy(slot_->Anchor(), a_->hidden + depth * kWidth, kWidth * sizeof(float));
     dflash_gpu_->CommitCapturedPath(r.slot, decode_tap_off, path_buf, kept, r.pos);
-    if (hybrid_on) {
+    if (hybrid_on || planned_d > 0) {
       const float dt_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
-      arb.ObserveTimed(/*used_dflash=*/true, std::max(0, M - 1), std::max(0, kept - 1), kept, dt_ms,
-                       dflash_gpu_->EwmaArbiterEnabled());
+      if (planned_d > 0) {
+        dflash_gpu_->ObserveAdaptiveDFlashWidth(1, r.slot, std::max(0, kept - 1), planned_d, max_d_full,
+                                                double(dt_ms) * 1e-3);
+      }
+      if (hybrid_on) {
+        arb.ObserveTimed(/*used_dflash=*/true, std::max(0, M - 1), std::max(0, kept - 1), kept, dt_ms,
+                         dflash_gpu_->EwmaArbiterEnabled());
+      }
     }
     CheckLaunch();
     return;
@@ -877,13 +918,34 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
 
   // Multi-stream batched DFlash2 (C = 2..8): ONE batched draft pass amortizes drafter & head weights by C!
   Require(!rows.empty() && rows.size() <= kMaxSlots && metadata_.Data(), "invalid batched DFlash2 slots");
+  const auto batch_t0 = std::chrono::steady_clock::now();
   gpu::Windows windows{};
   unsigned used = 0;
   std::vector<size_t> draft_row_indices;
   std::vector<dflash2_gpu::BatchSlotDesc> draft_descs;
+  std::array<int, kMaxSlots> batch_slots{}, batch_limits{};
+  int batch_df_n = 0;
   int max_route_k = kTop;
   draft_row_indices.reserve(rows.size());
   draft_descs.reserve(rows.size());
+
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const auto& r = rows[i];
+    if (r.lookup.empty() && r.depth > 0 && r.pos <= cap_ - 2 &&
+        r.pos <= dflash_geom_.max_context - dflash_geom_.block_size) {
+      const int lim = std::min({r.depth, kLookupRows - 1, dflash_geom_.Proposals(), cap_ - r.pos - 1});
+      if (lim > 0) {
+        batch_slots[size_t(batch_df_n)] = r.slot;
+        batch_limits[size_t(batch_df_n)] = lim;
+        ++batch_df_n;
+      }
+    }
+  }
+  const int batch_adaptive_cap =
+      (!exact_ && batch_df_n > 0)
+          ? dflash_gpu_->PlanAdaptiveDFlashWidth({batch_slots.data(), size_t(batch_df_n)},
+                                                 {batch_limits.data(), size_t(batch_df_n)})
+          : (kLookupRows - 1);
 
   for (size_t i = 0; i < rows.size(); ++i) {
     const auto& r = rows[i];
@@ -901,7 +963,8 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
       std::copy_n(r.lookup.begin(), n, w.input + 1);
       w.count += n;
     } else if (r.depth > 0 && r.pos <= cap_ - 2 && r.pos <= dflash_geom_.max_context - dflash_geom_.block_size) {
-      const int max_d = std::min({r.depth, kLookupRows - 1, dflash_geom_.Proposals(), cap_ - r.pos - 1});
+      const int max_d =
+          std::min({r.depth, kLookupRows - 1, dflash_geom_.Proposals(), cap_ - r.pos - 1, batch_adaptive_cap});
       if (max_d > 0) {
         draft_row_indices.push_back(i);
         draft_descs.push_back(dflash_gpu_->MakeSlotDesc(r.slot, r.token, r.pos, max_d, slots_[r.slot]->race.temperature,
@@ -1025,6 +1088,16 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
   }
   for (size_t i = 0; i < rows.size(); ++i) {
     dflash_gpu_->CommitCapturedLinear(rows[i].slot, decode_tap_off + windows[i].first, windows[i].kept, rows[i].pos);
+  }
+  if (!exact_ && !draft_row_indices.empty()) {
+    const double dt_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - batch_t0).count();
+    for (size_t bi = 0; bi < draft_row_indices.size(); ++bi) {
+      const size_t idx = draft_row_indices[bi];
+      const int max_lim = std::min({rows[idx].depth, kLookupRows - 1, dflash_geom_.Proposals(),
+                                    cap_ - rows[idx].pos - 1});
+      dflash_gpu_->ObserveAdaptiveDFlashWidth(int(rows.size()), rows[idx].slot, std::max(0, windows[idx].kept - 1),
+                                              batch_adaptive_cap, max_lim, dt_sec);
+    }
   }
   scope.Publish();
 }

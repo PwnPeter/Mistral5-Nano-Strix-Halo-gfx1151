@@ -28,7 +28,7 @@ fn turn(tok: &NativeTokenizer, generated: &str, content: &str) -> (Vec<i64>, Req
     let Kind::Hf { tokenizer, .. } = &tok.kind else { unreachable!() };
     let ids = to_i64(tokenizer.encode(generated, false).unwrap().get_ids().to_vec());
     let reply = Value::Dict(crate::dict! {"role" => "assistant", "content" => content});
-    tok.remember_output(&ids, &reply).unwrap();
+    tok.remember_output(&ids, &reply, false).unwrap();
     state.extend(&ids[..ids.len() - 1]);
     request.messages.extend([reply, user("Continue.")]);
     (state, request)
@@ -106,5 +106,36 @@ fn a_cache_mark_on_a_muse_reply_of_two_messages_resolves() {
 #[test]
 fn each_family_with_reply_marks_has_remember_output() {
     assert!(nemochonk_has("remember_output"));
+    assert!(nemochonk_has("closed_think_ids"));
     assert!(muse("has").has("remember_output"));
+}
+
+#[test]
+fn nemochonk_single_leading_thought_guard() {
+    let (think, end_think, eos) =
+        (i64::from(nemochonk::THINK), i64::from(nemochonk::END_THINK), i64::from(nemochonk::EOS));
+    assert!(is_single_leading_thought(&[think, 100, 101, end_think]));
+    assert!(is_single_leading_thought(&[think, end_think]));
+    assert!(!is_single_leading_thought(&[100, think, 101, end_think]));
+    assert!(!is_single_leading_thought(&[think, 100, end_think, 101]));
+    assert!(!is_single_leading_thought(&[think, 100, eos, end_think]));
+    assert!(!is_single_leading_thought(&[think, 100, think, end_think]));
+    assert!(!is_single_leading_thought(&[100, 101]));
+    assert!(!is_single_leading_thought(&[think]));
+    assert!(!is_single_leading_thought(&[]));
+}
+
+#[test]
+fn nemochonk_remember_marks_prefill_pair_only_for_a_clean_thinking_off_reply() {
+    let (think, end_think) = (nemochonk::THINK, nemochonk::END_THINK);
+    let dropped = || Some(vec![(3, nemochonk::TOOL_CALLS)]);
+    assert_eq!(
+        nemo_remember_marks(dropped(), &[100, 101], false, true),
+        vec![(0, think), (0, end_think), (3, nemochonk::TOOL_CALLS)]
+    );
+    assert_eq!(nemo_remember_marks(dropped(), &[think, 100, end_think], false, true), vec![]);
+    assert_eq!(nemo_remember_marks(dropped(), &[100], true, true), vec![]);
+    assert_eq!(nemo_remember_marks(None, &[100], false, true), vec![]);
+    assert_eq!(nemo_remember_marks(dropped(), &[100], false, false), vec![(3, nemochonk::TOOL_CALLS)]);
+    assert_eq!(nemo_remember_marks(None, &[100], false, false), vec![]);
 }

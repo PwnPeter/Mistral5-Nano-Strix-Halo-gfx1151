@@ -143,6 +143,9 @@ void ExpertGrids() {
     gpu::ProjectExperts<6, false>({experts.table.ptr, route.ptr, latent.ptr, want.ptr, scratch->ptr}, {none, nullptr},
                                   nullptr, rows);
     const auto reference = want.Get();
+    clear(got);
+    gpu::ProjectNativeW1({experts.table.ptr, route.ptr, latent.ptr, got.ptr, scratch->ptr}, rows, nullptr);
+    Same("queued W1", rows, got.Get(), reference, up_count);
     const nd::Strands h{gdp.view, heads.ptr, y.ptr, 170, true}, a{dsa->view, heads.ptr, y.ptr, 200, true};
     for (bool attention : {false, true}) {
       clear(got);
@@ -365,6 +368,35 @@ void Publication() {
   std::puts("PASS mixed acceptance and reordered slot anchors and priors");
 }
 
+void ExactPublication() {
+  constexpr size_t words=nn::kGdp*k::kGdpLiveFloats;
+  Buffer<float> saved(gpu::kSnapshots/sizeof(float)), actual(2*words), expected(2*words);
+  std::vector<float> layer(gpu::kSnapshotFloats);
+  for (int l=0;l<nn::kGdp;++l) {
+    for (size_t i=0;i<layer.size();++i) layer[i]=float(i+17*l);
+    nn::Buffer::Upload(saved.ptr+l*layer.size(),layer.data(),layer.size()*sizeof(float));
+  }
+  Buffer<float> hidden(Bf16Rows(13*nn::kWidth)), anchors(3*nn::kWidth);
+  gpu::AcceptedBatch plan{};
+  const int widths[]={4,1,8}, kept[]={1,1,8};
+  int first=0;
+  for (int i=0;i<3;++i) {
+    gpu::Window w{{},first,widths[i],kept[i]};
+    const int slot=2-i;
+    auto* snapshots=reinterpret_cast<uint8_t*>(saved.ptr);
+    plan.Append(w,anchors.ptr+slot*nn::kWidth,nullptr,reinterpret_cast<uint8_t*>(actual.ptr+slot/2*words),snapshots);
+    if (w.count>1) gpu::Accept(reinterpret_cast<uint8_t*>(expected.ptr+slot/2*words),snapshots,w.kept);
+    first+=w.count;
+  }
+  gpu::PublishExact(plan,hidden.ptr);
+  Same("batched GDP history",3,actual.Get(),expected.Get(),actual.n);
+  const auto a=anchors.Get(), h=hidden.Get();
+  for (int i=0;i<3;++i)
+    if (std::memcmp(&a[(2-i)*nn::kWidth],&h[plan.rows.slot[i].last*nn::kWidth],nn::kWidth*sizeof(float)))
+      Fail("exact anchor",3,i);
+  std::puts("PASS exact batch publication, first and last GDP snapshots");
+}
+
 void IndexNorm() {
   constexpr int rows=8, width=nn::kWidth;
   auto source=Bf16Rows(rows*128);
@@ -421,6 +453,7 @@ int main() {
   RouteQueues();
   Metadata();
   Publication();
+  ExactPublication();
   PacketBounds();
   IndexNorm();
   Proposals();

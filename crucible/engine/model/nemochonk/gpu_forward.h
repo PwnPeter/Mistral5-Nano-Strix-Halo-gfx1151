@@ -1,4 +1,5 @@
 #pragma once
+#include "final_rows.h"
 #include "model.h"
 #include "weights.h"
 #include "ops.h"
@@ -6,6 +7,7 @@
 #include "kernels/native_attend.h"
 #include "kernels/native_gather.h"
 #include "kernels/native_select.h"
+#include "kernels/native_select_stream.h"
 #include "kernels/strand_expand.h"
 #include "kernels/batch_decode.h"
 #include "kernels/sparse_decode.h"
@@ -33,13 +35,15 @@ constexpr int kCandidates = 256;
 
 struct AttentionScratch {
   static constexpr int kScoreCount = 8*kNemoContext;
+  static constexpr int kBatchScoreCount = k::dsa_detail::kMwgMaxQueries*kNemoContext;
   static constexpr int kSplits = 64;
   static constexpr int kDecodeSplits = wave16::fast_mqa_100k ? 32 : kSplits;
   static constexpr size_t kBytes = k::dsa_workspace_bytes(kBatchRows,kSplits);
+  static_assert(kBatchScoreCount*sizeof(float)<=kBytes && kScoreCount<=kBatchScoreCount);
   // Selection finishes before the first MQA block writes partials.
   union {
     alignas(32) uint8_t partials[kBytes];
-    float scores[kScoreCount];
+    float scores[kBatchScoreCount];
   };
   CacheRow batch[kBatchRows];
   // An attention panel consumes at most 256 queries per pass.
@@ -864,18 +868,23 @@ class Cache {
     using namespace k::dsa_detail;
     const bool panel = !exact && (prefill || m > kLookupRows);
     const int splits = panel ? 2 : AttentionScratch::kDecodeSplits;
-    // Beyond the 32K single-panel boundary, streaming windowed FP16 selection keeps a 32 MiB
-    // window score tile + running top-k inside scratch (48 MiB <= 108 MiB) across 512 queries
-    // while retaining up to 475,136 keys (29,696 compact FP16 key panels) in a->retained.
-    // Use FP16 windowed scoring for all batch sizes >= 1 when pos >= kPanelLimit so split prompts
-    // and chunk tails use the exact same FP16 WMMA score reduction as full passes.
-    const bool wide = panel && !draft && scratch != nullptr && pos >= kPanelLimit && context > kPanelLimit;
+    // Past one 16K window, direct FP8 windowed scoring reads raw DsaIndexPage keys without
+    // key-panel DRAM writes across the full 1,048,576-token context range, keeping running
+    // top-k state in a->retained (48.25 MiB) and window scores + candidates in kDsaFrontBytes (84 MiB).
     constexpr size_t kScratchBytes = size_t(k::kGdpInput) * kWidth * sizeof(uint16_t);
-    constexpr int kStreamBatch = k::dsa_detail::kStreamMaxQueries;
-    constexpr int kStreamWin = k::dsa_detail::kStreamWindowF16;
-    static_assert(k::dsa_detail::dsa_stream_select_bytes(kStreamBatch, k::kDsaTopK, kStreamWin) <= kScratchBytes);
-    static_assert(k::dsa_panel_scratch_panels(kNemoContext, kStreamBatch, kStreamWin) * sizeof(IndexPanelF16) <=
-                  sizeof(a->scores));
+    constexpr size_t kDsaFrontBytes =
+        (size_t(k::kGdpInput) * kWidth - size_t(kWidth) * 4096u) * sizeof(uint16_t);
+    constexpr int kStreamWin = k::native_select_stream::kFilteredWindowF16;
+    constexpr int kFp8MaxBatch = k::native_select_stream::kFilteredFp8MaxQueries;
+    const bool wide = final_rows::UseAttendWide(panel, draft, scratch != nullptr, pos, context, kStreamWin);
+    static_assert(k::native_select_stream::FilteredFp8ScratchBytes(kFp8MaxBatch, kStreamWin) <= kDsaFrontBytes);
+    static_assert(k::native_select_stream::FilteredFp8ScratchBytes(
+                      k::native_select_stream::kFilteredMaxQueries, kStreamWin) <= kDsaFrontBytes);
+    static_assert(k::native_select_stream::FilteredFp8ScratchBytes(
+                      k::native_select_stream::kFilteredFp8SinglePassMaxQ, kStreamWin) <= kDsaFrontBytes);
+    static_assert(k::native_select_stream::FilteredFp8RetainedBytes(kFp8MaxBatch, k::kDsaTopK) <=
+                  sizeof(a->retained));
+    static_assert(size_t((kFp8MaxBatch + 3) / 4) * sizeof(IndexPanelF16) <= sizeof(a->scores));
     static_assert(size_t(k::dsa_detail::kRetainedKeysF16 / 16) * sizeof(IndexPanelF16) <= sizeof(a->retained));
     static_assert(alignof(AttentionScratch) >= alignof(IndexPanelF16));
     static_assert(offsetof(AttentionScratch, scores) % alignof(IndexPanelF16) == 0);
@@ -890,19 +899,18 @@ class Cache {
     bool packed_keys = false;
     for (int r = 0; r < m;) {
       if (wide) {
-        const int q_batch = std::min(kStreamBatch, m - r);
+        const int q_batch = std::min(k::native_select_stream::FilteredFp8BatchQueries(context), m - r);
         k::DsaBatch score_batch{q_batch, context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
-        auto* packed = reinterpret_cast<IndexPanelF16*>(a->scores);
+        auto* packed_q = reinterpret_cast<IndexPanelF16*>(a->scores);
         int* selected_ids = nullptr;
-        HIP_OK(k::launch_dsa_panel_select_f16(a->queries + r, pages_, score_batch, count, packed, !packed_keys,
-                                              scratch, kScratchBytes, &selected_ids, nullptr, kStreamWin,
-                                              retained_f16));
-        packed_keys = true;
+        HIP_OK(k::native_select_stream::LaunchPanelSelectFilteredFp8(
+            a->queries + r, pages_, score_batch, count, packed_q, scratch, kDsaFrontBytes,
+            a->retained, sizeof(a->retained), &selected_ids, nullptr, kStreamWin));
         for (int sub = 0; sub < q_batch; sub += mqa_limit) {
           const int sub_q = std::min(mqa_limit, q_batch - sub);
           k::DsaBatch sub_batch{sub_q, context, pos + r + sub, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
-          HIP_OK(k::launch_dsa_gather_fp8(q + (r + sub) * 4096, static_cast<const k::DsaKvRow*>(kv_),
-                                          selected_ids + size_t(sub) * count, out + (r + sub) * 4096, sub_batch,
+          HIP_OK(k::launch_dsa_gather_fp8(q + size_t(r + sub) * 4096, static_cast<const k::DsaKvRow*>(kv_),
+                                          selected_ids + size_t(sub) * count, out + size_t(r + sub) * 4096, sub_batch,
                                           count, reinterpret_cast<Partial*>(a->partials), nullptr));
         }
         r += q_batch;
@@ -996,40 +1004,68 @@ class Cache {
     using namespace k::dsa_detail;
     namespace na = k::native_attend;
     namespace ng = k::native_gather;
-    constexpr int kStreamWin = kStreamWindowF16;
-    const int stream_batch =
-        (wave16::prefill_epilogue_100k &&
-         dsa_stream_select_bytes(kStreamMaxQueriesFast, k::kDsaTopK, kStreamWin) <= scratch_bytes)
-            ? kStreamMaxQueriesFast
-            : kStreamMaxQueries;
+    constexpr size_t kDsaFrontBytes =
+        (size_t(k::kGdpInput) * kWidth - size_t(kWidth) * 4096u) * sizeof(uint16_t);
+    constexpr int kStreamWin = k::native_select_stream::kFilteredWindowF16;
+    constexpr int kFp8MaxBatch = k::native_select_stream::kFilteredFp8MaxQueries;
     constexpr int kExtMaxQ = 1024;
     constexpr size_t kExtIdsBytes = size_t(kExtMaxQ) * k::kDsaTopK * sizeof(int);
     constexpr size_t kExtScoreFloats = (sizeof(a->retained) - kExtIdsBytes) / sizeof(float);
     static_assert(kExtIdsBytes % 32 == 0 && kExtScoreFloats >= size_t(kExtMaxQ) * 16384u);
     static_assert(na::CompactWorkspaceBytes(kExtMaxQ, 2) <= sizeof(a->partials));
     static_assert(k::native_select::kSelectContext == kPanelLimit);
-    static_assert(k::dsa_panel_scratch_panels(kNemoContext, kStreamMaxQueriesFast, kStreamWin) *
-                      sizeof(IndexPanelF16) <= sizeof(a->scores));
+    static_assert(k::native_select_stream::FilteredFp8ScratchBytes(kFp8MaxBatch, kStreamWin) <= kDsaFrontBytes);
+    static_assert(k::native_select_stream::FilteredFp8RetainedBytes(kFp8MaxBatch, k::kDsaTopK) <=
+                  sizeof(a->retained));
+    static_assert(size_t((kFp8MaxBatch + 3) / 4) * sizeof(IndexPanelF16) <= sizeof(a->scores));
 
-    // A pass straddling 32K still has a causal prefix eligible for the register selector.
-    // The two selectors pack keys in different buffers, with independent lifetimes.
+    const bool fp8_wide = final_rows::UseAttendNativeWide(
+        scratch != nullptr && scratch_bytes >= kDsaFrontBytes, context, kStreamWin);
     const int prefix = scratch && max_queries > 256 ? std::clamp(kPanelLimit - pos, 0, m) : m;
-    const bool start_wide = scratch && pos >= kPanelLimit;
+    const bool start_wide = fp8_wide ? (pos >= kStreamWin) : (scratch && pos >= kPanelLimit);
     const int first = std::max(0, kPanelStart - pos);
-    auto* retained_f16 = reinterpret_cast<IndexPanelF16*>(a->retained);
     auto* compact_ws = reinterpret_cast<na::CompactPartial*>(a->partials);
     auto* kv_rows = static_cast<const k::DsaKvRow*>(kv_);
-    bool packed_keys = false, packed_wide = false;
+    bool packed_keys = false;
 
     for (int r = 0; r < m;) {
-      if (start_wide || r >= prefix) {
+      if (fp8_wide && (start_wide || pos + r >= kStreamWin)) {
+        const int q_batch = std::min(k::native_select_stream::FilteredFp8BatchQueries(context), m - r);
+        k::DsaBatch sb{q_batch, context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
+        int* selected_ids = nullptr;
+        HIP_OK(k::native_select_stream::LaunchPanelSelectFilteredFp8(
+            a->queries + r, pages_, sb, count, reinterpret_cast<IndexPanelF16*>(a->scores),
+            scratch, scratch_bytes, a->retained, sizeof(a->retained), &selected_ids, nullptr, kStreamWin));
+        const int g_step = std::min(q_batch, std::min(kExtMaxQ, std::max(256, max_queries)));
+        for (int sub = 0; sub < q_batch; sub += g_step) {
+          const int sub_q = std::min(g_step, q_batch - sub);
+          k::DsaBatch gb{sub_q, context, pos + r + sub, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
+          if (panel_out) {
+            HIP_OK(ng::LaunchGatherPanel<Pow2Q>(q + size_t(r + sub) * 4096, kv_rows,
+                                                selected_ids + size_t(sub) * count, panel_out, r + sub,
+                                                gb, count, compact_ws, nullptr));
+          } else {
+            HIP_OK(na::LaunchGatherFp8Compact<Pow2Q>(q + size_t(r + sub) * 4096, kv_rows,
+                                                     selected_ids + size_t(sub) * count, out + size_t(r + sub) * 4096,
+                                                     gb, count, compact_ws, nullptr));
+          }
+        }
+        r += q_batch;
+        continue;
+      }
+      if (!fp8_wide && (start_wide || r >= prefix)) {
+        const int stream_batch =
+            (wave16::prefill_epilogue_100k &&
+             dsa_stream_select_bytes(kStreamMaxQueriesFast, k::kDsaTopK, kStreamWin) <= scratch_bytes)
+                ? kStreamMaxQueriesFast
+                : kStreamMaxQueries;
         const int q_batch = std::min(stream_batch, m - r);
         k::DsaBatch sb{q_batch, context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
         int* selected_ids = nullptr;
         HIP_OK(k::launch_dsa_panel_select_f16(a->queries + r, pages_, sb, count,
-                                              reinterpret_cast<IndexPanelF16*>(a->scores), !packed_wide,
-                                              scratch, scratch_bytes, &selected_ids, nullptr, kStreamWin, retained_f16));
-        packed_wide = true;
+                                              reinterpret_cast<IndexPanelF16*>(a->scores), true,
+                                              scratch, scratch_bytes, &selected_ids, nullptr, kStreamWin,
+                                              reinterpret_cast<IndexPanelF16*>(a->retained)));
         const int g_step = std::min(q_batch, std::min(kExtMaxQ, std::max(256, max_queries)));
         for (int sub = 0; sub < q_batch; sub += g_step) {
           const int sub_q = std::min(g_step, q_batch - sub);
@@ -1082,7 +1118,8 @@ class Cache {
         const bool window_panel = context > kPanelLimit;
         HIP_OK(k::launch_dsa_panel_scores_f16(a->queries + r, pages_, scores_buf, batch,
                                               reinterpret_cast<IndexPanelF16*>(scratch), !packed_keys, nullptr,
-                                              window_panel ? kStreamWin : 0, window_panel ? retained_f16 : nullptr));
+                                              window_panel ? kStreamWin : 0,
+                                              window_panel ? reinterpret_cast<IndexPanelF16*>(a->retained) : nullptr));
         packed_keys = true;
         HIP_OK(k::launch_dsa_select(scores_buf, ids_buf, batch, count, nullptr));
       } else {

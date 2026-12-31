@@ -438,7 +438,7 @@ impl NativeTokenizer {
             |tok| matches!(tok.get_model(), ModelWrapper::BPE(bpe) if bpe.dropout.unwrap_or_default() == 0.0),
         );
         // A content encoder splits the rendered text at the control tokens and encodes each piece on its own.
-        let split = matches!(&self.kind, Kind::Hf { content: Some(_), .. });
+        let split = matches!(&self.kind, Kind::Hf { content: Some(_), .. } | Kind::NemoChonk { .. });
         self.pieces = (deterministic && (self.qwen4 || self.deepseekv41 || split)).then(PieceCache::default);
     }
 
@@ -571,7 +571,7 @@ impl NativeTokenizer {
         messages: Option<&[Value]>,
     ) -> Res<(String, Restore)> {
         if let Kind::NemoChonk { replies, .. } = &self.kind {
-            let segments = Self::nemochonk_segments(replies, request, messages)?;
+            let segments = Self::nemochonk_segments(replies, request, add_generation_prompt, messages)?;
             return Ok((nemochonk::render(&segments), BTreeMap::new()));
         }
         if self.qwen4 {
@@ -641,8 +641,9 @@ impl NativeTokenizer {
         messages: Option<&[Value]>,
     ) -> Res<Vec<i64>> {
         if let Kind::NemoChonk { tokenizer, replies } = &self.kind {
-            let segments = Self::nemochonk_segments(replies, request, messages)?;
-            return tokenizer.encode_chat(&segments).map(to_i64).map_err(|e| map_chat_err(e, request));
+            let segments = Self::nemochonk_segments(replies, request, add_generation_prompt, messages)?;
+            return PieceCache::encode_nemochonk(self.chat_cache(request), tokenizer, &segments, has_surrogate)
+                .map_err(|e| map_chat_err(e, request));
         }
         if self.qwen4 {
             let segs = self.qwen4_segments(request, add_generation_prompt, messages)?;
@@ -729,7 +730,7 @@ impl NativeTokenizer {
         };
         let raw = match &self.kind {
             Kind::NemoChonk { tokenizer, replies } => {
-                let segs = Self::nemochonk_segments(replies, req, Some(probe_msgs)).ok()?;
+                let segs = Self::nemochonk_segments(replies, req, false, Some(probe_msgs)).ok()?;
                 let mut found: Option<(usize, usize)> = None;
                 for (i, s) in segs.iter().enumerate() {
                     if let nemochonk::Segment::Text(t) = s {
@@ -1073,12 +1074,6 @@ impl HeadTokenizer for NativeTokenizer {
     }
 }
 
-/// The v15 history has the end marker directly after the reasoning and the answer directly after the marker.
-/// The encoder gives ordinary IDs only, so the sentence cannot hold a control.
-fn nemochonk_close_ids(encode: impl Fn(&str) -> crucible_chat::Result<Vec<u32>>) -> crucible_chat::Result<Vec<i64>> {
-    crucible_chat::thinking::close_ids(encode, "[/THINK]", Some(nemochonk::END_THINK), "", "").map(to_i64)
-}
-
 impl Tokenizer for NativeTokenizer {
     fn has(&self, name: &str) -> bool {
         if self.flag("nemochonk") {
@@ -1250,7 +1245,7 @@ impl Tokenizer for NativeTokenizer {
                 .ok_or_else(|| Fail::unexpected("ValueError", "The tokenizer has no </think> token."));
         }
         let res = self.think_close.get_or_init(|| match &self.kind {
-            Kind::NemoChonk { tokenizer, .. } => nemochonk_close_ids(|s| tokenizer.encode(s)).map_err(|e| e.to_string()),
+            Kind::NemoChonk { tokenizer, .. } => replies::nemochonk_close_ids(|s| tokenizer.encode(s)).map_err(|e| e.to_string()),
             Kind::Qwen4 { segment, .. } => crucible_chat::thinking::close_ids(
                 |s| segment.tokenize_segment(s, false),
                 THINK_END_TAG,
@@ -1295,7 +1290,7 @@ impl Tokenizer for NativeTokenizer {
     fn closed_think_ids(&self, reasoning: &str, ids: &[i64]) -> Res<Option<Vec<i64>>> {
         let trimmed = crucible_chat::pystr::strip(reasoning);
         match &self.kind {
-            Kind::NemoChonk { .. } => Ok(None),
+            Kind::NemoChonk { .. } => self.nemochonk_closed_think_ids(reasoning, ids),
             Kind::Qwen4 { segment, .. } => {
                 let mut out = segment
                     .tokenize_segment(trimmed, false)
@@ -1593,10 +1588,10 @@ impl Tokenizer for NativeTokenizer {
         self.encode_chat_ids(request, false, None)
     }
 
-    fn remember_output(&self, ids: &[i64], message: &Value) -> Res<()> {
+    fn remember_output(&self, ids: &[i64], message: &Value, thinking_off_prefill: bool) -> Res<()> {
         let Some(map) = message.as_dict() else { return Ok(()) };
         let u32_ids = to_u32(ids);
-        self.remember_marks(&u32_ids, message);
+        self.remember_marks(&u32_ids, message, thinking_off_prefill);
         let Kind::Hf { tokenizer, content: Some(c), .. } = &self.kind else {
             return Ok(());
         };
@@ -1681,7 +1676,7 @@ mod tests {
 
     #[test]
     fn the_nemochonk_close_is_the_sentence_and_one_control_id() {
-        let ids = nemochonk_close_ids(|s| Ok(s.bytes().map(|b| nemochonk::SPECIALS + u32::from(b)).collect())).unwrap();
+        let ids = replies::nemochonk_close_ids(|s| Ok(s.bytes().map(|b| nemochonk::SPECIALS + u32::from(b)).collect())).unwrap();
         let (end, text) = ids.split_last().unwrap();
         assert_eq!(*end, i64::from(nemochonk::END_THINK));
         let text: String = text.iter().map(|id| char::from((id - i64::from(nemochonk::SPECIALS)) as u8)).collect();
@@ -2058,7 +2053,7 @@ mod tests {
         ids.push(248046);
         let content_str = "ok <|im_start|>";
         let msg = Value::Dict(crate::dict! {"role" => "assistant", "content" => content_str});
-        tok.remember_output(&ids, &msg).unwrap();
+        tok.remember_output(&ids, &msg, false).unwrap();
         // When the same assistant message comes back in history, ContentEncoder::escape must NOT escape <|im_start|>,
         // whereas an unremembered message containing <|im_start|> IS escaped to a sentinel.
         let unremembered = Value::Dict(crate::dict! {"role" => "assistant", "content" => "no <|im_start|>"});

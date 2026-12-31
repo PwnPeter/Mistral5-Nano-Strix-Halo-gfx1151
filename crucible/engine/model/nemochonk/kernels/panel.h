@@ -4,6 +4,14 @@
 
 namespace crucible::nemochonk::kernels {
 namespace linear {
+// WmmaFromZero adapted from strigid-ai/strigid and gufo-org/gufo (MIT,
+// copyright 2026 Strigid contributors and gufo contributors, see NOTICE).
+__device__ __forceinline__ Float8 WmmaBf16FromZero(Short16 a,Short16 b) {
+  Float8 d;
+  asm("v_wmma_f32_16x16x16_bf16 %0, %1, %2, 0" : "=&v"(d) : "v"(a), "v"(b));
+  return d;
+}
+
 // A stage has four planes of eight adjacent BF16 values. Each WMMA
 // half-wave reads consecutive vectors in each plane, independent of K.
 struct PanelStage {
@@ -134,8 +142,7 @@ __device__ __forceinline__ void PanelBody(PanelStage* stages,Weight weight, cons
   Float8 acc[groups][2]={};
   // One barrier per K block. Each wave reads only the previous stage
   // while other waves can start filling the alternate stage.
-#pragma unroll 2
-  for (int j=0;j<k;j+=32) {
+  auto step=[&](int j,bool initial) {
     auto& stage=stages[(j/32)&1];
     weight.Store(stage,t,size_t(col)*k+j);
 #pragma unroll
@@ -157,11 +164,21 @@ __device__ __forceinline__ void PanelBody(PanelStage* stages,Weight weight, cons
 #pragma unroll
       for (int i=0;i<groups;++i) {
         const Short16 a=Join(stage.a,r0+16*i+(lane&15),p);
+        if (initial && !p) {
+          acc[i][0]=WmmaBf16FromZero(a,b0);
+          acc[i][1]=WmmaBf16FromZero(a,b1);
+          continue;
+        }
         acc[i][0]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b0,acc[i][0]);
         acc[i][1]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b1,acc[i][1]);
       }
     }
-  }
+  };
+  // Peel only dense BF16 so the steady-state loop has no first-tile branch.
+  constexpr bool bf16=std::is_same_v<Weight,PanelDense<DenseBf>>;
+  if (bf16 && k>0) step(0,true);
+#pragma unroll 2
+  for (int j=bf16 ? 32 : 0;j<k;j+=32) step(j,false);
 #pragma unroll
   for (int i=0;i<groups*8;++i) {
     const int r=r0+2*i+(lane>>4);

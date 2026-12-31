@@ -1255,7 +1255,7 @@ pub fn memory_holders_now(exclude: &[i64], proc_root: &std::path::Path, uid: u32
                     }
                 }
             }
-            let gtt: i64 = clients.iter().map(|(_, v)| v).sum();
+            let gtt: i64 = clients.iter().fold(0i64, |acc, (_, v)| acc.saturating_add(*v));
             if rss != 0 || gtt != 0 {
                 let pid: i64 = name.parse().unwrap_or(0);
                 found.push((pid, process_name(&path), rss, gtt));

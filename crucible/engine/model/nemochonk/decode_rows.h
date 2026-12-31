@@ -40,18 +40,44 @@ __global__ void __launch_bounds__(512) PackIndexedRoute(
 // causal limit. Mask siblings before selection, as in Cache::Attend.
 struct IndexPairs : k::DsaBatch {
   static constexpr int kMaxWidth = kLookupRows;
-  static_assert(kMaxWidth<=8);
-  uint8_t runs[(kLookupRows+1)/2];
+  static_assert(kMaxWidth<=8 && kFusedRows<=32);
+  static constexpr int step=wave12::multi_index ? kMaxWidth : 2;
+  uint8_t runs[(kFusedRows+step-1)/step];
   TreeFork fork{};
   int Group(int rows) {
-    if constexpr (wave12::multi_index) {
-      runs[0]=uint8_t((rows-1)<<5);
-      return 1;
+    int groups=0;
+    for (int r=0;r<rows;r+=step) {
+      const int width=std::min(step,rows-r);
+      runs[groups++]=uint8_t(r | ((width-1)<<(wave12::multi_index ? 5 : 7)));
     }
-    for (int r=0;r<rows;r+=2) runs[r/2]=uint8_t(r | (r+1<rows ? 128 : 0));
-    return (rows+1)/2;
+    return groups;
   }
 };
+
+// Wide DFlash keeps two eight-row runs in one grid and masks the full
+// tree separately. Only the narrow fork can be masked inside the scorer.
+inline bool ScoreIndexed(AttentionScratch* a,const k::DsaIndexPage* pages,k::DsaBatch batch,TreeFork fork) {
+  using namespace k::dsa_detail;
+  const int rows=batch.queries,context=batch.context;
+  bool masked_inline = false;
+  if (wave8::decode && rows>=2 && context>=kMwgMinContext) {
+    IndexPairs plan{batch,{},fork};
+    const int groups=plan.Group(rows);
+    if constexpr (wave16::fast_index_100k) {
+      index_scores_f16<6,IndexPairs><<<dim3((context+63)/64,groups),128>>>(a->queries,pages,a->scores,plan);
+      masked_inline = wave12::multi_index;
+    } else {
+      index_scores<6,IndexPairs><<<dim3((context+63)/64,groups),128>>>(a->queries,pages,a->scores,plan);
+    }
+    HIP_OK(hipGetLastError());
+  } else if constexpr (wave16::fast_index_100k) {
+    HIP_OK((k::launch_dsa_index_scores_f16<6,false>(a->queries,pages,a->scores,batch,nullptr)));
+  } else {
+    HIP_OK((k::launch_dsa_index_scores<6,false>(a->queries,pages,a->scores,batch,nullptr)));
+  }
+  return masked_inline;
+}
+
 inline void AttendIndexed(AttentionScratch* a,CacheRow cache,const float* q,float* out,int rows,TreeFork fork,
                           AttentionQueue queue={}) {
   using namespace k::dsa_detail;
@@ -60,22 +86,7 @@ inline void AttendIndexed(AttentionScratch* a,CacheRow cache,const float* q,floa
   Require(rows>0 && rows<=kLookupRows && context>count && context<=kNemoContext,"invalid indexed C1 pass");
   static_assert(kLookupRows*kNemoContext<=AttentionScratch::kScoreCount);
   const k::DsaBatch batch{rows,context,cache.pos,cache.page_ids,cache.kv_segs,cache.idx_segs};
-  bool masked_inline = false;
-  if (wave8::decode && rows>=2 && context>=kMwgMinContext) {
-    IndexPairs plan{batch,{},fork};
-    const int groups=plan.Group(rows);
-    if constexpr (wave16::fast_index_100k) {
-      index_scores_f16<6,IndexPairs><<<dim3((context+63)/64,groups),128>>>(a->queries,cache.pages,a->scores,plan);
-      masked_inline = wave12::multi_index;
-    } else {
-      index_scores<6,IndexPairs><<<dim3((context+63)/64,groups),128>>>(a->queries,cache.pages,a->scores,plan);
-    }
-    HIP_OK(hipGetLastError());
-  } else if constexpr (wave16::fast_index_100k) {
-    HIP_OK((k::launch_dsa_index_scores_f16<6,false>(a->queries,cache.pages,a->scores,batch,nullptr)));
-  } else {
-    HIP_OK((k::launch_dsa_index_scores<6,false>(a->queries,cache.pages,a->scores,batch,nullptr)));
-  }
+  const bool masked_inline=ScoreIndexed(a,cache.pages,batch,fork);
   if (fork.Branched() && !masked_inline) {
     MaskSiblings<<<rows,32>>>(a->scores,context,cache.pos,fork);
     HIP_OK(hipGetLastError());

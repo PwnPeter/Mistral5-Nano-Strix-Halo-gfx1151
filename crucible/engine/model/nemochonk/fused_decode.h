@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "expert_queue.h"
 
 namespace crucible::nemochonk::gpu {
-constexpr int kFusedRows=16;
 
 // A 32-lane slice of the wide reader is one MX group. Round to BF16
 // before computing its peak, exactly as InputKernel does. Attention also
@@ -262,11 +262,11 @@ __device__ __forceinline__ void ExpertGroups(ExpertGrid e,int slots,int groups) 
 }
 
 // Read the weights of a popular expert once for all its rows. The larger register count needs its own grid.
-template<int Rows> inline void WideExperts(ExpertGrid e,int rows) {
+template<int Rows> inline void WideExperts(ExpertGrid e,int rows,hipStream_t stream=nullptr) {
   if constexpr (Rows>4) {
     const int slots=rows*kTop;
     k::linear::GroupedDecodeKernel<kLatent,kInner,false,(Rows<=8 ? 8 : 16),2,true>
-        <<<dim3(kInner/(k::linear::kWaves*2),(slots+31)/32),k::linear::kNemoThreads>>>(
+        <<<dim3(kInner/(k::linear::kWaves*2),(slots+31)/32),k::linear::kNemoThreads,0,stream>>>(
             e.table,e.scratch->tiles,e.scratch->perm,e.x,e.y,true,slots);
     HIP_OK(hipGetLastError());
   }

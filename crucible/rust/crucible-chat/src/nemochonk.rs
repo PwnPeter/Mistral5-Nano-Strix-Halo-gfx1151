@@ -4,7 +4,7 @@ mod output;
 mod prompt;
 
 pub use output::{dropped_controls, Delta, Parser};
-pub use prompt::{prompt, prompt_with_replies, render, Segment};
+pub use prompt::{append_empty_think, prompt, prompt_with_replies, render, Segment};
 
 use crate::tiktoken::Tiktoken;
 use crate::{Error, Result};
@@ -25,6 +25,10 @@ pub const IMAGE_END: u32 = 13;
 pub const ARGS: u32 = 32;
 pub const THINK: u32 = 34;
 pub const END_THINK: u32 = 35;
+
+pub fn is_control(id: u32) -> bool {
+    control(id).is_some()
+}
 
 pub(crate) fn control(id: u32) -> Option<&'static str> {
     Some(match id {

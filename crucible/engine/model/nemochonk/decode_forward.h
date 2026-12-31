@@ -43,7 +43,16 @@ inline void Network::FinishDense(const DenseWeights& w,int m,size_t layer) {
   gpu::ProjectWide<false>(a_->mid,{w.w2.q8,a_->update},nullptr,{},m,finish);
 }
 
-// Routed W1 needs the router. The output projection of the mixer waits for the same kernel, so they share a grid.
+// A null argument leaves only the mixer on the main stream. The wait in Run
+// precedes the next wide read, route dump, and every reuse of the route buffers.
+template<class Main> inline void Network::QueueExperts(const ExpertWeights* next,int m,Main main) {
+  if (!next || !expert_queue_.Enabled() || DynamicRouted(m)) return main(next);
+  expert_queue_.Run([&](hipStream_t side) {
+    gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m),a_->down,m,side);
+    gpu::ProjectNativeW1({next->table,a_->indices,a_->down,expert_queue_.Mid(m,a_->v),&a_->gpu},m,side);
+  },[&] { main(nullptr); });
+}
+
 template<int K> inline void Network::NativeUpdate(const gpu::nd::Strands& wo,int m,const ExpertWeights* next,bool grouped) {
   if (!next) return gpu::ProjectNativeUpdate<K>(nullptr,wo,m);
   if (DynamicRouted(m)) {
@@ -88,59 +97,62 @@ inline void Network::NativeDecodeAttention(const AttentionWeights& w,int m,int p
       {w.ik.lossless.strands,raw,a_->ik,128,true}, {next.gate.lossless.strands,shortcut,a_->routing,kExperts,false},
       {next.down.lossless.strands,shortcut,a_->down,kLatent,false}, {w.iw.lossless.strands,raw,a_->iw,4,true}};
   HIP_OK(gpu::nd::ProjectInputs(std::span(jobs).first(all ? 6 : 7),m));
-  const bool routed=DynamicRouted(m);
-  const auto plan=routed ? MakeFusedPlan(m,&next) : gpu::FusedRoutePlan{};
-  const vector_ops::Router router{a_->indices,a_->weights,a_->routing,routed ? next.bias : UniformBiasPtr(next,m)};
-  const gpu::AttentionQueue queue=wave11::attention_queue && !routed && m>1
-      ? gpu::AttentionQueue{a_->indices,a_->gpu.tiles,a_->gpu.perm,a_->gpu.ordinal,m*kTop} : gpu::AttentionQueue{};
-  if (all) {
-    const gpu::CacheRows cache{slot_->kv[layer].Row(pos),pass_ ? DevicePass()->attention[layer].rows : nullptr};
-    auto attend=[&](auto route) {
-      gpu::DecodeAttention<false,decltype(route)>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
-          {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,route,fork_,queue);
-    };
-    if (routed) attend(gpu::DynamicRouting{plan,router,RoutedScratch().slot_row,a_->down});
-    else attend(gpu::Routing{router,a_->down});
-    return NativeUpdate<4096>({w.out.strands,a_->heads,a_->update,kWidth,true},m,&next,bool(queue));
-  }
-  const bool single=wave10::indexed && !pass_ && !tree && !prefill_ && !dflash_wide_verify_ && m<=kLookupRows;
-  const bool combined=wave7::dispatch && wave8::dispatch && (pass_ || single) && context>kernels::kDsaTopK;
-  if constexpr (wave7::dispatch) {
-    gpu::IndexNormPack<<<2*m,vector_ops::kNormThreads>>>(
-        {a_->ik,a_->ik,w.k_norm,w.k_bias,128,!w.k_bias},
-        {nullptr,a_->x,w.q_norm,w.q_bias,kWidth,!w.q_bias},mx,m);
-    HIP_OK(hipGetLastError());
-    if (!combined) NativeRoute(next,m);
-  } else {
-    Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
-    NativeRoute(next,m);
-    Norm(a_->temp,a_->x,w.q_norm,m,kWidth,w.q_bias);
-    kernels::g64::PackPrepared<false><<<m*kWidth/256,256>>>(a_->temp,mx);
-    HIP_OK(hipGetLastError());
-  }
-  const gpu::nd::Strands query{w.iq.strands,mx,a_->iq,512,true};
-  HIP_OK(gpu::nd::ProjectPacked(query,m));
-  if (combined) {
-    const gpu::CacheRows cache{slot_->kv[layer].Row(pos),pass_ ? DevicePass()->attention[layer].rows : nullptr};
-    auto* a=&a_->gpu.attention;
-    auto pack=[&](auto route) {
-      gpu::PackIndexedRoute<decltype(route)><<<2*m,kExperts>>>(
-          cache,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a->queries,m,route);
+  QueueExperts(&next,m,[&](const ExpertWeights* sync) {
+    const bool routed=sync && DynamicRouted(m);
+    const auto plan=routed ? MakeFusedPlan(m,&next) : gpu::FusedRoutePlan{};
+    const vector_ops::Router router{a_->indices,a_->weights,a_->routing,routed ? next.bias : UniformBiasPtr(next,m)};
+    const gpu::Routing uniform=sync ? gpu::Routing{router,a_->down} : gpu::Routing{};
+    const gpu::AttentionQueue queue=wave11::attention_queue && sync && !routed && m>1
+        ? gpu::AttentionQueue{a_->indices,a_->gpu.tiles,a_->gpu.perm,a_->gpu.ordinal,m*kTop} : gpu::AttentionQueue{};
+    if (all) {
+      const gpu::CacheRows cache{slot_->kv[layer].Row(pos),pass_ ? DevicePass()->attention[layer].rows : nullptr};
+      auto attend=[&](auto route) {
+        gpu::DecodeAttention<false,decltype(route)>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
+            {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,route,fork_,queue);
+      };
+      if (routed) attend(gpu::DynamicRouting{plan,router,RoutedScratch().slot_row,a_->down});
+      else attend(uniform);
+      return NativeUpdate<4096>({w.out.strands,a_->heads,a_->update,kWidth,true},m,sync,bool(queue));
+    }
+    const bool single=wave10::indexed && !pass_ && !tree && !prefill_ && !dflash_wide_verify_ && m<=kLookupRows;
+    const bool combined=wave7::dispatch && wave8::dispatch && (pass_ || single) && context>kernels::kDsaTopK;
+    if constexpr (wave7::dispatch) {
+      gpu::IndexNormPack<<<2*m,vector_ops::kNormThreads>>>(
+          {a_->ik,a_->ik,w.k_norm,w.k_bias,128,!w.k_bias},
+          {nullptr,a_->x,w.q_norm,w.q_bias,kWidth,!w.q_bias},mx,m);
       HIP_OK(hipGetLastError());
-    };
-    if (routed) pack(gpu::DynamicRouting{plan,router,RoutedScratch().slot_row,a_->down});
-    else pack(gpu::Routing{router,a_->down});
-    if (pass_) gpu::AttendBatch<gpu::PrepareMx>(pass_->attention[layer],a,a_->q,a_->k,a_->v,a_->iq,a_->ik,
-                                               a_->iw,a_->heads,false,cache.batch,queue);
-    else gpu::AttendIndexed(a,cache.first,a_->q,a_->heads,m,fork_,queue);
-    return NativeUpdate<4096>({w.out.strands,a_->heads,a_->update,kWidth,true},m,&next,bool(queue));
-  }
-  if (pass_) gpu::AttendBatch(pass_->attention[layer],&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,
-                              a_->iw,a_->heads,false,DevicePass()->attention[layer].rows);
-  else if (tree) AttendWideTree16(layer,pos,m);
-  else slot_->kv[layer].Attend(&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a_->heads,
-                               pos,m,false,exact_,prefill_,Tiles(),fork_);
-  NativeUpdate<4096>({w.out.strands,Prepare(a_->heads,m*4096),a_->update,kWidth,true},m,&next);
+      if (sync && !combined) NativeRoute(next,m);
+    } else {
+      Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
+      if (sync) NativeRoute(next,m);
+      Norm(a_->temp,a_->x,w.q_norm,m,kWidth,w.q_bias);
+      kernels::g64::PackPrepared<false><<<m*kWidth/256,256>>>(a_->temp,mx);
+      HIP_OK(hipGetLastError());
+    }
+    const gpu::nd::Strands query{w.iq.strands,mx,a_->iq,512,true};
+    HIP_OK(gpu::nd::ProjectPacked(query,m));
+    if (combined) {
+      const gpu::CacheRows cache{slot_->kv[layer].Row(pos),pass_ ? DevicePass()->attention[layer].rows : nullptr};
+      auto* a=&a_->gpu.attention;
+      auto pack=[&](auto route) {
+        gpu::PackIndexedRoute<decltype(route)><<<route.down ? 2*m : m,kExperts>>>(
+            cache,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a->queries,m,route);
+        HIP_OK(hipGetLastError());
+      };
+      if (routed) pack(gpu::DynamicRouting{plan,router,RoutedScratch().slot_row,a_->down});
+      else pack(uniform);
+      if (pass_) gpu::AttendBatch<gpu::PrepareMx>(pass_->attention[layer],a,a_->q,a_->k,a_->v,a_->iq,a_->ik,
+                                                 a_->iw,a_->heads,false,cache.batch,queue);
+      else gpu::AttendIndexed(a,cache.first,a_->q,a_->heads,m,fork_,queue);
+      return NativeUpdate<4096>({w.out.strands,a_->heads,a_->update,kWidth,true},m,sync,bool(queue));
+    }
+    if (pass_) gpu::AttendBatch(pass_->attention[layer],&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,
+                                a_->iw,a_->heads,false,DevicePass()->attention[layer].rows);
+    else if (tree) AttendWideTree16(layer,pos,m);
+    else slot_->kv[layer].Attend(&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a_->heads,
+                                 pos,m,false,exact_,prefill_,Tiles(),fork_);
+    NativeUpdate<4096>({w.out.strands,Prepare(a_->heads,m*4096),a_->update,kWidth,true},m,sync);
+  });
 }
 
 // The residual write of an MoE layer, together with the reads of the GDP layer after it.
@@ -169,7 +181,8 @@ inline void Network::NativeDecodeMixture(const ExpertWeights& w,int m,gpu::WideF
     HIP_OK(gpu::nd::ProjectPacked(w1,m));
     HIP_OK(kernels::routed::LaunchMixNorm(plan,a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,shared,mid));
   } else {
-    gpu::ProjectNativeShared({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out,&a_->gpu},w1,m);
+    const auto* routed=expert_queue_.Enabled() ? expert_queue_.Mid(m,a_->v) : a_->expert_mid;
+    gpu::ProjectNativeShared({w.table,a_->indices,routed,a_->gpu.expert_out,&a_->gpu},w1,m);
     gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared,mid);
   }
   HIP_OK(gpu::nd::ProjectOutputs({w.shared.w2.strands,mid,a_->update,kWidth,true},
@@ -180,10 +193,7 @@ inline void Network::NativeDecodeMixture(const ExpertWeights& w,int m,gpu::WideF
   HIP_OK(hipGetLastError());
 }
 
-// A shortcut reads the same streams as GDP (or DSA), before the
-// attention update. Schedule its two projections, routing and W1 in the
-// three grids that produce the attention update. Only independent blocks
-// share a dispatch. The next wide read remains a kernel boundary.
+// Both shortcut projections are ready before the recurrent scan starts.
 inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const ExpertWeights* next) {
   // Unlike the prompt layout, decay/beta and routing are live together.
   static_assert(std::size_t(gpu::kFusedRows)*kernels::kGdpLogits<=kExactChunk*72);
@@ -197,13 +207,17 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   // A zero-width main range leaves only logits and the optional shortcut in the stock grid.
   static_assert(trunk::kGdpStride==kernels::kGdpInput);
   auto project=[&] { gpu::ProjectInput<4,8>(grid,m); };
-  const gpu::nd::Strands native_out{w.out.lossless.strands,a_->heads,a_->update,kWidth,true};
   if (native_) NativeGdpInputs(w,m,next);
   else if (w.sidecar.q && m==1) {
     w.sidecar.Launch<1>(a_->x,a_->expert_mid,nullptr,gpu::GdpExtras{grid});
   } else if (w.sidecar.q) {
     sidecar_.Run([&](hipStream_t stream) { w.sidecar.ProjectInto(a_->x,a_->expert_mid,m,true,stream); },project);
   } else project();
+  QueueExperts(next,m,[&](const ExpertWeights* sync) { GdpUpdate(w,m,layer,sync); });
+}
+
+inline void Network::GdpUpdate(const RecurrentWeights& w,int m,int layer,const ExpertWeights* next) {
+  const gpu::nd::Strands native_out{w.out.lossless.strands,a_->heads,a_->update,kWidth,true};
   kernels::GdpRows io{a_->expert_mid,a_->beta,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,
                       kernels::kGdpOutput,true};
   const kernels::GdpState live_base{reinterpret_cast<float*>(slot_->live.Data()),nullptr};

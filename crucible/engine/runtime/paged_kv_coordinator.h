@@ -348,14 +348,22 @@ class PagedKvCoordinator : public KvSegmentController<SlotMappedStorage<Policy>,
     const PrefixPlan plan = pool_.PlanPrefix(tenant, prompt_ids, images, matched);
     if (!FitsPool(plan, error)) return false;
     this->NotePoolBytes();
+    // Pre-allocate map nodes before admitting in pool_ so admit_order_ and written_tokens_ cannot
+    // throw std::bad_alloc after pool_.OpenSequence succeeds; arm OpenRollback immediately on admit.
+    auto admit_node = PrepareNode(admit_order_, seq_id, 0);
+    auto written_node = PrepareNode(written_tokens_, seq_id, 0);
     ExpandIfLow(plan.new_pages_needed, plan.cold_matched_pages);
+    OpenRollback rollback{nullptr, slot, seq_id};
     const auto open = [&] {
       if (admission_.QueueSize() > 0 && pool_.ActiveSequenceCount() > 0) return false;  // strict FIFO
       if (RoomForPlan(plan) < plan.new_pages_needed) return false;
       if (!pool_.OpenSequence(seq_id, tenant, prompt_ids, images, this->CheapClock(), last_admit_order_ + 1, nullptr,
                               matched, /*canonicalize_unmatched=*/false)) return false;
-      admit_order_[seq_id] = ++last_admit_order_;
+      rollback.owner = this;
       checkpoints_.ReclaimEvicted(pool_);
+      const uint64_t next_order = last_admit_order_ + 1;
+      InsertPrepared(admit_order_, admit_node, seq_id, next_order);
+      last_admit_order_ = next_order;
       return true;
     };
     bool opened = open();
@@ -366,16 +374,38 @@ class PagedKvCoordinator : public KvSegmentController<SlotMappedStorage<Policy>,
     }
     if (!opened) return RefuseBusy(req_id, error);
 
-    OpenRollback rollback{this, slot, seq_id};
     storage_.Attach(slot, seq_id, PageSpan(seq_id));
     if (matched > 0 && !restore_checkpoint()) matched = 0;
     TouchHighUsageIfNeeded();
-    written_tokens_[seq_id] = matched;
+    InsertPrepared(written_tokens_, written_node, seq_id, matched);
     rollback.owner = nullptr;
     return true;
   }
 
  private:
+  template <class Map>
+  static typename Map::node_type PrepareNode(Map& map, const typename Map::key_type& key,
+                                             const typename Map::mapped_type& value) {
+    map.reserve(map.size() + 1);
+    Map staging;
+    staging.emplace(key, value);
+    return staging.extract(key);
+  }
+  template <class Map>
+  static void InsertPrepared(Map& map, typename Map::node_type& node, const typename Map::key_type& key,
+                             const typename Map::mapped_type& value) {
+    if (const auto it = map.find(key); it != map.end()) {
+      it->second = value;
+      return;
+    }
+    if (node) {
+      node.mapped() = value;
+      map.insert(std::move(node));
+      return;
+    }
+    map.insert_or_assign(key, value);
+  }
+
   struct OpenRollback {
     PagedKvCoordinator* owner;
     int slot;

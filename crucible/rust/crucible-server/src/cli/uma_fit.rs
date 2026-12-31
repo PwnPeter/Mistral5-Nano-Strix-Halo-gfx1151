@@ -175,7 +175,7 @@ pub(super) struct SlotStorage {
 
 impl SlotStorage {
     fn qsa_layer_bytes(self, rows: i64) -> u64 {
-        qsa_layer_bytes_with(rows as u64, self.compact, self.kv_layout, self.pool_bf16)
+        qsa_layer_bytes_with(u64::try_from(rows).unwrap_or(0), self.compact, self.kv_layout, self.pool_bf16)
     }
 
     fn moe_slot_bytes(self, qwen4: bool) -> u64 {
@@ -701,6 +701,20 @@ impl FamilyConfigs {
     }
 }
 
+fn is_plain_shard_name(name: &str) -> bool {
+    if name.is_empty()
+        || !name.ends_with(".safetensors")
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
 /// What the weight index and the shard files say about a checkpoint.
 #[derive(Default)]
 struct WeightScan {
@@ -765,7 +779,14 @@ impl WeightScan {
             if k.starts_with("mtp.") {
                 self.has_mtp = true;
             }
-            let Some(name) = v.as_str().filter(|name| !name.contains("..") && !name.contains('/')) else { continue };
+            let Some(name) = v.as_str() else {
+                return Err(format!("model.safetensors.index.json weight_map entry for {k:?} is not a string"));
+            };
+            if !is_plain_shard_name(name) {
+                return Err(format!(
+                    "model.safetensors.index.json weight_map shard {name:?} for {k:?} is not a plain .safetensors filename"
+                ));
+            }
             if is_deepseekv41 && memory_fit::is_engram_sidecar(name) {
                 if let Some(cfg) = &configs.deepseekv41 {
                     projections = projections.saturating_add(memory_fit::engram_projection_bytes(k, cfg));
@@ -830,8 +851,19 @@ impl WeightScan {
             }
         }
         // Keep the file-size fallback for other families and incomplete or unreadable headers.
-        if let Some(bytes) = device_bytes.or_else(|| fs::metadata(path).ok().map(|m| m.len())) {
+        if let Some(bytes) = device_bytes {
             self.weights_bytes = self.weights_bytes.saturating_add(bytes);
+        } else {
+            match fs::metadata(path) {
+                Ok(meta) if meta.is_file() => self.weights_bytes = self.weights_bytes.saturating_add(meta.len()),
+                Ok(_) => {
+                    return Err(format!("checkpoint shard {} is not a regular file", path.display()));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!("failed to stat checkpoint shard {}: {err}", path.display()));
+                }
+            }
         }
         Ok(())
     }
@@ -874,7 +906,9 @@ impl WeightScan {
 
     fn add_file(&mut self, path: &Path) {
         if let Ok(meta) = fs::metadata(path) {
-            self.weights_bytes = self.weights_bytes.saturating_add(meta.len());
+            if meta.is_file() {
+                self.weights_bytes = self.weights_bytes.saturating_add(meta.len());
+            }
         }
     }
 

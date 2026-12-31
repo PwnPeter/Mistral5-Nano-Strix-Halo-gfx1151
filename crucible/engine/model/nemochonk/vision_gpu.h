@@ -190,13 +190,15 @@ __global__ void __launch_bounds__(128) PixtralWmmaKernel(const uint16_t* __restr
 #pragma unroll
   for (int i = 0; i < 8; ++i) { m[i] = -INFINITY; l[i] = 0.f; }
   for (int k0 = 0; k0 < n; k0 += 32) {
-    F8 s[2] = {};
+    F8 s[2];
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
       const int key = k0 + 16 * t + (lane & 15);
+      const auto* row = kh + size_t(key) * 128;
+      s[t] = kernels::linear::WmmaBf16FromZero(qf[0], load16(row));
 #pragma unroll
-      for (int d = 0; d < 8; ++d)
-        s[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[d], load16(kh + (size_t)key * 128 + d * 16), s[t]);
+      for (int d = 1; d < 8; ++d)
+        s[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[d], load16(row + d * 16), s[t]);
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {

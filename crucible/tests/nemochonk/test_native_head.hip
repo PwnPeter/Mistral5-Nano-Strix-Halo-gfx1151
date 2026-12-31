@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// The output head over the checkpoint weights. The Q4 screen may only choose which rows to score: each score that it
-// returns has the bits of the full readout, and no row that can win is missing.
+// The output head over the checkpoint weights. The Q4 and the RaBitQ screen may only choose which rows to score: each score
+// that they return has the bits of the full readout, and no row that can win is missing.
 #define NEMOCHONK_SCREEN_VOCAB 8192  // A short vocabulary keeps the test fast. The kernels do not depend on its size.
 #include "kernel_fixture.h"
 #include "../../engine/model/nemochonk/weights.h"
@@ -81,6 +81,79 @@ std::vector<float> Hidden(const std::vector<uint16_t>& w, const screen::Table& t
 }
 }  // namespace
 
+// Project, the default screen, against the full readout.
+static void TestRabitq(const std::vector<uint16_t>& w, const nn::LosslessMatrix& head, screen::Table* table,
+                       const std::vector<float>& h, const std::vector<float>& readout) {
+  const int limit = kVocab / 20;
+  Buffer<float> sparse(size_t(kRows) * kVocab), prior(sparse.n), full(sparse.n);
+  Buffer<uint32_t> work(size_t(kRows) * kWidth / 2);
+  const auto check = [&](const std::vector<float>& input, int rows, double margin, const std::vector<float>& want, bool open) {
+    Buffer<float> x(input);
+    NK_CHECK(hipMemset(table->hidden, 0x7f, sizeof(table->hidden)));
+    NK_CHECK(hipMemset(sparse.ptr, 0x7f, sparse.n * sizeof(float)));
+    NK_CHECK(hipMemset(prior.ptr, 0x7f, prior.n * sizeof(float)));
+    NK_CHECK(screen::Project(head.view, table, x.ptr, prior.ptr, sparse.ptr, rows, margin));
+    const auto got = sparse.Get(), rough = prior.Get();
+    std::vector<float> hidden(size_t(rows) * kWidth);
+    NK_CHECK(hipMemcpy(hidden.data(), table->hidden, hidden.size() * sizeof(float), hipMemcpyDeviceToHost));
+    if (std::memcmp(hidden.data(), input.data(), hidden.size() * sizeof(float))) Fail("RaBitQ saved input", rows, 0, 0, 0, 0);
+    for (size_t i = size_t(rows) * kVocab; i < got.size(); ++i)
+      if (std::bit_cast<uint32_t>(got[i]) != 0x7f7f7f7fu || std::bit_cast<uint32_t>(rough[i]) != 0x7f7f7f7fu)
+        Fail("RaBitQ row outside the pass", rows, int(i / kVocab), int(i % kVocab), got[i], 0);
+    for (int r = 0; r < rows; ++r) {
+      const auto *exact = &want[size_t(r) * kVocab], *score = &got[size_t(r) * kVocab], *coarse = &rough[size_t(r) * kVocab];
+      float top = -INFINITY, best = -INFINITY;
+      for (int i = 0; i < kVocab; ++i) top = std::fmax(top, exact[i]);
+      int scored = 0;
+      for (int i = 0; i < kVocab; ++i) {
+        if (!std::isfinite(coarse[i])) Fail("RaBitQ prior", rows, r, i, coarse[i], exact[i]);
+        best = std::max(best, coarse[i]);
+        if (!std::memcmp(&score[i], &exact[i], sizeof(float))) ++scored;
+        else if (score[i] != -INFINITY) Fail("RaBitQ rescored row", rows, r, i, score[i], exact[i]);
+        else if (!(double(exact[i]) - top < margin)) Fail("RaBitQ missing candidate", rows, r, i, exact[i], top);
+      }
+      if (std::isfinite(top) && best != top) Fail("RaBitQ prior winner", rows, r, -1, best, top);
+      // Rows 3 to 5 have no clear winner: an error of quantization, zeros and a single large value. The estimate of the row
+      // with the huge weight is all noise. A winner in its shard can lose the race for the threshold, which only costs time.
+      constexpr int shard = screen::rabitq::kShardBlocks * screen::rabitq::kRabitqThreads;
+      const int winner = int(std::find(exact, exact + kVocab, top) - exact);
+      const bool masked = winner != kHuge && winner / shard == kHuge / shard;
+      if (open || r == 4 ? scored != kVocab : r != 3 && r != 5 && !masked && scored > limit) Fail("RaBitQ scored rows", rows, r, -1, scored, limit);
+    }
+  };
+  for (int rows = 1; rows <= kRows; ++rows) for (double margin : {0., -6.}) check(h, rows, margin, readout, false);
+  // Without a finite norm there is no bound: each row gets the score of the full readout.
+  for (float bad : {NAN, INFINITY, 0x1p100f}) {
+    std::vector<float> input(h.begin(), h.begin() + 2 * kWidth);
+    input[9] = input[kWidth + 3000] = bad;
+    Buffer<float> x(input);
+    NK_CHECK(screen::Readout(head.view, x.ptr, full.ptr, 2, work.ptr));
+    check(input, 2, 0, full.Get(), true);
+  }
+  for (int rows : {0, kRows + 1})
+    if (screen::Project(head.view, table, full.ptr, prior.ptr, sparse.ptr, rows, 0) != hipErrorInvalidValue) Fail("RaBitQ shape", rows, 0, 0, 0, 0);
+
+  // The kernels write the codes of the scalar reference, up to values that round differently.
+  auto device = std::make_unique<screen::Table>();
+  NK_CHECK(hipMemcpy(device.get(), table, sizeof(screen::Table), hipMemcpyDeviceToHost));
+  namespace rq = screen::rabitq;
+  const auto host = rq::host::BuildHost(w.data(), kVocab);
+  size_t differ = 0;
+  for (int i = 0; i < kVocab; ++i) {
+    const float f = device->rabitq.prefix_scales[i], g = host.scales[i].f[0];
+    if (!(std::isnan(f) && std::isnan(g)) && !(std::abs(f - g) <= 1e-4f * g)) Fail("RaBitQ scale", 0, 0, i, f, g);
+    for (int j = 0; j < rq::kPrefixWords; ++j) {
+      const size_t line = size_t(i / rq::kRabitqThreads * rq::kPrefixSteps + j / 4) * rq::kRabitqThreads + i % rq::kRabitqThreads;
+      differ += std::popcount(device->rabitq.prefix[line * 4 + j % 4] ^ host.prefix[size_t(i) * rq::kPrefixWords + j]);
+    }
+    for (int j = 0; j < rq::kRestWords; ++j)
+      differ += std::popcount(device->rabitq.rest[size_t(i) * rq::kRestWords + j] ^ host.rest[size_t(i) * rq::kRestWords + j]);
+  }
+  if (differ > size_t(kVocab) * kWidth / 5000) Fail("RaBitQ codes", 0, 0, -1, differ, 0);
+  std::printf("PASS RaBitQ head: 0 ULP to the full readout at 1..16 rows, %zu code bits of %zu differ from the host\n", differ,
+              size_t(kVocab) * kWidth * 2);
+}
+
 int main() {
   const auto w = Weights();
   nn::LosslessMatrix head;
@@ -124,7 +197,8 @@ int main() {
                                      (rows < kRows && std::bit_cast<uint32_t>(got[size_t(rows) * kVocab]) != 0x7f7f7f7fu))
       Fail("full readout at another width", rows, 0, 0, 0, 0);
     for (double margin : {0., -5.}) {
-      NK_CHECK(screen::Project(head.view, table.ptr, x.ptr, rough.ptr, sparse.ptr, rows, margin));
+      // The Q4 screen of the wave masks without RaBitQ.
+      NK_CHECK(screen::ProjectHead(screen::NativeHead{head.view}, table.ptr, x.ptr, rough.ptr, sparse.ptr, rows, margin));
       const auto got = sparse.Get(), coarse = rough.Get();
       NK_CHECK(hipMemcpy(bounds.get(), table.ptr, sizeof(screen::Table), hipMemcpyDeviceToHost));
       if (std::memcmp(bounds->hidden, h.data(), size_t(rows) * kWidth * sizeof(float))) Fail("saved input", rows, 0, 0, 0, 0);
@@ -155,5 +229,6 @@ int main() {
       }
     }
   }
+  TestRabitq(w, head, table.ptr, h, want);
   std::printf("PASS native head: screened scores equal the full readout at 1..16 rows\n");
 }

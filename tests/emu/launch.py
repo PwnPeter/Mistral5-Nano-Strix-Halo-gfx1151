@@ -60,6 +60,8 @@ def assembly(text):
         body = text[match.end() + 1 : end - 1].strip()
         if body.startswith('""'):  # Only pins a value to a register.
             new = "((void)0)"
+        elif body == '"v_wmma_f32_16x16x16_bf16 %0, %1, %2, 0" : "=&v"(d) : "v"(a), "v"(b)':
+            new = "d = ::hipemu::WmmaBf16(a, b, decltype(d){})"
         elif found := re.match(r'"v_cndmask_b32_e64_dpp [^"]*row_xmask:(\d)', body):
             # Every lane is a source, so each one must take part in the exchange.
             new = f"{{ const auto peer = Peer<{found[1]}>(theirs); out = lanes >> ::hipemu::Lane() & 1 ? mine : peer; }}"
@@ -70,6 +72,10 @@ def assembly(text):
             new = f"{found[2]} = {high} << 16 | ({found[3]} * {found[4]} & 0xffff)"
         elif found := re.match(r'"v_mad_u32_u16 %0, %1\.([lh]), (0x\w+), %2" : "=v"\((\w+)\) : "v"\((\w+)\), "v"\((\w+)\)$', body):
             new = f"{found[3]} = ({found[4]} >> {16 * (found[1] == 'h')} & 0xffff) * {found[2]} + {found[5]}"
+        elif body.startswith('"v_and_b32_e32 %1, %2, %3\\n\\tv_bcnt_u32_b32 %0, %1, %0"'):
+            new = "n += __builtin_popcount(both = x & plane)"
+        elif body.startswith('"v_dot8_i32_iu4 %0, %1, %2, %0 neg_lo:[0,1,0]"'):  # Unsigned nibbles of x, signed ones of y.
+            new = "for (int i = 0; i < 32; i += 4) n += int(x >> i & 15) * (int(y << (28 - i)) >> 28)"
         elif body.startswith('"s_waitcnt') or body.startswith('"buffer_gl0_inv'):
             new = "((void)0)"
         else:

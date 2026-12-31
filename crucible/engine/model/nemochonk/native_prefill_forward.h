@@ -224,6 +224,7 @@ inline kernels::native_wide::WideOutLayout Network::NativeWide(
     float* mid = kPattern[i] == 'E' ? a_->expert_mid : nullptr;
     const int mid_slots = kPattern[i] == 'E' && DynamicRouted(m) ? MakeFusedPlan(m).Slots() : 0;
     if (native_) {
+      if (mid && !mid_slots && expert_queue_.Enabled()) mid = expert_queue_.Mid(m, a_->v);
       // The attention layer also needs the row before the MX rounding, for its index projections.
       auto* packed = reinterpret_cast<uint16_t*>(mx);
       gpu::NativeWideDecode(a_->streams, {r.read, r.norm, y}, second, write, wide_[i - 1], packed,

@@ -159,7 +159,8 @@ inline void AttendBatch(const AttentionMap& map, AttentionScratch* a, const floa
       HIP_OK(hipGetLastError());
     }
     const int count=std::min(map.context,k::kDsaTopK);
-    const int limit=AttentionScratch::kScoreCount/map.context;
+    // The full partials arena holds 16 score rows even at 1M context.
+    const int limit=std::max(kMwgMaxQueries,AttentionScratch::kScoreCount/map.context);
     // Omit only empty splits. The order within a nonempty split and the
     // lane of every term in the final sum stay identical to scalar decode.
     const int splits=std::min(AttentionScratch::kDecodeSplits,(count+7)/8);

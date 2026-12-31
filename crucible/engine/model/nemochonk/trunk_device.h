@@ -100,7 +100,7 @@ class Overlap {
     return e;
   }
  public:
-  Overlap() = default;
+  explicit Overlap(hipStream_t stream = nullptr) : stream_(stream) {}
   Overlap(const Overlap&) = delete;
   Overlap& operator=(const Overlap&) = delete;
   ~Overlap() {

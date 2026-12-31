@@ -1,7 +1,10 @@
 Crucible
 Copyright 2026 jaedync
 
-This product includes software developed as part of the Crucible project.
+This product includes software developed as part of the Crucible project
+(https://github.com/jaedync/crucible-strix-halo, Apache License 2.0, including
+upstream PRs #596, #603, #612, #626, #630, #641, #665, #670, and #671 through
+commit 3b81e60 / 02759f63).
 
 ExLlamaV3
 ---------
@@ -10,11 +13,24 @@ Crucible's EXL3 format specification and its CPU reference checks use ExLlamaV3 
 reference. The verified upstream source is commit
 d3739fd393337b1ff4d6c2a342b12f0c87a9592f of https://github.com/turboderp-org/exllamav3.
 
-The ExLlamaV3 license is the MIT License:
+Strigid and gufo
+-----------------
+
+NemoChonk's three-stage Column- & Mean-Scaled RaBitQ output head screen
+(rabitq_screen.h), 16/20-WGP CU-masked expert side stream and bounded concurrency
+probe (expert_queue.h), immediate-zero BF16 WMMA first-step helpers (panel.h,
+vision_gpu.h), adaptive multi-session BatchVerifyPlanner (verify_plan.h), and
+per-request isolated PromptViews copy drafter (prompt_views.h) adapt code from:
+- https://github.com/strigid-ai/strigid (commits 157f9f66 / 60be216, MIT License)
+- https://github.com/gufo-org/gufo (commits 84676202 / 7e72f6f, MIT License)
+
+The following MIT License applies to ExLlamaV3, Strigid, and gufo:
 
 MIT License
 
 Copyright (c) 2025 Turboderp
+Copyright (c) 2026 gufo contributors
+Copyright (c) 2026 Strigid contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
