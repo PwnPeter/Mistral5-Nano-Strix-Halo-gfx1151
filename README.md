@@ -97,26 +97,36 @@ When launched with optional DFlash-2 weights (`--dflash`), a **zero-tax runtime 
 
 ---
 
-## Quick Start
+## Quick Start (Podman & Docker)
 
-Requires AMD Strix Halo (`gfx1151`, 96–128 GiB UMA), ROCm 10.2 (`/dev/kfd`, `/dev/dri`), rootless Podman, and official [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) safetensors (not included). For DFlash-2 Hybrid mode, also download [`TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) (1.84 GB).
+Requires AMD Strix Halo (`gfx1151`, 96–128 GiB UMA), ROCm 10.2 (`/dev/kfd`, `/dev/dri`), **Podman** (rootless) or **Docker**, and official [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) safetensors (not included). For DFlash-2 Hybrid mode, also download [`TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) (1.84 GB).
 
 ```bash
-# 1. Verify SHA256SUMS and build the container image (add --tests for GPU tests + PPL)
+# 1. Build the OCI container image (works with both Podman and Docker; add --tests for GPU tests + PPL)
 TAG=localhost/mistral5-nano-gfx1151:v1.5.0 BUILD_JOBS=4 ./build_fedora.sh
+# Docker alternative:
+CONTAINER_ENGINE=docker TAG=mistral5-nano-gfx1151:v1.5.0 BUILD_JOBS=4 ./build_fedora.sh
 
-# 2A. Default MTP mode — best 1-user code (82.9 tok/s), 100K PP (2,806 tok/s), zero extra weights (66.4 GiB)
+# 2A. Rootless Podman — Default MTP mode (82.9 code, 2,806 100K PP, 66.4 GiB)
 podman run --rm --name mistral5-nano \
   --device /dev/kfd --device /dev/dri --group-add keep-groups \
-  --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
+  --ipc=host --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
   -v /path/to/model:/models:ro localhost/mistral5-nano-gfx1151:v1.5.0 \
   /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
   --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check
 
-# 2B. Zero-Latency DFlash-2 Hybrid mode — 156.9 tok/s @ 100K C4 (4/4 needles), 82.0 @ 100K C1 (add --dflash-tree for 0.86 s vision)
+# 2B. Docker — Default MTP mode (add -v /path/to/dflash2:/dflash:ro and --dflash /dflash for Hybrid)
+docker run --rm --name mistral5-nano \
+  --device /dev/kfd --device /dev/dri --group-add video --group-add render \
+  --ipc=host --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
+  -v /path/to/model:/models:ro mistral5-nano-gfx1151:v1.5.0 \
+  /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
+  --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check
+
+# 2C. Zero-Latency DFlash-2 Hybrid (Podman or Docker: 156.9 @ 100K C4, 82.0 @ 100K C1; add --dflash-tree for 0.86 s vision)
 podman run --rm --name mistral5-nano \
   --device /dev/kfd --device /dev/dri --group-add keep-groups \
-  --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
+  --ipc=host --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
   -v /path/to/model:/models:ro -v /path/to/dflash2:/dflash:ro localhost/mistral5-nano-gfx1151:v1.5.0 \
   /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
   --dflash /dflash --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check

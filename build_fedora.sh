@@ -1,12 +1,17 @@
 #!/bin/bash
-# Build the container image on Linux x86_64 with rootless Podman. Starts no server and stops nothing.
+# Build the container image on Linux x86_64 with Podman (default, rootless) or Docker. Starts no server and stops nothing.
 # usage: ./build_fedora.sh [--plan] [--tests] | --sums
 #   --plan   checks the source and prints the commands, without running them
 #   --tests  also builds $TAG-tests with the GPU kernel tests and exact 262K PPL gate
 #   --sums   writes SHA256SUMS after an intended change under crucible/ or tests/live/
-# environment: TAG (default localhost/mistral5-nano-gfx1151:v1.5.0), BUILD_JOBS (default 4)
+# environment: CONTAINER_ENGINE (podman|docker, default podman), TAG (default localhost/mistral5-nano-gfx1151:v1.5.0), BUILD_JOBS (default 4)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
+CONTAINER_ENGINE=${CONTAINER_ENGINE:-podman}
+if [[ "$CONTAINER_ENGINE" != "podman" && "$CONTAINER_ENGINE" != "docker" ]]; then
+  echo "CONTAINER_ENGINE must be podman or docker" >&2
+  exit 2
+fi
 TAG=${TAG:-localhost/mistral5-nano-gfx1151:v1.5.0}
 BUILD_JOBS=${BUILD_JOBS:-4}
 if ! [[ "$BUILD_JOBS" =~ ^[1-9][0-9]?$ ]]; then
@@ -53,20 +58,29 @@ if ! diff SHA256SUMS <(sums) >&2; then
 fi
 
 # Dry-run mode works on hosts without a container runtime.
-rootless=(podman info --format '{{.Host.Security.Rootless}}')
-if [ -n "$run" ]; then
-  echo "${rootless[@]}"
-elif [ "$("${rootless[@]}")" != true ]; then
-  echo "Rootless Podman is required" >&2
-  exit 1
+if [ "$CONTAINER_ENGINE" = "podman" ]; then
+  rootless=(podman info --format '{{.Host.Security.Rootless}}')
+  if [ -n "$run" ]; then
+    echo "${rootless[@]}"
+  elif [ "$("${rootless[@]}")" != true ]; then
+    echo "Rootless Podman is required (or pass CONTAINER_ENGINE=docker)" >&2
+    exit 1
+  fi
+else
+  docker_check=(docker info --format '{{.ServerVersion}}')
+  if [ -n "$run" ]; then
+    echo "${docker_check[@]}"
+  else
+    "${docker_check[@]}" >/dev/null
+  fi
 fi
 
 # Identify the build by the exact engine source copied into both stages.
 source_id=$(grep '  crucible/' SHA256SUMS | hash_cmd | cut -c1-40)
 args=(--build-arg "SOURCE_ID=$source_id" --build-arg "BUILD_JOBS=$BUILD_JOBS" "${masks[@]}")
 
-$run podman build "${args[@]}" -t "$TAG" .
+$run "$CONTAINER_ENGINE" build "${args[@]}" -t "$TAG" .
 if [ "${1:-}" = --tests ]; then
-  $run podman build "${args[@]}" --target gpu-tests -t "$TAG-tests" .
+  $run "$CONTAINER_ENGINE" build "${args[@]}" --target gpu-tests -t "$TAG-tests" .
 fi
-[ -n "$run" ] || echo "built $TAG from source $source_id"
+[ -n "$run" ] || echo "built $TAG from source $source_id ($CONTAINER_ENGINE)"
