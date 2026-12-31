@@ -49,9 +49,9 @@ When launched with optional DFlash-2 weights (`--dflash`), a **zero-tax runtime 
 
 ## Benchmarks
 
-### Same-Machine Comparison: MTP vs DFlash-2 Hybrid (100% Native) vs Stock Lossy Q4
+### Same-Machine Comparison: This Engine (100% Native) vs Upstream Crucible Lossy Q4
 
-| Task | MTP (Native) | DFlash-2 Hybrid | Stock Q4 |
+| Task | This Engine (MTP) | This Engine (DFlash-2 Hybrid) | Upstream Crucible (Q4) |
 | :--- | ---: | ---: | ---: |
 | Prompt 25.6K | **2,998 tok/s** | 2,928 tok/s | 2,880 tok/s |
 | Prompt 100K | **2,806 tok/s** | 2,772 tok/s | 2,680 tok/s |
@@ -76,11 +76,11 @@ When launched with optional DFlash-2 weights (`--dflash`), a **zero-tax runtime 
 | **This Engine (DFlash-2 Hybrid)** | **100% Native** | **2,928 tok/s** | **80.2 tok/s** | **166.4 tok/s** |
 | [libosmos v0.39.0](https://github.com/mrsirg97-rgb/libosmos) | 100% Native | 1,921 tok/s | 57.6 tok/s | 115.0 tok/s |
 | [llama.cpp Vulkan](https://www.pondhousedata.com/blog/mistral-5-nano-nemochonk-local-benchmark) | 100% Native | — | 22.2 tok/s | — |
-| Stock Crucible | Quant Q4 | 2,880 tok/s | 69.5 tok/s | 148.0 tok/s |
+| Upstream Crucible (Q4) | Quant Q4 | 2,880 tok/s | 69.5 tok/s | 148.0 tok/s |
 | [Strata v0.2.44](https://github.com/Niko1221/Strata) | Quant FITQ2 | — | 42.8 tok/s | — |
 | [Gufo v0.46.0](https://github.com/gufo-org/gufo/blob/main/docs/internal/loom/nemochonk-nano-95b-a7b-preview/BENCHMARKS.md) | Quant Q4_K_XL | 2,679 tok/s | 77.3 tok/s | 201.9 tok/s |
 | [SuperRoc v0.26.6](https://github.com/kingjones30/superroc/blob/main/docs/models/nemochonk-nano-95b-a7b/README.md) | Quant FP4 | 2,639 tok/s | 91.9 tok/s | — |
-| [Crucible v0.63.0](https://github.com/jaedync/crucible-strix-halo) | Quant EXL3 | 3,472 tok/s | 91.6 tok/s | 159.1 tok/s |
+| [Upstream Crucible v0.63.0](https://github.com/jaedync/crucible-strix-halo) | Quant EXL3 | 3,472 tok/s | 91.6 tok/s | 159.1 tok/s |
 | [Strigid v0.8.0](https://github.com/strigid-ai/strigid/blob/main/docs/2026-12-31-strigid-v080-gfx1151-benchmark-results.md) | Quant IQ4_NL | 2,835 tok/s | 141.3 tok/s | 194.6 tok/s |
 
 <sub>*Verified 2026-12-31 on AMD Strix Halo `gfx1151` (256 GB/s UMA). Versus external native `libosmos v0.39.0`, this engine is **+56.1% faster in prompt**, **+43.9% faster in 1-user code decode** (and up to **105.6 / 106.0 tok/s** greedy code / JSON), and **+44.9% faster in 4-user decode** — while beating quantized `Crucible v0.63.0 (EXL3)` in **4-user decode** (166.6 vs 159.1 tok/s), quantized `Gufo v0.46.0 (Q4_K_XL)` in **1-user decode** (82.9 vs 77.3 tok/s) and prompt, and quantized `Strigid v0.8.0 (IQ4_NL)` in **cold prompt** (2,998 / 2,806 @ 100K vs 2,835 / 2,657 @ 100K). On 256 GB/s UMA, lossy 4-bit trunks read fewer dense weight bytes per token and remain faster for pure single-stream decode when quantization is acceptable. Strata source: [zhuxiangwei](https://github.com/zhuxiangwei/AI-MAX-395-Mistral-5-Nano) / [FITQ2](https://github.com/abliter8-ai/strata-fitq2-radeon).*</sub>
