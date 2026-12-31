@@ -35,13 +35,17 @@ d3739fd393337b1ff4d6c2a342b12f0c87a9592f of https://github.com/turboderp-org/exl
 Strigid and gufo
 -----------------
 
-NemoChonk's three-stage Column- & Mean-Scaled RaBitQ output head screen
-(rabitq_screen.h), 16/20-WGP CU-masked expert side stream and bounded concurrency
-probe (expert_queue.h), immediate-zero BF16 WMMA first-step helpers (panel.h,
+NemoChonk's three-stage Column- & Mean-Scaled RaBitQ output head screen and
+two-bit bounded top-k/top-p ScreenBoundKernel (rabitq_screen.h), non-temporal
+LoadOnce streaming decode helpers (cache_hints.h), two-stage 1,536-dim MTP draft
+vocabulary shortlist (draft_sign_shortlist.h), lossless 12-bit Dense12 router
+packing (dense12.h), 2 MiB KFD huge-page alignment guard (heap_align.h),
+16/20-WGP CU-masked expert side stream and bounded concurrency probe
+(expert_queue.h), immediate-zero BF16 WMMA first-step helpers (panel.h,
 vision_gpu.h), adaptive multi-session BatchVerifyPlanner (verify_plan.h), and
 per-request isolated PromptViews copy drafter (prompt_views.h) adapt code from:
-- https://github.com/strigid-ai/strigid (commits 157f9f66 / 60be216, MIT License)
-- https://github.com/gufo-org/gufo (commits 84676202 / 7e72f6f, MIT License)
+- https://github.com/strigid-ai/strigid (commits 157f9f66 / 60be216 / 823fe7d v0.8.0, MIT License)
+- https://github.com/gufo-org/gufo (commits 84676202 / a8c1d60 #2704 / 7e72f6f #2725, MIT License)
 
 The following MIT License applies to ExLlamaV3, Strigid, and gufo:
 

@@ -293,6 +293,7 @@ __global__ void __launch_bounds__(128) index_scores_f16(const DsaIndexQuery* __r
   if constexpr (multi) {
     constexpr int kCap = Batch::kMaxWidth;
     __shared__ DsaU32x4 qh_lds[kCap][4][2][8];
+    __shared__ F32x4 qw_lds[kCap];
 #pragma unroll 1
     for (int idx = int(threadIdx.x); idx < run_count * 32; idx += 128) {
       const int j = idx >> 5, h = (idx >> 3) & 3, l = idx & 7;
@@ -300,6 +301,11 @@ __global__ void __launch_bounds__(128) index_scores_f16(const DsaIndexQuery* __r
       __builtin_memcpy(&qraw, query[r + j].q[h] + l * 16, 16);
       qh_lds[j][h][0][l] = index_group_f16_lo(qraw);
       qh_lds[j][h][1][l] = index_group_f16_hi(qraw);
+    }
+    if (int(threadIdx.x) < run_count) {
+      F32x4 wtmp;
+      __builtin_memcpy(&wtmp, query[r + int(threadIdx.x)].weight, 16);
+      qw_lds[int(threadIdx.x)] = wtmp;
     }
     auto next = read(threadIdx.x >> 3);
     __syncthreads();
@@ -313,9 +319,7 @@ __global__ void __launch_bounds__(128) index_scores_f16(const DsaIndexQuery* __r
       const float kscale = __builtin_bit_cast(float, bits);
 #pragma unroll 1
       for (int j = 0; j < run_count; ++j) {
-        // Uniform scalar load of all 4 query weights issued ahead of the fdot2 chain.
-        F32x4 qw;
-        __builtin_memcpy(&qw, query[r + j].weight, 16);
+        const F32x4 qw = qw_lds[j];
         float score = -inf;
         constexpr bool run = wave13::run_visibility && !std::is_base_of_v<DsaBatch, Batch>;
         const int vis = run ? visible - run_count + 1 + j : batch.visible(r + j);

@@ -26,7 +26,9 @@
 // dithered rounding errors are independent with mean zero. The sum passes kSigmas deviations with a probability of about
 // 2^-50 for one row and one input. This is a statistical bound over the rotation, not the worst case of the Q4 screen.
 #pragma once
+#include "../../../gfx1151/cache_hints.h"
 #include "formats.h"
+#include "wave7.h"
 
 #include <algorithm>
 #include <iterator>
@@ -51,6 +53,7 @@ constexpr int kSignWords=kWords-kPrefixWords, kRestWords=kSignWords+kWords;  // 
 constexpr int kPlanes=5, kInputMax=(1<<(kPlanes-1))-1;                // Bits of a rotated input value.
 constexpr int kShardBlocks=4;     // Each shard of this many stage 1 blocks gives one exact score to the threshold.
 constexpr int kRestBlocks=64, kExactBlocks=256;
+constexpr int kBoundBlocks=160, kBoundRows=4;  // The blocks and the most inputs of a launch that bounds every row.
 constexpr float kMeanScale=0.3f;
 constexpr float kStep=0.996f;     // The second bit splits |v| here, in root mean squares.
 constexpr float kSigmas=8.3256f;  // sqrt(100 ln 2): exp(-z^2/2) = 2^-50.
@@ -128,6 +131,17 @@ RABITQ_BOTH float Threshold(float peak,double margin) {
 }
 // Keep ties, and keep each row whose bound is not a number.
 RABITQ_BOTH bool MayReach(float bound,float threshold) { return !(bound<threshold); }
+// A wide race wants the scores within margin of the maximum, and the mass of the other rows for 1/temperature = rate. A
+// zero rate wants no mass.
+struct BoundRule { double margin; float rate; };
+// An upper bound on the weight exp((score - maximum) * rate) of a row that a list of the scores within margin omits. Such
+// a row has a bound below the threshold, or an exact score that only some other exact score keeps off the list. The peak
+// is at most the maximum.
+RABITQ_BOTH float TailWeight(bool exact,float bound,float peak,const BoundRule& rule) {
+  return expf(rule.rate*float(exact ? rule.margin : double(bound)-peak));
+}
+// A partial sum in units of 2^-32, rounded up past the errors of fewer than 1000 terms.
+RABITQ_BOTH unsigned long long TailUnits(float mass) { return (unsigned long long)(double(mass)*(1.0001*0x1p32))+1; }
 // The draft ranks these values, so every one must be finite.
 RABITQ_BOTH float Finite(float v) { return fabsf(v)<=__FLT_MAX__ ? v : 0; }
 
@@ -240,9 +254,11 @@ inline Index BuildHost(const uint16_t* w,int rows,const uint16_t* gain=nullptr) 
   return index;
 }
 
-// prior and out have a value for each row. exact(row) is the target's score.
+// prior and out have a value for each row. exact(row) is the target's score. With a tail, this is ScreenBoundKernel: no row
+// stops at an earlier bound, and the tail gets the mass of the rows that a list within margin omits.
 template<class Exact>
-inline Survivors ScreenHost(const Index& index,const float* x,double margin,float* prior,float* out,const Exact& exact) {
+inline Survivors ScreenHost(const Index& index,const float* x,double margin,float* prior,float* out,const Exact& exact,
+                            float rate=0,unsigned long long* tail=nullptr) {
   const auto a=RotateHost(ScaleHost(x,index.factors.inverse,index.factors.mean,1/kMeanScale));
   float square=0,top=0;
   for (float v:a) square=fmaf(v,v,square), top=fmaxf(top,fabsf(v));
@@ -276,15 +292,18 @@ inline Survivors ScreenHost(const Index& index,const float* x,double margin,floa
     const auto& f=index.scales[r].f;
     const auto* rest=&index.rest[size_t(r)*kRestWords];
     out[r]=-INFINITY;
-    if (!MayReach(f[0]*(first[r]+add[0]),threshold)) continue;
+    if (!tail && !MayReach(f[0]*(first[r]+add[0]),threshold)) continue;
     ++n.rest;
     const float one=first[r]+dot(rest,kPrefixWords,kWords);
     prior[r]=Finite(f[1]*one);
-    if (!MayReach(f[1]*(one+add[1]),threshold)) continue;
+    if (!tail && !MayReach(f[1]*(one+add[1]),threshold)) continue;
     ++n.refined;
     const float two=2*one+dot(rest+kSignWords,0,kWords);
     prior[r]=Finite(f[2]*two);
-    if (!MayReach(f[2]*(two+add[2]),threshold)) continue;
+    const float bound=f[2]*(two+add[2]);
+    const bool keep=MayReach(bound,threshold);
+    if (tail) *tail+=TailUnits(TailWeight(keep,bound,peak,{margin,rate}));
+    if (!keep) continue;
     ++n.exact;
     out[r]=exact(r);
     prior[r]=Finite(out[r]);
@@ -559,6 +578,12 @@ __global__ void __launch_bounds__(kRabitqThreads) ScreenPrepare(const float* x,I
   if (!r) index->count=0;
 }
 
+// A word of the codes or a scale. A pass reads each once.
+template<class T> __device__ __forceinline__ T Once(const T* p) {
+  if constexpr (wave18::load_once) return LoadOnce(p);
+  else return *p;
+}
+
 // n += popcount(x & plane). As an expression, the scheduler moves all ANDs before the counts and spills.
 __device__ __forceinline__ void CountBits(uint32_t x,uint32_t plane,int& n) {
   uint32_t both;
@@ -590,14 +615,14 @@ __global__ void __launch_bounds__(kRabitqThreads) ScreenKernel(Index* index,floa
   const int t=threadIdx.x, lane=t%32, row=blockIdx.x*kRabitqThreads+t;
   // The waves of a block read neighboring addresses together.
   const auto* signs=reinterpret_cast<const U32x4*>(index->prefix)+size_t(blockIdx.x)*kPrefixSteps*kRabitqThreads+t;
-  const float f=index->prefix_scales[row];
+  const float f=Once(&index->prefix_scales[row]);
   constexpr int chunk=Rows<=4 ? kPrefixSteps : Rows<=8 ? kPrefixSteps/2 : kPrefixSteps/4;  // Fits the instruction cache.
   int low[Rows]={}, high[Rows]={};
 #pragma nounroll
   for (int from=0;from<kPrefixSteps;from+=chunk) {
     U32x4 c[chunk];
 #pragma unroll
-    for (int j=0;j<chunk;++j) c[j]=signs[(from+j)*kRabitqThreads];
+    for (int j=0;j<chunk;++j) c[j]=Once(&signs[(from+j)*kRabitqThreads]);
 #pragma unroll
     for (int j=0;j<chunk;++j)
 #pragma unroll
@@ -677,11 +702,11 @@ __global__ void __launch_bounds__(kRabitqThreads) ScreenRest(Index* index,float*
     const auto* signs=reinterpret_cast<const U32x4*>(index->rest+size_t(row)*kRestWords);
     U32x4 c[steps];
 #pragma unroll
-    for (int i=0;i<steps;++i) c[i]=signs[i];
+    for (int i=0;i<steps;++i) c[i]=Once(&signs[i]);
     int low=0,high=0;
 #pragma unroll
     for (int i=0;i<steps;++i) AddSigns(c[i],q.halves[kPrefixSteps+i],low,high);
-    const float f0=index->prefix_scales[row], f=index->scales[row].x;
+    const float f0=Once(&index->prefix_scales[row]), f=Once(&index->scales[row]).x;
     const float first=f0>0 ? sparse[base+row]/f0-q.add[0] : 0;
     const float one=first+q.delta*float(2*(2*high+low)-(q.sum-q.prefix_sum));
     const float bound=f*(one+q.add[1]);
@@ -715,7 +740,7 @@ __global__ void __launch_bounds__(kRabitqThreads) ScreenExact(Head head,const fl
     int s=0;
 #pragma unroll
     for (int w=lane;w<kWords;w+=32) {
-      const uint32_t c=bits[w];
+      const uint32_t c=Once(&bits[w]);
 #pragma unroll
       for (int b=0;b<kPlanes;++b) {
         const int ones=__popc(c&q.planes[w/4][b][w%4])<<b;
@@ -724,7 +749,7 @@ __global__ void __launch_bounds__(kRabitqThreads) ScreenExact(Head head,const fl
     }
     static_assert(words*32==kWords);
     s=2*WaveFold(s,Add{})-q.sum;
-    const auto f=index->scales[row];
+    const auto f=Once(&index->scales[row]);
     const float one=f.x>0 ? sparse[id]/f.x-q.add[1] : 0;
     const float two=2*one+q.delta*float(s);
     float v=-INFINITY, rough=f.y*two;
@@ -736,16 +761,103 @@ __global__ void __launch_bounds__(kRabitqThreads) ScreenExact(Head head,const fl
   }
 }
 
-// sparse gets the exact score of each row that can come within margin of the maximum, and minus infinity elsewhere. prior
-// gets a finite estimate of every score.
+// Stages 2 and 3 for a wide margin, a wave for each row of the head: its two-bit bound, or its exact score where the bound
+// reaches the threshold. One pass over the codes in order is cheaper than long lists, and the bounds of all other rows give
+// the mass that they can have at most.
+template<int Rows> struct BoundRules { BoundRule row[Rows]; };
+template<int Rows,class Head,class Index>
+__global__ void __launch_bounds__(kRabitqThreads) ScreenBoundKernel(Head head,const float* x,Index* index,float* prior,float* sparse,
+                                                                  BoundRules<Rows> rules,int first,unsigned long long* tail,int stride) {
+  static_assert(kRestWords==4*32 && kSignWords%4==0);
+  const int lane=threadIdx.x%32;
+  // Four words for each lane: the signs that stage 1 left out, which count twice, or second bits.
+  const bool sign=lane<kSignWords/4;
+  const int word=4*lane+(sign ? kPrefixWords : -kSignWords);
+  float peak[Rows], threshold[Rows], mass[Rows]={};
+#pragma unroll
+  for (int r=0;r<Rows;++r) {
+    peak[r]=Unkey(index->peak[first+r]);
+    threshold[r]=Threshold(peak[r],rules.row[r].margin);
+  }
+  head.template Open<kRabitqThreads>();
+#pragma unroll 1
+  for (int row=blockIdx.x*kWaves+threadIdx.x/32;row<Index::kVocab;row+=kBoundBlocks*kWaves) {
+    const U32x4 bits=Once(reinterpret_cast<const U32x4*>(index->rest+size_t(row)*kRestWords)+lane);
+    const float f0=Once(&index->prefix_scales[row]), f=Once(&index->scales[row]).y;
+    unsigned hits=0;
+#pragma nounroll
+    for (int r=0;r<Rows;++r) {
+      const auto& q=index->query[first+r];
+      int s=0;
+#pragma unroll
+      for (int b=0;b<kPlanes;++b) {
+        int ones=0;
+#pragma unroll
+        for (int i=0;i<4;++i) ones+=__popc(bits[i]&q.planes[word/4][b][i]);
+        s+=b==kPlanes-1 ? -(ones<<b) : ones<<b;
+      }
+      s=WaveFold(sign ? 2*s : s,Add{});
+      const size_t at=size_t(first+r)*Index::kVocab+row;
+      const float one=f0>0 ? sparse[at]/f0-q.add[0] : 0;  // Of the prefix, from the bound of stage 1.
+      const float two=2*one+q.delta*float(2*(s+q.prefix_sum)-3*q.sum), bound=f*(two+q.add[2]);
+      const bool keep=__builtin_amdgcn_readfirstlane(MayReach(bound,threshold[r]));
+      hits|=unsigned(keep)<<r;
+      mass[r]+=TailWeight(keep,bound,peak[r],rules.row[r]);
+      if (lane || keep) continue;
+      prior[at]=Finite(f*two);
+      sparse[at]=-INFINITY;
+    }
+#pragma nounroll
+    for (;hits;hits&=hits-1) {  // One copy of the score for all inputs: it needs most of the registers.
+      const int r=first+__ffs(hits)-1;
+      const float v=head.Score(x+r*kScreenWidth,row);
+      if (lane) continue;
+      prior[size_t(r)*Index::kVocab+row]=Finite(v);
+      sparse[size_t(r)*Index::kVocab+row]=v;
+    }
+  }
+  if (lane) return;
+#pragma unroll
+  for (int r=0;r<Rows;++r)
+    if (rules.row[r].rate>0) atomicAdd(tail+size_t(first+r)*stride,TailUnits(mass[r]));
+}
+
+// Stage 1 and the thresholds, for both passes below.
 template<class Head,class Index>
-inline hipError_t Project(Head head,Index* index,float* hidden,const float* x,float* prior,float* sparse,int rows,double margin) {
-  if (!index || rows<1 || rows>max_rows || !(margin<=0)) return hipErrorInvalidValue;
+inline void Sketch(Head head,Index* index,float* hidden,const float* x,float* prior,float* sparse,int rows) {
   ScreenPrepare<<<rows,kRabitqThreads>>>(x,index,hidden);
   [&]<int... R>(std::integer_sequence<int,R...>) {
     ((rows==R+1 ? ScreenKernel<R+1><<<Index::kBlocks,kRabitqThreads>>>(index,prior,sparse) : void()),...);
   }(std::make_integer_sequence<int,max_rows>());
   ScreenPeak<<<dim3((Index::kPeakShards+kWaves-1)/kWaves,rows),kRabitqThreads>>>(head,x,index);
+}
+
+// Project for wide races: sparse and prior get the same kinds of values, with a margin for each row. For a rate above zero,
+// tail[row * stride], which must be zero before, gets the sum of TailWeight in units of 2^-32.
+template<class Head,class Index>
+inline hipError_t ProjectBounded(Head head,Index* index,float* hidden,const float* x,float* prior,float* sparse,int rows,
+                                 const BoundRule* rules,unsigned long long* tail,int stride) {
+  if (!index || rows<1 || rows>max_rows || !tail) return hipErrorInvalidValue;
+  for (int r=0;r<rows;++r) if (!(rules[r].margin<=0) || !(rules[r].rate>=0)) return hipErrorInvalidValue;
+  Sketch(head,index,hidden,x,prior,sparse,rows);
+  const auto launch=[&]<int Rows>(int first) {
+    BoundRules<Rows> part;
+    std::copy_n(rules+first,Rows,part.row);
+    ScreenBoundKernel<Rows><<<kBoundBlocks,kRabitqThreads>>>(head,x,index,prior,sparse,part,first,tail,stride);
+  };
+  for (int first=0;first<rows;first+=kBoundRows)
+    [&]<int... R>(std::integer_sequence<int,R...>) {
+      ((std::min(kBoundRows,rows-first)==R+1 ? launch.template operator()<R+1>(first) : void()),...);
+    }(std::make_integer_sequence<int,kBoundRows>());
+  return hipGetLastError();
+}
+
+// sparse gets the exact score of each row that can come within margin of the maximum, and minus infinity elsewhere. prior
+// gets a finite estimate of every score.
+template<class Head,class Index>
+inline hipError_t Project(Head head,Index* index,float* hidden,const float* x,float* prior,float* sparse,int rows,double margin) {
+  if (!index || rows<1 || rows>max_rows || !(margin<=0)) return hipErrorInvalidValue;
+  Sketch(head,index,hidden,x,prior,sparse,rows);
   ScreenSelect<<<dim3(rows,Index::kBlocks),kRabitqThreads>>>(index,sparse,margin);
   ScreenRest<<<dim3(rows,kRestBlocks),kRabitqThreads>>>(index,prior,sparse);
   ScreenExact<<<kExactBlocks,kRabitqThreads>>>(head,x,index,prior,sparse);

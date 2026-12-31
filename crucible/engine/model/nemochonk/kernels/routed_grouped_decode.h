@@ -116,8 +116,12 @@ __device__ __forceinline__ void W1(ExpertTable table,int id,const int* slots,con
   for (int c=0;c<cols;++c) {
     constexpr int quads=kLatent/128;
     const int q=(first+c)*quads+min(lane,quads-1);
-    if constexpr (Packed) exps[c]=expert_scales::UnpackScaleQuad<false>(scales,q);
-    else exps[c]=scales[q];
+    if constexpr (Packed && wave18::load_once) {
+      // UnpackScaleQuad<false>, with its word past the cache.
+      const uint32_t word=LoadOnce(scales+q/3);
+      exps[c]=word>=expert_scales::kEscape ? LoadOnce(scales+(word&65535u)+q%3) : expert_scales::ExpandQuad(word,q%3,word>>24);
+    } else if constexpr (Packed) exps[c]=expert_scales::UnpackScaleQuad<false>(scales,q);
+    else exps[c]=wave18::load_once ? LoadOnce(scales+q) : scales[q];
   }
   float sum[Count*cols]={};
 #pragma clang loop unroll_count(1)

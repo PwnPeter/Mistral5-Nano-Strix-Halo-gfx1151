@@ -7,6 +7,7 @@
 // jaedync/crucible-strix-halo (#612, Apache-2.0, engine/model/muse_glimmer/verify_plan.h).
 #pragma once
 
+#include "long_ctx_arbiter.h"
 #include "model.h"
 
 #include <algorithm>
@@ -139,12 +140,18 @@ class BatchVerifyPlanner {
   static constexpr float kFoundDraft = 0.88f;
 
   // Measured gfx1151 UMA relative pass costs (ms) for 1..16 sessions x 1..32 rows.
-  // Scales smoothly from native C1 (18.8 ms) through C4 (29.6 ms) and C8 (42.5 ms) to C16.
+  // Recalibrated for RaBitQ ScreenHead + 16/20-WGP ExpertQueue + LoadOnce decode.
   static constexpr float PassMs(int sessions, int rows) noexcept {
     if (sessions < 1) sessions = 1;
     if (sessions > kMaxVerifyBatch) sessions = kMaxVerifyBatch;
     if (rows < sessions) rows = sessions;
     if (rows > kMaxBatchRows) rows = kMaxBatchRows;
+    if constexpr (kWave18VerifyPlanV2) {
+      const float base = 14.4f + 2.65f * float(sessions);
+      const float extra_rows = float(rows - sessions);
+      const float slope = sessions <= 4 ? 1.75f : (sessions <= 8 ? 1.55f : 1.35f);
+      return base + slope * extra_rows;
+    }
     const float base = 15.8f + 3.15f * float(sessions);
     const float extra_rows = float(rows - sessions);
     const float slope = sessions <= 4 ? 2.15f : (sessions <= 8 ? 1.85f : 1.55f);
@@ -160,6 +167,9 @@ class BatchVerifyPlanner {
   }
 
   static constexpr float RowMarginalMs(int sessions) noexcept {
+    if constexpr (kWave18VerifyPlanV2) {
+      return sessions <= 8 ? 1.75f : 1.45f;
+    }
     return sessions <= 8 ? 2.15f : 1.65f;
   }
 

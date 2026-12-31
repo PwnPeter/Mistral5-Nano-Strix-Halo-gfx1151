@@ -31,6 +31,9 @@ namespace {
 
 constexpr int kMaxHidden = kWidth;  // 3072 -> 12 floats per thread at 256 threads
 constexpr int kNormPer = (kMaxHidden + 255) / 256;
+// Cache hints of weights that a launch reads once. Their loads were plain, or only bypassed the last-level cache.
+constexpr int kPlainOnce = wave18::load_once ? kCacheSlcDlc : kCacheDefault;
+constexpr int kDlcOnce = wave18::load_once ? kCacheSlcDlc : kCacheDlc;
 using B16 = short __attribute__((ext_vector_type(16)));
 using F8 = float __attribute__((ext_vector_type(8)));
 
@@ -176,7 +179,7 @@ __global__ void __launch_bounds__(256) Bf16GemvKernel(const float* __restrict__ 
   const __amdgpu_buffer_rsrc_t wr_rsrc =
       __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t*>(wr), short(0), in_dim * 2, 0x31004000);
   for (int i = lane * 8; i < in_dim; i += 256) {
-    const U32x4 raw = __builtin_amdgcn_raw_buffer_load_b128(wr_rsrc, uint32_t(i) * 2u, 0, 0);
+    const U32x4 raw = __builtin_amdgcn_raw_buffer_load_b128(wr_rsrc, uint32_t(i) * 2u, 0, kPlainOnce);
     float wv[8];
     wv[0] = __uint_as_float(raw[0] << 16); wv[1] = __uint_as_float(raw[0] & 0xFFFF0000u);
     wv[2] = __uint_as_float(raw[1] << 16); wv[3] = __uint_as_float(raw[1] & 0xFFFF0000u);
@@ -213,12 +216,12 @@ __global__ void __launch_bounds__(256) Bf16WmmaKernel(const float* __restrict__ 
   F8 acc[RM] = {};
   const int k0 = 16 * wave;
   if (k0 < in_dim) {
-    U32x4 packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, w_row_off + uint32_t(k0 + half * 8) * 2u, 0, 0);
+    U32x4 packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, w_row_off + uint32_t(k0 + half * 8) * 2u, 0, kPlainOnce);
     for (int k = k0; k < in_dim; k += 128) {
       const U32x4 cur_w = packed;
       const int k_next = k + 128;
       if (k_next < in_dim) {
-        packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, w_row_off + uint32_t(k_next + half * 8) * 2u, 0, 0);
+        packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, w_row_off + uint32_t(k_next + half * 8) * 2u, 0, kPlainOnce);
       }
       B16 b = {};
       const uint32_t words[] = {cur_w[0], cur_w[1], cur_w[2], cur_w[3]};
@@ -282,12 +285,12 @@ __global__ void __launch_bounds__(256) Bf16WmmaTiledKernel(const float* __restri
   F8 acc[RM] = {};
 
   if (wave < KT) {
-    U32x4 packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, uint32_t((wave << 5) + lane) * 16u, 0, 4);
+    U32x4 packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, uint32_t((wave << 5) + lane) * 16u, 0, kDlcOnce);
     for (int kt = wave; kt < KT; kt += 8) {
       const U32x4 cur_w = packed;
       const int kt_next = kt + 8;
       if (kt_next < KT) {
-        packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, uint32_t((kt_next << 5) + lane) * 16u, 0, 4);
+        packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, uint32_t((kt_next << 5) + lane) * 16u, 0, kDlcOnce);
       }
       B16 b = {};
       const uint32_t words[] = {cur_w[0], cur_w[1], cur_w[2], cur_w[3]};
@@ -357,14 +360,14 @@ __global__ void __launch_bounds__(256) Q8WmmaTiledKernel(const float* __restrict
     using U32x2 = uint32_t __attribute__((ext_vector_type(2)));
     const uint32_t* c_base = reinterpret_cast<const uint32_t*>(codes) + (size_t(out_tile) * size_t(KT) << 6);
     const auto c_rsrc = crucible::StreamRsrc(c_base, uint32_t(KT) * 256u);
-    U32x2 w_next = __builtin_amdgcn_raw_buffer_load_b64(c_rsrc, uint32_t((wave << 5) + lane) * 8u, 0, 4);
+    U32x2 w_next = __builtin_amdgcn_raw_buffer_load_b64(c_rsrc, uint32_t((wave << 5) + lane) * 8u, 0, kDlcOnce);
     uint16_t s_next = sc_base[size_t(wave >> 2) * 16u + size_t(i)];
     for (int kt = wave; kt < KT; kt += 8) {
       const U32x2 w64 = w_next;
       const float sc = NemoDFlashBf16ToF32(s_next);
       const int kt_next = kt + 8;
       if (kt_next < KT) {
-        w_next = __builtin_amdgcn_raw_buffer_load_b64(c_rsrc, uint32_t((kt_next << 5) + lane) * 8u, 0, 4);
+        w_next = __builtin_amdgcn_raw_buffer_load_b64(c_rsrc, uint32_t((kt_next << 5) + lane) * 8u, 0, kDlcOnce);
         s_next = sc_base[size_t(kt_next >> 2) * 16u + size_t(i)];
       }
       const uint32_t ws[2] = {w64[0], w64[1]};
@@ -502,7 +505,7 @@ __global__ void __launch_bounds__(256) FusedQ4ScreenTopKChunkKernel(
       const int k_c = k0_arg + (c16 << 4);
       if (valid_row && k_c < width) {
         const uint32_t off_b = row_byte_base + uint32_t(k_c >> 1);
-        const auto raw2 = __builtin_amdgcn_raw_buffer_load_b64(codes_rsrc, off_b, 0, 4);
+        const auto raw2 = __builtin_amdgcn_raw_buffer_load_b64(codes_rsrc, off_b, 0, kDlcOnce);
         out_raw = make_uint2(raw2[0], raw2[1]);
         out_sc = NemoDFlashBf16ToF32(scales[sc_row_base + size_t(k_c >> 6)]);
       } else {
@@ -879,9 +882,9 @@ __global__ void __launch_bounds__(256) Exl3WmmaKernel(const uint32_t* __restrict
     const int a_base = c0 >> 4;
     auto load = [&](int a_idx, uint32_t& lw0, uint32_t& lw1, uint32_t& lw2) {
       const uint32_t base_b = uint32_t(a_idx) * uint32_t(T) * 4u;
-      lw0 = __builtin_amdgcn_raw_buffer_load_b32(tile_rsrc, base_b + o0, 0, 4);
-      lw1 = __builtin_amdgcn_raw_buffer_load_b32(tile_rsrc, base_b + o1, 0, 4);
-      lw2 = (K >= 5) ? __builtin_amdgcn_raw_buffer_load_b32(tile_rsrc, base_b + o2, 0, 4) : 0u;
+      lw0 = __builtin_amdgcn_raw_buffer_load_b32(tile_rsrc, base_b + o0, 0, kDlcOnce);
+      lw1 = __builtin_amdgcn_raw_buffer_load_b32(tile_rsrc, base_b + o1, 0, kDlcOnce);
+      lw2 = (K >= 5) ? __builtin_amdgcn_raw_buffer_load_b32(tile_rsrc, base_b + o2, 0, kDlcOnce) : 0u;
     };
     uint32_t w0, w1, w2;
     load(a_base, w0, w1, w2);
@@ -1456,7 +1459,9 @@ __device__ __forceinline__ void RunLinearWalkDevice(
     }
     __syncthreads();
   }
-  if (t == 0) out_slot->count = curve.enabled ? best_d : max_d;
+  const int final_count = curve.enabled ? best_d : max_d;
+  if (t == 0) out_slot->count = final_count;
+  if (t >= final_count && t < dflash::kBlockRows - 1) out_slot->tokens[t] = 0;
 }
 
 __global__ void __launch_bounds__(256) LinearWalkKernel(

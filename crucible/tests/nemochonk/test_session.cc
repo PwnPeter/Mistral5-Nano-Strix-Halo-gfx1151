@@ -244,6 +244,7 @@ void CheckSampling() {
     assert(model.race.screen==expected);
     session.Close(1);
   };
+  constexpr bool wide=crucible::nemochonk::wave18::screen_bound_topp;  // Top-k and top-p have races of their own.
   screen(r,true);
   auto request=r;
   request.temperature=0;
@@ -254,13 +255,13 @@ void CheckSampling() {
   request=r; request.frequency_penalty=.25; screen(request,false);
   request=r; request.repetition_penalty=1.1; screen(request,false);
   request=r; request.min_p=0; screen(request,false);
-  request=r; request.top_k=5; screen(request,false);
-  request=r; request.top_p=.9; screen(request,false);
+  request=r; request.top_k=5; screen(request,wide);
+  request=r; request.top_p=.9; screen(request,wide);
   request=r; request.top_logprobs=1; screen(request,false);
   request=r; request.phases.output_sampling=crucible::sampling::Options{}; screen(request,true);
   request.phases.output_sampling->top_p=.9;
   request.phases.output_sampling->temperature=1;
-  screen(request,false);
+  screen(request,wide);
   request=r; request.phases.tool_sampling=crucible::sampling::Options{};
   request.phases.tool_start_id=7; request.phases.tool_end_id=8; screen(request,true);
   // Device arrival order differs from vocabulary order.
@@ -2460,8 +2461,9 @@ static auto PhaseRun(int slots,int spec,int lookup) {
       const MoeRoute expected=n>0 && thinking ? MoeRoute{widths[i],i==3} : MoeRoute{};
       assert(t.routes[j]==expected);
       const auto& race=t.races[j];
-      assert(race.screen==(!tool || i<2));
-      assert(race.temperature==(thinking ? .6 : tool && i<2 ? 1. : 0.));
+      const bool raced=i<2 || (i==3 && crucible::nemochonk::wave18::screen_bound_topp);  // Slot 3 samples its tools with top-k.
+      assert(race.screen==(!tool || raced) && race.wide==(tool && raced && i==3));
+      assert(race.temperature==(thinking ? .6 : tool && raced ? 1. : 0.));
       if (race.temperature) assert(race.seed==42);
     }
     auto expected=script;

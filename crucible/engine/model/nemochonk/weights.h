@@ -29,6 +29,8 @@
 #include "kernels/huffman_device.h"
 #include "kernels/strand.h"
 #include "kernels/g64.h"
+#include "kernels/dense12.h"
+#include "kernels/draft_sign_shortlist.h"
 #include "kernels/native_prefill.h"
 #include "kernels/sparse_decode.h"
 #include "trunk_device.h"
@@ -415,8 +417,25 @@ struct StreamSlotSync {
 // Build these before allocating the expert arenas. The largest transient pair
 // (the BF16 head and its host encoding) never overlaps the full resident model.
 struct LosslessMatrix {
-  Buffer words, rows, table;
+  Buffer words, rows, table, dense12;
   kernels::huffman::View view{};
+
+  // Reuse the MXFP8 upload buffer for the exact BF16 router and the rejection counter.
+  size_t PackRouter(Buffer& source) {
+    using Row = kernels::dense12::Row;
+    static_assert(kExperts < kDenseWidth && kWidth == kernels::dense12::kWidth);
+    constexpr size_t bytes = sizeof(Row) * kExperts;
+    if (!source.Data() || view.rows != kExperts || !dense12.TryAllocate(bytes)) return 0;
+    auto* raw = reinterpret_cast<uint16_t*>(source.Data());
+    auto* misses = reinterpret_cast<int*>(raw + kExperts * kWidth);
+    HIP_OK(kernels::huffman::ExpandRows(view, 0, kExperts, raw, nullptr));
+    HIP_OK(hipMemsetAsync(misses, 0, sizeof(int), nullptr));
+    HIP_OK(kernels::dense12::PackDense12(raw, reinterpret_cast<Row*>(dense12.Data()), kExperts, misses));
+    int bad;
+    Buffer::Fetch(&bad, misses, sizeof(bad));
+    if (bad) dense12.Reset();
+    return bad ? 0 : bytes;
+  }
 
   void Load(std::span<const uint16_t> raw) { Load(kernels::huffman::Pack(raw)); }
   void Load(const kernels::huffman::Packed& packed) {
@@ -563,6 +582,10 @@ class Weights {
     size_t available = 0, total = 0;
     HIP_OK(hipMemGetInfo(&available,&total));
     if (available < need) throw NemoCapacityError("insufficient GPU memory for this context");
+    // Optional Dense12 router views accelerate ProjectExact (exact/raw-BF16 paths) without
+    // consuming extra UMA in fused-Strand native decode mode where routers already use Strands.
+    pack_routers_ = wave18::dense12_lossless && (exact_ || raw_bf16_) &&
+        available - need >= (kMoe + int(exact_)) * kExperts * sizeof(kernels::dense12::Row);
     if (!exact_ && (native_prefill_ != trunk::NativePrefill::kOff || load_native_head)) {
       PackNativePrefill(shards, schema, index, offsets, native_prefill_, load_native_head || Native());
     }
@@ -665,6 +688,9 @@ class Weights {
   bool HasLossless(const std::string& key) const { return lossless_.contains(key); }
   kernels::Mx8Matrix Mx8(const std::string& key) const { return scaled_.at(key).view; }
   kernels::huffman::View Lossless(const std::string& key) const { return lossless_.at(key).view; }
+  const kernels::dense12::Row* DenseRouter(const std::string& key) const {
+    return reinterpret_cast<const kernels::dense12::Row*>(lossless_.at(key).dense12.Data());
+  }
   // Only the native mode decodes from strands.
   kernels::strand::View Strands(const std::string& key) const {
     return Native() ? strands_.at(key).view : kernels::strand::View{};
@@ -738,6 +764,18 @@ class Weights {
     Buffer::Fetch(&invalid,bad,sizeof(invalid));
     Require(!invalid,"invalid projection weight or scale");
   }
+  void LoadNativeBf16(const std::string& key, const kernels::huffman::Packed& rows, Buffer& source) {
+    lossless_[key].Load(rows);
+    if (pack_routers_ && key.ends_with(".gate"))
+      native_bytes_.bf16_routed += lossless_[key].PackRouter(source);
+    const uint64_t bytes = rows.words.size() * sizeof(uint32_t) +
+                           rows.rows.size() * sizeof(kernels::huffman::Row) + sizeof(rows.table);
+    if (key == "output") native_bytes_.bf16_head += bytes;
+    else if (key.find(".indexer.") != std::string::npos) native_bytes_.bf16_indexer += bytes;
+    else if (key.ends_with(".w_decay") || key.ends_with(".w_beta")) native_bytes_.bf16_gdp_logits += bytes;
+    else if (key.find(".attention.") != std::string::npos) native_bytes_.bf16_gdp += bytes;
+    else native_bytes_.bf16_routed += bytes;
+  }
   void PackNativePrefill(const ShardFiles& shards, Layout& schema, const Index& index,
                          const Offsets& offsets, trunk::NativePrefill mode, bool load_head) {
     const auto start = std::chrono::steady_clock::now();
@@ -794,14 +832,7 @@ class Weights {
         else if (key.find(".shared_experts.") != std::string::npos) native_bytes_.mx8_shared += bytes;
         else native_bytes_.mx8_dense += bytes;
       } else if (!e.rows.rows.empty()) {
-        lossless_[key].Load(e.rows);
-        const uint64_t bytes = e.rows.words.size() * sizeof(uint32_t) +
-                               e.rows.rows.size() * sizeof(kernels::huffman::Row) + sizeof(e.rows.table);
-        if (key == "output") native_bytes_.bf16_head += bytes;
-        else if (key.find(".indexer.") != std::string::npos) native_bytes_.bf16_indexer += bytes;
-        else if (key.ends_with(".w_decay") || key.ends_with(".w_beta")) native_bytes_.bf16_gdp_logits += bytes;
-        else if (key.find(".attention.") != std::string::npos) native_bytes_.bf16_gdp += bytes;
-        else native_bytes_.bf16_routed += bytes;
+        LoadNativeBf16(key, e.rows, source);
       }
       if (e.strands.n) {
         strands_[key].Load(e.strands);
@@ -925,6 +956,7 @@ class Weights {
         std::vector<uint16_t> raw(size_t(n)*k);
         read(name,raw.data());
         lossless_[key].Load(raw);
+        if (pack_routers_ && key.ends_with(".gate")) lossless_[key].PackRouter(source);
       }
     }
     int bad;
@@ -980,6 +1012,7 @@ class Weights {
   Buffer filters_;
   std::array<kernels::GdpWeights,kGdp> gdp_;
   std::unordered_map<std::string,ScaledMatrix> scaled_;
+  bool pack_routers_ = false;
   std::unordered_map<std::string,LosslessMatrix> lossless_;
   std::unordered_map<std::string,StrandMatrix> strands_;
   trunk::NativePrefill native_prefill_ = trunk::NativePrefill::kOff;
@@ -1038,7 +1071,20 @@ struct Scaled {
   const LinJob* sidecar=nullptr;
   kernels::strand::View strands{};
 };
-struct Lossless : kernels::huffman::View { kernels::strand::View strands{}; };
+struct Lossless : kernels::huffman::View {
+  kernels::strand::View strands{};
+  const kernels::dense12::Row* router = nullptr;
+};
+
+namespace kernels::huffman {
+// ProjectLossless passes the derived view. Preserve Huffman for larger batches and rejected rows.
+inline hipError_t ProjectExact(Lossless view, const float* x, float* y, int rows, int n, int k,
+                               uint16_t* scratch, size_t capacity, hipStream_t stream) {
+  if (wave18::dense12_lossless && view.router && rows == 1 && n == kExperts && k == kWidth)
+    return dense12::LaunchDense12Gemv(view.router, x, y, n, stream);
+  return ProjectExact(static_cast<View>(view), x, y, rows, n, k, scratch, capacity, stream);
+}
+}  // namespace kernels::huffman
 struct Plain { Lossless lossless; Quantized q8; const LinJob* sidecar=nullptr; };
 #else
 using WideLogits = BfWeight;
@@ -1144,6 +1190,8 @@ struct WeightPlan {
   Lossless head{};
 #ifdef __HIPCC__
   Quantized target_head{},target_tail{};
+  mutable Buffer draft_sign;
+  mutable bool draft_sign_ready = false;
 #endif
   Scaled input;
   AttentionWeights draft_attention;
@@ -1164,7 +1212,8 @@ struct WeightPlan {
       Require(wave7::shared_gdp && v.words && v.k==3072 && !v.mx && !(v.n%128),"missing native GDP projection");
       return Lossless{{},v};
     }
-    return Lossless{w_.Lossless(key),key=="output" ? kernels::strand::View{} : w_.Strands(key)};
+    return Lossless{w_.Lossless(key),key=="output" ? kernels::strand::View{} : w_.Strands(key),
+                    wave18::dense12_lossless && key.ends_with(".gate") ? w_.DenseRouter(key) : nullptr};
 #else
     return w_.Bf(key+".weight");
 #endif

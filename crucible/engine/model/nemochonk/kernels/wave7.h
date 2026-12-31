@@ -160,3 +160,18 @@ static_assert(NEMOCHONK_WAVE17 >= 0 && NEMOCHONK_WAVE17 <= 255);
 namespace crucible::nemochonk::wave17 {
 inline constexpr bool rabitq_head = NEMOCHONK_WAVE17 & 1;
 }  // namespace crucible::nemochonk::wave17
+
+#ifndef NEMOCHONK_WAVE18
+#define NEMOCHONK_WAVE18 255
+#endif
+static_assert(NEMOCHONK_WAVE18 >= 0 && NEMOCHONK_WAVE18 <= 255);
+namespace crucible::nemochonk::wave18 {
+inline constexpr bool load_once = NEMOCHONK_WAVE18 & 1;
+inline constexpr bool screen_bound_topp = NEMOCHONK_WAVE18 & 2;
+inline constexpr bool draft_sign_shortlist = NEMOCHONK_WAVE18 & 4;
+inline constexpr bool dense12_lossless = NEMOCHONK_WAVE18 & 8;
+inline constexpr bool long_ctx_arbiter = NEMOCHONK_WAVE18 & 16;
+inline constexpr bool select_100k_nt = NEMOCHONK_WAVE18 & 32;
+inline constexpr bool heap_align_2m = NEMOCHONK_WAVE18 & 64;
+inline constexpr bool verify_plan_v2 = NEMOCHONK_WAVE18 & 128;
+}  // namespace crucible::nemochonk::wave18

@@ -154,6 +154,69 @@ static void TestRabitq(const std::vector<uint16_t>& w, const nn::LosslessMatrix&
               size_t(kVocab) * kWidth * 2);
 }
 
+// ProjectBounded, the screen of the top-k and top-p races, against the full readout.
+static void TestBounded(const nn::LosslessMatrix& head, screen::Table* table, const std::vector<float>& h, const std::vector<float>& readout) {
+  constexpr int kStride = 3;
+  const screen::rabitq::BoundRule kinds[] = {{-15, 1.f}, {-11.5, 0}, {-16, .5f}, {0, 0}, {-2.5, 6.f}};
+  Buffer<float> sparse(size_t(kRows) * kVocab), prior(sparse.n);
+  Buffer<unsigned long long> tail(size_t(kRows) * kStride);
+  Buffer<uint32_t> work(size_t(kRows) * kWidth / 2);
+  const auto check = [&](const std::vector<float>& input, int rows, const std::vector<float>& want, bool open) {
+    Buffer<float> x(input);
+    std::vector<screen::rabitq::BoundRule> rules(rows);
+    for (int r = 0; r < rows; ++r) rules[r] = kinds[(r + rows) % std::size(kinds)];
+    NK_CHECK(hipMemset(sparse.ptr, 0x7f, sparse.n * sizeof(float)));
+    NK_CHECK(hipMemset(prior.ptr, 0x7f, prior.n * sizeof(float)));
+    NK_CHECK(hipMemset(tail.ptr, 0, tail.n * sizeof(unsigned long long)));
+    NK_CHECK(screen::ProjectBounded(head.view, table, x.ptr, prior.ptr, sparse.ptr, rows, rules.data(), tail.ptr, kStride));
+    const auto got = sparse.Get(), rough = prior.Get();
+    const auto mass = tail.Get();
+    for (size_t i = size_t(rows) * kVocab; i < got.size(); ++i)
+      if (std::bit_cast<uint32_t>(got[i]) != 0x7f7f7f7fu || std::bit_cast<uint32_t>(rough[i]) != 0x7f7f7f7fu)
+        Fail("bounded row outside the pass", rows, int(i / kVocab), int(i % kVocab), got[i], 0);
+    for (size_t i = 0; i < mass.size(); ++i)
+      if ((mass[i] != 0) != (i % kStride == 0 && int(i / kStride) < rows && rules[i / kStride].rate > 0))
+        Fail("tail of a row", rows, int(i / kStride), int(i % kStride), double(mass[i]), 0);
+    for (int r = 0; r < rows; ++r) {
+      const auto *exact = &want[size_t(r) * kVocab], *score = &got[size_t(r) * kVocab], *coarse = &rough[size_t(r) * kVocab];
+      float top = -INFINITY, best = -INFINITY;
+      for (int i = 0; i < kVocab; ++i) top = std::fmax(top, exact[i]);
+      int scored = 0;
+      double omitted = 0;
+      for (int i = 0; i < kVocab; ++i) {
+        if (!std::isfinite(coarse[i])) Fail("bounded prior", rows, r, i, coarse[i], exact[i]);
+        best = std::max(best, coarse[i]);
+        const double delta = double(exact[i]) - top;
+        if (delta < rules[r].margin) omitted += std::exp(delta * rules[r].rate);
+        if (!std::memcmp(&score[i], &exact[i], sizeof(float))) ++scored;
+        else if (score[i] != -INFINITY) Fail("bounded score", rows, r, i, score[i], exact[i]);
+        else if (!(delta < rules[r].margin)) Fail("bounded pass misses a candidate", rows, r, i, exact[i], top);
+      }
+      if (std::isfinite(top) && best != top) Fail("bounded prior winner", rows, r, -1, best, top);
+      if (std::isfinite(top) && rules[r].rate > 0 && !(omitted <= double(mass[size_t(r) * kStride]) * 0x1p-32))
+        Fail("tail below the omitted mass", rows, r, -1, double(mass[size_t(r) * kStride]) * 0x1p-32, omitted);
+      if (open && scored != kVocab) Fail("bounded pass without a bound", rows, r, -1, scored, kVocab);
+      // As above: a winner next to the huge weight can lose the race for the threshold.
+      constexpr int shard = screen::rabitq::kShardBlocks * screen::rabitq::kRabitqThreads;
+      const bool masked = int(std::find(exact, exact + kVocab, top) - exact) / shard == kHuge / shard;
+      if (!open && r > 8 && !masked && rules[r].margin == 0 && scored > kVocab / 20) Fail("bounded pass scored rows", rows, r, -1, scored, kVocab / 20);
+    }
+  };
+  for (int rows = 1; rows <= kRows; ++rows) check(h, rows, readout, false);
+  for (float bad : {NAN, INFINITY, 0x1p100f}) {
+    std::vector<float> input(h.begin(), h.begin() + 2 * kWidth);
+    input[9] = input[kWidth + 3000] = bad;
+    Buffer<float> x(input), full(sparse.n);
+    NK_CHECK(screen::Readout(head.view, x.ptr, full.ptr, 2, work.ptr));
+    check(input, 2, full.Get(), true);
+  }
+  const screen::rabitq::BoundRule wrong[] = {{1, 0}, {NAN, 0}, {-1, -1.f}, {-1, NAN}};
+  for (const auto& rule : wrong)
+    if (screen::ProjectBounded(head.view, table, sparse.ptr, prior.ptr, sparse.ptr, 1, &rule, tail.ptr, kStride) != hipErrorInvalidValue)
+      Fail("bounded rule", 1, 0, 0, rule.margin, rule.rate);
+  std::printf("PASS bounded head: 0 ULP to the full readout at 1..16 rows, each tail covers the omitted mass\n");
+}
+
 int main() {
   const auto w = Weights();
   nn::LosslessMatrix head;
@@ -230,5 +293,6 @@ int main() {
     }
   }
   TestRabitq(w, head, table.ptr, h, want);
+  TestBounded(head, table.ptr, h, want);
   std::printf("PASS native head: screened scores equal the full readout at 1..16 rows\n");
 }

@@ -94,17 +94,50 @@ inline Race TargetRace(const sampling::Options& o, bool grammar, bool logprobs) 
   Race race{};
   if (!grammar && o.temperature>0 && o.top_k==0 && o.top_p==1 && o.min_p>0 && !o.BasePenalized())
     race={o.temperature,o.temperature*(std::log(o.min_p)-1e-6),o.seed};
+  // Top-k needs its k best tokens, or a small bound on the ones it misses. Without top-k, the nucleus also depends on the
+  // mass of the whole vocabulary: exact scores down to 3e-7 of the best weight leave little of it to the bounds.
+  // Pure large top-k (k > 4 with top_p == 1 and min_p == 0) usually leaves fewer than k tokens within margin on confident
+  // draws, paying both the screen and a full readout fallback; keep it on the direct readout path.
+  const bool wide_ok = o.top_p<1 || (o.top_k>0 && (o.top_k<=4 || o.min_p>0));
+  if (wave18::screen_bound_topp && !grammar && o.temperature>0 && wide_ok && !o.BasePenalized()) {
+    race={o.temperature,std::max((o.top_k>0 ? -11.5 : -15.0)*o.temperature,kWideMargin),o.seed};
+    race.wide=true;
+    race.tail=o.top_k==0 && o.temperature>=1e-3;  // The device has 1/temperature in FP32.
+  }
   race.screen=!logprobs && ((!o.temperature && !o.BasePenalized() && !(grammar && o.DryActive()))
                             || race.temperature>0);
   return race;
 }
 
-// Lowering the maximum can bring new tokens above the min-p cutoff. In that case
+// The top-k or top-p draw from the listed tokens, or none if the tokens that are not listed could change it. Each of those
+// has a weight below exp(margin / temperature) of the best one. `seen` holds penalized logits. No penalty raises a logit,
+// so a listed token that fell below the margin counts as one that is not listed.
+inline std::optional<int> WideDraw(std::vector<sampling::Candidate> seen, double peak, unsigned long long tail,
+                                   const Race& race, const sampling::Options& o, uint64_t position) {
+  constexpr double kSlack=1e-9;  // More than the rounding of a sum of kVocab weights in any order.
+  const size_t listed=seen.size(), limit=o.top_k>0 ? o.top_k : kVocab;
+  std::erase_if(seen,[&](const auto& c) { return c.value-peak<race.margin; });
+  const size_t fallen=listed-seen.size();
+  std::sort(seen.begin(),seen.end(),sampling::Higher);
+  if (seen.size()>limit) seen.resize(limit);
+  const double floor=std::exp(race.margin/o.temperature)*(1+kSlack);
+  // All k tokens are known, or min-p excludes each unknown one and no nucleus depends on their mass.
+  if (seen.size()==limit || (o.top_p==1 && floor<o.min_p))
+    return sampling::FromCandidates(std::move(seen),o,true).KeyedSample(o.seed,position);
+  if (o.top_p==1) return std::nullopt;
+  double rest=double(limit-seen.size())*floor, sum=0;
+  if (race.tail && tail) rest=std::min(rest,double(tail)*0x1p-32+double(fallen)*floor);
+  for (auto& c : seen) sum+=c.value=std::exp((c.value-peak)/o.temperature);
+  // A small tail alone does not fix the nucleus: its last token must be the same for each total in this range.
+  return sampling::CertifiedNucleus(std::move(seen),sum*(1-kSlack),(sum+rest)*(1+kSlack),o,position,floor);
+}
+
+// Lowering the maximum can bring new tokens above the cutoff. In that case
 // request full logits from the saved hidden row. A competitor can only lose mass.
 inline std::optional<int> PacketDraw(const Packet& p, const sampling::Options& o,
                                      const sampling::PenaltyHistory& history, uint64_t position) {
-  if (o.temperature<=0 || o.min_p<=0 || o.top_k!=0 || o.top_p!=1 ||
-      p.count<=0 || p.count>Packet::capacity || o.BasePenalized() ||
+  const Race race=TargetRace(o,false,false);
+  if (!(race.temperature>0) || p.count<=0 || p.count>Packet::capacity ||
       (o.DryActive() && !history.Active())) return std::nullopt;
   std::vector<sampling::Candidate> candidates;
   candidates.reserve(p.count);
@@ -119,6 +152,7 @@ inline std::optional<int> PacketDraw(const Packet& p, const sampling::Options& o
     candidates.push_back({id,score});
   }
   if (adjusted<peak) return std::nullopt;
+  if (race.wide) return WideDraw(std::move(candidates),peak,p.tail,race,o,position);
   return sampling::FromCandidates(std::move(candidates),o).KeyedSample(o.seed,position);
 }
 }  // namespace crucible::nemochonk

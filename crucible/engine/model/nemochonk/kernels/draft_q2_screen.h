@@ -13,6 +13,7 @@
 #include "../../../gfx1151/common.h"
 #include "formats.h"
 #include "huffman_wave.h"
+#include "wave7.h"
 
 #include <cmath>
 #include <cstdint>
@@ -169,17 +170,18 @@ __global__ void __launch_bounds__(32) PackQ2G64FromQ4Kernel(const uint8_t* __res
   PackQ2Group64(float(a) * sc, float(b) * sc, row, g, width, lane, dst_codes, dst_scales);
 }
 
+constexpr int kCodeHint = wave18::load_once ? kCacheSlcDlc : kCacheDlc;
 __device__ __forceinline__ F8 Q2ScoreTile16(__amdgpu_buffer_rsrc_t codes_rsrc, const uint32_t* __restrict__ scales_u32,
                                             const uint16_t* __restrict__ x_bf16, int width, int g_pairs, int r_load,
                                             size_t sc_vt_base, uint32_t c_vt_byte, int half) {
   F8 total_acc = {};
-  Dwords4 next_c = __builtin_amdgcn_raw_buffer_load_b128(codes_rsrc, c_vt_byte, 0, 4);
+  Dwords4 next_c = __builtin_amdgcn_raw_buffer_load_b128(codes_rsrc, c_vt_byte, 0, kCodeHint);
   uint32_t next_s = scales_u32[sc_vt_base];
   for (int gp = 0; gp < g_pairs; ++gp) {
     const Dwords4 cur_c = next_c;
     const uint32_t cur_s = next_s;
     if (gp + 1 < g_pairs) {
-      next_c = __builtin_amdgcn_raw_buffer_load_b128(codes_rsrc, c_vt_byte + uint32_t(gp + 1) * 512u, 0, 4);
+      next_c = __builtin_amdgcn_raw_buffer_load_b128(codes_rsrc, c_vt_byte + uint32_t(gp + 1) * 512u, 0, kCodeHint);
       next_s = scales_u32[sc_vt_base + size_t(gp + 1) * 16u];
     }
 #pragma unroll

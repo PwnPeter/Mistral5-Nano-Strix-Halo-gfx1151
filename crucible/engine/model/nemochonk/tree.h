@@ -12,13 +12,19 @@ namespace crucible::nemochonk {
 struct Race {
   double temperature = 0, margin = 0;
   uint64_t seed = 0;
-  // Only an unmodified greedy or compact min-p draw can skip logits.
+  // Only an unmodified greedy, compact min-p, top-k or top-p draw can skip logits.
   bool screen = false;
+  bool wide = false;  // A top-k or top-p draw: its margin can reach kWideMargin, with two-bit bounds for all other rows.
+  bool tail = false;  // Its proof needs the mass that those bounds leave to the other rows.
 };
+inline constexpr double kWideMargin = -16;
 struct Packet {
   static constexpr int capacity = 1024;
   int count;
   struct Item { int id; float value; } items[capacity];
+  // For a race with a tail: an upper bound on the sum of exp((logit - peak) / temperature) over all tokens that are not
+  // listed, in units of 2^-32. Zero: not known.
+  unsigned long long tail;
 };
 
 struct DraftPair {

@@ -1,10 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="1100" height="152" viewBox="0 0 1100 152">
-  <title>Prompt 100K: 2,807 tok/s &#183; Decode (1 user): 68.3 tok/s &#183; Decode (4 users): 163.5 tok/s &#183; 100K Context: 74.3 tok/s</title>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="1100" height="156" viewBox="0 0 1100 156">
+  <title>Prompt 100K: 2,806 tok/s · Decode (1 user): 70.8 tok/s · Decode (4 users): 167.3 tok/s · 100K Context: 82.0 tok/s</title>
   <g fill="#161b22" stroke="#30363d" stroke-width="1">
-    <rect x="0.5" y="6.5" width="262" height="139" rx="12"/>
-    <rect x="279.5" y="6.5" width="262" height="139" rx="12"/>
-    <rect x="558.5" y="6.5" width="262" height="139" rx="12"/>
-    <rect x="837.5" y="6.5" width="262" height="139" rx="12"/>
+    <rect x="0.5" y="6.5" width="262" height="143" rx="12"/>
+    <rect x="279.5" y="6.5" width="262" height="143" rx="12"/>
+    <rect x="558.5" y="6.5" width="262" height="143" rx="12"/>
+    <rect x="837.5" y="6.5" width="262" height="143" rx="12"/>
+  </g>
+  <g stroke-width="3" stroke-linecap="round">
+    <line x1="20" y1="7" x2="84" y2="7" stroke="#3fb950"/>
+    <line x1="299" y1="7" x2="363" y2="7" stroke="#3fb950"/>
+    <line x1="578" y1="7" x2="642" y2="7" stroke="#58a6ff"/>
+    <line x1="857" y1="7" x2="921" y2="7" stroke="#58a6ff"/>
   </g>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
     <g font-size="13.5" font-weight="500" fill="#8b949e">
@@ -14,16 +20,16 @@
       <text x="857" y="38">100K Context</text>
     </g>
     <g font-size="35" font-weight="700" fill="#f0f6fc">
-      <text x="20" y="85">2,807<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="299" y="85">68.3<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="578" y="85">163.5<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="857" y="85">74.3<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="20" y="86">2,806<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="299" y="86">70.8<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="578" y="86">167.3<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="857" y="86">82.0<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
     </g>
     <g font-size="11.5" font-weight="500">
-      <text x="20" y="120" fill="#3fb950">3,018 peak @ 25.6K &#183; +56% vs native</text>
-      <text x="299" y="120" fill="#3fb950">79.0 code &#183; 103.2 JSON (100% native)</text>
-      <text x="578" y="120" fill="#8b949e">149.5 @ 100K (4/4) &#183; MTP &amp; DFlash-2</text>
-      <text x="857" y="120" fill="#8b949e">100% native &#183; 0.84 s Pixtral vision</text>
+      <text x="20" y="122" fill="#3fb950">3,020 peak @ 25.6K &#183; 2,816 4&#215;100K</text>
+      <text x="299" y="122" fill="#3fb950">82.9 code &#183; 106.0 JSON &#183; +23% top-p</text>
+      <text x="578" y="122" fill="#58a6ff">156.9 @ 100K (4/4) &#183; MTP &#8596; DFlash-2</text>
+      <text x="857" y="122" fill="#58a6ff">100% native &#183; 0.86 s Pixtral vision</text>
     </g>
   </g>
 </svg>

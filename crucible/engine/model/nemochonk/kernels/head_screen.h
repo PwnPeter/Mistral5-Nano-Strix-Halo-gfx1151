@@ -330,4 +330,10 @@ inline hipError_t Project(huffman::View head,Table* table,const float* x,float* 
     return rabitq::Project(NativeHead{head},&table->rabitq,table->hidden,x,rough,sparse,rows,margin);
   return ProjectHead(NativeHead{head},table,x,rough,sparse,rows,margin);
 }
+// Project with a margin for each row that can be wider, and the mass of the rows outside it: see rabitq::ProjectBounded.
+inline hipError_t ProjectBounded(huffman::View head,Table* table,const float* x,float* rough,float* sparse,int rows,
+                                 const rabitq::BoundRule* rules,unsigned long long* tail,int stride) {
+  if (head.rows!=unsigned(vocab) || !table) return hipErrorInvalidValue;
+  return rabitq::ProjectBounded(NativeHead{head},&table->rabitq,table->hidden,x,rough,sparse,rows,rules,tail,stride);
+}
 }  // namespace crucible::nemochonk::kernels::screen

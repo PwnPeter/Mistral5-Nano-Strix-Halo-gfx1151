@@ -130,6 +130,21 @@ __host__ __device__ inline DsaU32x4 LoadScores(const float* scores, int p, int n
   return raw;
 }
 
+// Final-pass non-temporal score reader for long-context (>= 32K) second-sweep selection:
+// avoids leaving dead 100K score lines sticky in Strix Halo's 32 MiB MALL/LLC.
+__host__ __device__ inline DsaU32x4 LoadScoresFinal(const float* scores, int p, int n, bool nt) {
+#if defined(__HIP_DEVICE_COMPILE__) && (!defined(NEMOCHONK_WAVE18) || (NEMOCHONK_WAVE18 & 32))
+  if (nt && p + 4 <= n && ((reinterpret_cast<uintptr_t>(scores + p) & 15u) == 0u)) {
+    typedef uint32_t NtU32x4 __attribute__((ext_vector_type(4), may_alias));
+    const NtU32x4 v = __builtin_nontemporal_load(reinterpret_cast<const NtU32x4*>(scores + p));
+    return DsaU32x4{v[0], v[1], v[2], v[3]};
+  }
+#else
+  (void)nt;
+#endif
+  return LoadScores(scores, p, n);
+}
+
 // A block scores 16 queries against 256 keys. The eight waves share the
 // packed query fragments in LDS, and each fragment feeds two key tiles.
 // Split each 32-byte fragment into two contiguous 16-byte LDS planes.
@@ -1172,10 +1187,11 @@ __global__ void __launch_bounds__(256)
   uint32_t* my_key = my_pos + split_cap;
   const float* row = scores + size_t(r) * size_t(batch.context);
 
+  const bool final_nt = batch.context >= 32768;
   unsigned local_gt = 0u, local_eq = 0u;
   for (int base = lo; base < hi; base += 1024) {
     const int p = base + 4 * tid;
-    const auto raw = p < hi ? LoadScores(row, p, hi) : DsaU32x4{};
+    const auto raw = p < hi ? LoadScoresFinal(row, p, hi, final_nt) : DsaU32x4{};
     unsigned keys[4], gt_flags = 0u, eq_flags = 0u;
 #pragma unroll
     for (int z = 0; z < 4; ++z) {

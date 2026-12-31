@@ -1,12 +1,44 @@
 // gfx11 raw-buffer loads. The compiler's non-temporal pointer hint is a separate interface.
 #pragma once
 
-#include <hip/hip_runtime.h>
-
 #include <cstdint>
+
+#ifdef __HIPCC__
+#include <hip/hip_runtime.h>
+#endif
 
 namespace crucible {
 
+// *p for a weight that a pass reads once. The load can hit the last-level cache but leaves nothing in it, so the weights
+// of a pass do not push out its activations and states. The lanes should take whole cache lines together. Weights that
+// several blocks of a launch share need the cache: load them plainly.
+// Adapted from gufo-org/gufo #2704 (nemochonk_load_once.hpp). Copyright (c) 2026 gufo contributors, MIT License: the full
+// notice is in model/nemochonk/kernels/rabitq_screen.h.
+template <class T>
+#ifdef __HIPCC__
+__device__ __forceinline__
+#else  // A host test reads the same function.
+inline
+#endif
+T LoadOnce(const T* p) {
+  static_assert(sizeof(T) % 4 == 0);
+#if defined(__HIP_DEVICE_COMPILE__)
+  T v;
+  if constexpr (sizeof(T) == 4) {
+    const uint32_t w = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
+    __builtin_memcpy(&v, &w, sizeof(T));
+  } else {
+    typedef uint32_t Words __attribute__((ext_vector_type(sizeof(T) / 4), may_alias));
+    const Words w = __builtin_nontemporal_load(reinterpret_cast<const Words*>(p));
+    __builtin_memcpy(&v, &w, sizeof(T));
+  }
+  return v;
+#else
+  return *p;
+#endif
+}
+
+#ifdef __HIPCC__
 typedef unsigned int U32x4 __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ uint4 LoadNT(const void* p) {
@@ -37,5 +69,6 @@ __device__ __forceinline__ U32x4 LoadB128(__amdgpu_buffer_rsrc_t resource, uint3
   static_assert(Hint >= 0 && Hint <= 7, "gfx11 load modifiers use three bits");
   return __builtin_amdgcn_raw_buffer_load_b128(resource, lane_bytes, uniform_bytes, Hint);
 }
+#endif
 
 }  // namespace crucible

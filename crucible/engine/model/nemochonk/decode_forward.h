@@ -349,8 +349,6 @@ template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWei
 
 inline void Network::DraftScores(float* logits,int rows,const float* h) {
   const float* hidden=h ? h : a_->feedback;
-  const auto head=DraftHeadMatrix();
-  HIP_OK(kernels::g64::Draft(head,hidden,logits,rows,kVocab));
   // Rollback truncates logit_rows_ to the accepted prefix. Never rank
   // tail tokens with a rejected row or advance the target sampler.
   const float* prior = nullptr;
@@ -361,6 +359,22 @@ inline void Network::DraftScores(float* logits,int rows,const float* h) {
     Require(logit_rows_>0,"proposal needs a target row");
     prior = a_->logits+(compacted_ ? 0 : logit_rows_-1)*kVocab;
   }
+  if constexpr (wave18::draft_sign_shortlist && kVocab == kernels::draft_sign::kRows &&
+                kWidth == kernels::draft_sign::kWidth) {
+    namespace sign = kernels::draft_sign;
+    auto& storage = plan_.draft_sign;
+    if (rows <= 8 && (storage.Data() || storage.TryAllocate(sizeof(sign::ShortlistTable)))) {
+      auto* table = reinterpret_cast<sign::ShortlistTable*>(storage.Data());
+      if (!plan_.draft_sign_ready) {
+        HIP_OK(sign::Build(ScreenFullMatrix(), table));
+        plan_.draft_sign_ready = true;
+      }
+      HIP_OK(sign::Score(table, ScreenFullMatrix(), hidden, logits, rows));
+      return;
+    }
+  }
+  const auto head=DraftHeadMatrix();
+  HIP_OK(kernels::g64::Draft(head,hidden,logits,rows,kVocab));
   HIP_OK(kernels::g64::DraftScreenBands(ScreenFullMatrix(),hidden,logits,prior,head.n,rows,true));
 }
 
@@ -436,20 +450,34 @@ inline void Network::ReadHead(const float* h,float* y,int rows) {
 // excludes the entire band. Store coarse scores as the draft prior and
 // put only exact scores in the selection buffer. Never expose either
 // through Logits(). An ineligible row sends the whole batch to Readout.
+// The packets hold the tail masses of wide races, and SelectTarget and
+// BatchHead only write their items. Without a mass, the tail must be zero.
 inline const float* Network::TargetScores(const float* h,float* prior,int rows) {
   static_assert(sizeof(a_->x)>=kernels::screen::max_rows*kVocab*sizeof(float));
+  const bool wide=wave17::rabitq_head && wave18::screen_bound_topp && native_;
   double margin=0;
+  bool tail=false;
+  kernels::screen::rabitq::BoundRule rules[kernels::screen::max_rows];
   screened_=rows<=(native_ ? kernels::screen::max_rows : 8);
-  for (int i=0;i<rows && screened_;++i) {
+  for (int i=0;i<rows;++i) {
     const auto& race=pass_ ? pass_->races[i] : slot_->race;
-    screened_=race.screen && race.margin>=-6 && race.margin<=0;
+    tail|=race.tail;
+    screened_=screened_ && race.screen && race.margin>=(race.wide && wide ? kWideMargin : -6) && race.margin<=0;
+    if (!screened_) continue;
     margin=std::min(margin,race.margin);
+    rules[i]={race.margin,race.tail ? float(1/race.temperature) : 0};
   }
+  const auto clear=[&] { if (tail) HIP_OK(hipMemsetAsync(a_->gpu.packets,0,rows*sizeof(Packet),nullptr)); };
   if (!screened_) {
-    ReadHead(h,prior,rows);
+    ReadHead(h,prior,rows);  // Its scratch overlaps the packets.
+    clear();
     return prior;
   }
-  if (native_) HIP_OK(kernels::screen::Project(plan_.head,Screen(),h,prior,a_->x,rows,margin));
+  clear();
+  if (wide && (tail || margin<-6))
+    HIP_OK(kernels::screen::ProjectBounded(plan_.head,Screen(),h,prior,a_->x,rows,rules,&a_->gpu.packets->tail,
+                                           sizeof(Packet)/sizeof(a_->gpu.packets->tail)));
+  else if (native_) HIP_OK(kernels::screen::Project(plan_.head,Screen(),h,prior,a_->x,rows,margin));
   else HIP_OK(kernels::screen::Project(plan_.target_head,plan_.target_tail,Screen(),h,prior,a_->x,rows,margin));
   return a_->x;
 }

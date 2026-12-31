@@ -79,12 +79,29 @@ inline void Network::DraftRows(const gpu::Pass& p,int m) {
   }
   if (exact_) gpu::ExactHead(plan_.head,a_->hidden,Scores(),m);
   else {
-    const auto head=DraftHeadMatrix();
-    HIP_OK(kernels::g64::Draft(head,a_->hidden,Scores(),m,kVocab));
-    // The contextual tail must see the last committed target row, not
-    // the last row that happened to occupy the shared result buffer.
-    HIP_OK(kernels::g64::DraftScreenBands(ScreenFullMatrix(),a_->hidden,Scores(),
-                                          DevicePass()->prior,head.n,m));
+    bool shortlisted = false;
+    if constexpr (wave18::draft_sign_shortlist && kVocab == kernels::draft_sign::kRows &&
+                  kWidth == kernels::draft_sign::kWidth) {
+      namespace sign = kernels::draft_sign;
+      auto& storage = plan_.draft_sign;
+      if (m <= 8 && (storage.Data() || storage.TryAllocate(sizeof(sign::ShortlistTable)))) {
+        auto* table = reinterpret_cast<sign::ShortlistTable*>(storage.Data());
+        if (!plan_.draft_sign_ready) {
+          HIP_OK(sign::Build(ScreenFullMatrix(), table));
+          plan_.draft_sign_ready = true;
+        }
+        HIP_OK(sign::Score(table, ScreenFullMatrix(), a_->hidden, Scores(), m));
+        shortlisted = true;
+      }
+    }
+    if (!shortlisted) {
+      const auto head=DraftHeadMatrix();
+      HIP_OK(kernels::g64::Draft(head,a_->hidden,Scores(),m,kVocab));
+      // The contextual tail must see the last committed target row, not
+      // the last row that happened to occupy the shared result buffer.
+      HIP_OK(kernels::g64::DraftScreenBands(ScreenFullMatrix(),a_->hidden,Scores(),
+                                            DevicePass()->prior,head.n,m));
+    }
   }
   gpu::SelectDraft(&a_->gpu,Scores(),m,DevicePass(),p.sampled,!native_);
 }
@@ -754,8 +771,11 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
     auto& arb = dflash_gpu_->Arbiter(r.slot);
     const bool hybrid_on = dflash_gpu_->HybridEnabled() && !exact_;
     const bool stale_slot = dflash_gpu_->IsStale(r.slot);
+    const bool long_ctx_mtp = ShouldUseMtpForLongContext(
+        r.pos, dflash_gpu_->LongCtxMtpMin(), hybrid_on, r.mtp, exact_);
     if (hybrid_on) arb.ObservePhase(r.token, r.thinking || r.use_mtp_draft);
-    if (hybrid_on && r.mtp && r.lookup.empty() && r.depth > 0 && (r.use_mtp_draft || stale_slot || arb.UseMtp()) &&
+    if (hybrid_on && r.mtp && r.lookup.empty() && r.depth > 0 &&
+        (r.use_mtp_draft || stale_slot || long_ctx_mtp || arb.UseMtp()) &&
         r.pos <= cap_ - 2) {
       struct HybridTapGuard {
         Network& net;

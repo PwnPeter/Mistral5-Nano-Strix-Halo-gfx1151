@@ -91,7 +91,7 @@ gfx1151() {  # SOURCE OUTPUT: compile the GPU code of a source to assembly
   local rocm=$build/core-10.2
   "$LLVM/bin/clang++" -x hip --cuda-device-only --offload-arch=gfx1151 --no-gpu-bundle-output -std=c++20 -O3 -w -S -mcode-object-version=6 \
     --rocm-path="$rocm" --hip-path="$rocm" --hip-version=10.2.0 --rocm-device-lib-path="$rocm/lib/llvm/amdgcn/bitcode" \
-    -D__HIP_PLATFORM_AMD__ -DMODULAR_BUILD=1 -DNEMOCHONK_PREFILL_16K=1 -DNEMOCHONK_WAVE16="${NEMOCHONK_WAVE16:-255}" -DNEMOCHONK_WAVE17="${NEMOCHONK_WAVE17:-255}" -isystem "$rocm/include" -isystem "$tests/compat/macos" \
+    -D__HIP_PLATFORM_AMD__ -DMODULAR_BUILD=1 -DNEMOCHONK_PREFILL_16K=1 -DNEMOCHONK_WAVE16="${NEMOCHONK_WAVE16:-255}" -DNEMOCHONK_WAVE17="${NEMOCHONK_WAVE17:-255}" -DNEMOCHONK_WAVE18="${NEMOCHONK_WAVE18:-255}" -isystem "$rocm/include" -isystem "$tests/compat/macos" \
     -include "$tests/compat/compat.h" -include hip/hip_runtime.h -include "$tests/isa/prelude.h" \
     -o "$2" "$1"
 }

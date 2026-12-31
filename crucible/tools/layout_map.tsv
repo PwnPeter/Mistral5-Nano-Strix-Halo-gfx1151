@@ -558,6 +558,8 @@ engine/model/nemochonk/decode_rows.h	engine/model/nemochonk/decode_rows.h	model/
 engine/model/nemochonk/fused_decode.h	engine/model/nemochonk/fused_decode.h	model/nemochonk	Joint projection grids and residual updates.	Tests: tests/nemochonk/test_ops.hip.
 engine/model/nemochonk/native_fused.h	engine/model/nemochonk/native_fused.h	model/nemochonk	Fused decode kernels of the native mode: GDP update, shared FFN with the expert output, and dense FFN.	Tests: tests/nemochonk/test_native_fused.hip.
 engine/model/nemochonk/kernels/expert_scales.h	engine/model/nemochonk/kernels/expert_scales.h	model/nemochonk/kernels	Lossless UE8M0 code packing and escape handling.	Tests: tests/nemochonk/test_loader.cc.
+engine/model/nemochonk/kernels/draft_sign_shortlist.h	engine/model/nemochonk/kernels/draft_sign_shortlist.h	model/nemochonk/kernels	MTP sign shortlist and indexed Q4 draft rescoring.	Tests: tests/nemochonk/test_draft_sign_shortlist.cc.
+engine/model/nemochonk/kernels/dense12.h	engine/model/nemochonk/kernels/dense12.h	model/nemochonk/kernels	Lossless BF16 router packing and Wave32 decode.	Tests: tests/nemochonk/test_dense12.cc.
 engine/model/nemochonk/kernels/head_screen.h	engine/model/nemochonk/kernels/head_screen.h	model/nemochonk/kernels	Certified candidate bounds and exact rescoring.	Tests: tests/nemochonk/kernel_g64.hip.
 engine/model/nemochonk/kernels/rabitq_screen.h	engine/model/nemochonk/kernels/rabitq_screen.h	model/nemochonk/kernels	Three-stage RaBitQ screen of the native head with exact BF16 rescoring, and its scalar host reference.	Tests: tests/nemochonk/test_rabitq_screen.cc and tests/nemochonk/test_native_head.hip.
 engine/model/nemochonk/kernels/batch_decode.h	engine/model/nemochonk/kernels/batch_decode.h	model/nemochonk/kernels	Grouped expert decode for up to 32 rows.	Tests: tests/nemochonk/kernel_batch_decode.hip.
@@ -652,6 +654,8 @@ engine/ffi/muse_glimmer_backend.cc	engine/ffi/muse_glimmer_backend.cc	ffi	Host p
 engine/ffi/muse_glimmer_ffi.hip	engine/ffi/muse_glimmer_ffi.hip	ffi	Real gfx1151 HIP plugin backend for libcrucible_muse_glimmer.so (linear + batched tree DFlash 2).	CMake target crucible_plugin_muse_glimmer.
 engine/gfx1151/limits.h	engine/gfx1151/limits.h	gfx1151	Model-neutral row, stream and launch limits and the EXL3 Hadamard norm.	New file; tests/test_layering.py.
 engine/gfx1151/graph.h	engine/gfx1151/graph.h	gfx1151	HIP graph instantiation with ROCm 10.2 null-stream query barrier submit.	Tests: tests/paged_slabs_raii_host_test.hip.
+engine/gfx1151/heap_align.h	engine/gfx1151/heap_align.h	gfx1151	2 MiB huge-page alignment guard for session/dynamic GPU allocations on gfx1151 UMA (MIT gufo #2725).	Tests: tests/nemochonk/test_w18_long_ctx.cc.
+engine/model/nemochonk/long_ctx_arbiter.h	engine/model/nemochonk/long_ctx_arbiter.h	model/nemochonk	Long-context DFlash-2/MTP hybrid handoff and Wave 18 decode feature flags.	Tests: tests/nemochonk/test_w18_long_ctx.cc.
 engine/exl3/lin_view.h	engine/exl3/lin_view.h	exl3	Device pointer view of one loaded linear weight (Lin).	New file, from model/flashnext/model.h.
 engine/layers/weight_views.h	engine/layers/weight_views.h	layers	Device pointer view of one hyper-connection site (Hc); it includes the linear view.	New file, from model/flashnext/model.h.
 engine/layers/qsa_numerics.h	engine/layers/qsa_numerics.h	layers	QSA storage formats that the environment selects (Flash-Next and Qwen4).	New file, from numerics.h; tests/cache_storage_test.cpp.

@@ -1,4 +1,4 @@
-# Build & Verification Guide — Mistral 5 Nano 95B (`gfx1151`, v1.4.0)
+# Build & Verification Guide — Mistral 5 Nano 95B (`gfx1151`, v1.5.0)
 
 ## 1. Prerequisites
 
@@ -14,7 +14,7 @@
 ./build_fedora.sh --plan --tests
 
 # Build release serving image + GPU verification image (cap BUILD_JOBS to protect host RAM)
-TAG=localhost/mistral5-nano-gfx1151:v1.4.0 BUILD_JOBS=4 ./build_fedora.sh --tests
+TAG=localhost/mistral5-nano-gfx1151:v1.5.0 BUILD_JOBS=4 ./build_fedora.sh --tests
 ```
 
 Verify static repository invariants without touching any GPU:
@@ -28,16 +28,17 @@ Verify static repository invariants without touching any GPU:
 )
 ```
 
-## 3. Run GPU Unit Tests & Exact 262,144-Vocab Perplexity Gate
+## 3. Strict Spill Audit, GPU Unit Tests & Exact 262,144-Vocab Perplexity Gate
 
 ```bash
 podman run --rm --network=none \
   --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --security-opt seccomp=unconfined \
   -v /path/to/model:/models:ro \
-  localhost/mistral5-nano-gfx1151:v1.4.0-tests \
+  localhost/mistral5-nano-gfx1151:v1.5.0-tests \
   bash -lc '
-    ./nemochonk_gpu_tests && \
+    python3 /src/tools/kernel_regs.py check-spills --strict /build/lib/libcrucible_nemochonk.so && \
+    ./nemochonk_native_head_gpu && \
     ./nemochonk_dflash2_gpu && \
     ./nemochonk_tree_gpu /models && \
     ./nemochonk_native_model_gpu /models && \
@@ -45,23 +46,23 @@ podman run --rm --network=none \
   '
 ```
 
-Expected v1.4.0 gates: `0` GPU test failures across all suites (`24/24` runnable binaries including `RaBitQ 0 ULP` and `nemochonk_tree_gpu /models`), `0` VGPR/SGPR spills across `1,018` kernels, exact 262,144-vocab PPL `PASS` (`prose top-5 99.93%`, `code top-5 100.00%`, `code median KL 0.00033`).
+Expected v1.5.0 gates: `0` GPU test failures across all suites (`24/24` runnable binaries including `RaBitQ 0 ULP`, `ScreenBoundKernel 0 ULP`, `nemochonk_dflash2_gpu`, and `nemochonk_tree_gpu /models`), `0` VGPR/SGPR spills across `1,028` kernels, `27/27` CTest host tests passing (`0` skipped), exact 262,144-vocab PPL `PASS` (`prose top-5 99.93%`, `code top-5 100.00%`, `code median KL 0.00033`).
 
-## 4. Launch Serving Container (MTP, DFlash-2, or DFlash-2 Tree)
+## 4. Launch Serving Container (MTP or Zero-Latency DFlash-2 Hybrid)
 
-**Default MTP mode** (zero extra weights, `66.4 GiB` base, best 1-user 100K & cold prefill):
+**Default MTP mode** (zero extra weights, `66.4 GiB` base, best 1-user code `82.9 tok/s` & 100K PP `2,806 tok/s`):
 
 ```bash
 podman run --rm --name mistral5-nano \
   --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
   -v /path/to/model:/models:ro \
-  localhost/mistral5-nano-gfx1151:v1.4.0 \
+  localhost/mistral5-nano-gfx1151:v1.5.0 \
   /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
   --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check
 ```
 
-**Optional DFlash-2 Hybrid mode** (`69.4 GiB` base, best 4-user 100K `149.5 tok/s`; add `--dflash-tree` for `163.5` peak C4 & `0.84 s` vision):
+**Zero-Latency DFlash-2 Hybrid mode** (`69.4 GiB` base, automatic 24K+ long-ctx MTP handoff, best 4-user 100K `156.9 tok/s`; add `--dflash-tree` for `0.86 s` vision):
 
 ```bash
 podman run --rm --name mistral5-nano \
@@ -69,7 +70,7 @@ podman run --rm --name mistral5-nano \
   --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
   -v /path/to/model:/models:ro \
   -v /path/to/dflash2:/dflash:ro \
-  localhost/mistral5-nano-gfx1151:v1.4.0 \
+  localhost/mistral5-nano-gfx1151:v1.5.0 \
   /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
   --dflash /dflash --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check
 ```

@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // The math of the three-stage head screen, on its scalar reference: the rotation and the two scales keep every product, no
-// row that can win is missing, and each score that it returns has the bits of the full readout.
+// row that can win is missing, and each score that it returns has the bits of the full readout. For the wide races: no
+// two-bit bound is below its score, the tail covers the omitted mass, and a draw from a packet is the draw from all logits.
 // clang++ -std=c++20 -O2 tests/nemochonk/test_rabitq_screen.cc -o test-rabitq-screen
+#ifdef __APPLE__
+extern "C" char** environ;  // The engine's switches take it from unistd.h, which only has it on Linux.
+#endif
+#include "../../engine/ffi/nemochonk_sampling.h"
+#include "../../engine/gfx1151/cache_hints.h"
 #include "../../engine/model/nemochonk/kernels/rabitq_screen.h"
 
 #include <bit>
@@ -17,7 +23,21 @@ namespace rq = screen::rabitq;
 constexpr int kWidth = screen::kScreenWidth;
 using Vec = std::vector<float>;
 std::mt19937 rng(0x5ab17);
-std::normal_distribution<float> normal;
+// Portable deterministic Box-Muller normal so libstdc++ and libc++ draw identical fixtures.
+struct PortableNormal {
+  bool cached = false;
+  float spare = 0.f;
+  float operator()(std::mt19937& g) {
+    if (cached) { cached = false; return spare; }
+    const double u1 = (double(g()) + 0.5) / 4294967296.0;
+    const double u2 = (double(g()) + 0.5) / 4294967296.0;
+    const double r = std::sqrt(-2.0 * std::log(u1));
+    const double theta = 6.28318530717958647692 * u2;
+    spare = float(r * std::sin(theta));
+    cached = true;
+    return float(r * std::cos(theta));
+  }
+} normal;
 
 void Check(bool ok, const char* what, double got = 0, double want = 0) {
   if (ok) return;
@@ -176,7 +196,11 @@ Vec Toward(Head& head, std::initializer_list<int> rows, float size, const Vec* s
 void TestScreen() {
   auto head = Model(kRows, 0.5f);
   std::fill_n(head.Row(kZero), kWidth, 0);
-  for (int i = 0; i < kWidth; ++i) head.Row(kTiny)[i] = format::Bfloat(std::ldexp(normal(rng), -int(rng() % 87) - 25));
+  for (int i = 0; i < kWidth; ++i) {
+    const float z = normal(rng);
+    const int exp = -int(rng() % 87) - 25;
+    head.Row(kTiny)[i] = format::Bfloat(std::ldexp(z, exp));
+  }
   auto spike = head.Get(kSpike);
   spike[5] = 40;  // All of its length in one column.
   head.Set(kSpike, spike);
@@ -199,14 +223,23 @@ void TestScreen() {
   }
   for (float& v : shape) v /= float(std::sqrt(size));
   const auto plain = rq::host::BuildHost(head.w.data(), kRows), fitted = rq::host::BuildHost(head.w.data(), kRows, gain.data());
+  const auto make_inputs = [&](const Vec* columns) {
+    std::vector<Vec> out{Toward(head, {kTieA}, 25, columns), Toward(head, {kNearA}, 25, columns), Toward(head, {kNearB, 17}, 30, columns),
+                         Toward(head, {kDouble}, 25, columns), Toward(head, {kTieA, kNearA}, 18, columns)};
+    for (int i = 0; i < 7; ++i) {
+      const int r0 = int(rng() % kRows), r1 = int(rng() % kRows);
+      out.push_back(Toward(head, {r0, r1}, 25, columns));
+    }
+    return out;
+  };
+  const auto equal_inputs = make_inputs(nullptr);
+  const auto shaped_inputs = make_inputs(&shape);
   double exact[3];
   for (int variant : {0, 1, 2}) {
     const char* name[] = {"equal inputs", "shaped inputs", "shaped inputs, norm fit"};
     const auto& index = variant == 2 ? fitted : plain;
     const auto* columns = variant ? &shape : nullptr;
-    std::vector<Vec> inputs{Toward(head, {kTieA}, 25, columns), Toward(head, {kNearA}, 25, columns), Toward(head, {kNearB, 17}, 30, columns),
-                            Toward(head, {kDouble}, 25, columns), Toward(head, {kTieA, kNearA}, 18, columns)};
-    for (int i = 0; i < 7; ++i) inputs.push_back(Toward(head, {int(rng() % kRows), int(rng() % kRows)}, 25, columns));
+    auto inputs = variant ? shaped_inputs : equal_inputs;
     for (double margin : {0., -6.}) {
       Totals n;
       for (const auto& x : inputs) Screen(head, index, x, margin, &n);
@@ -279,6 +312,209 @@ void TestFailClosed() {
   std::puts("PASS inputs and rows without a bound: exact scores, finite prior");
 }
 
+template <class T> void CheckLoads() {
+  alignas(16) uint32_t words[32];
+  for (uint32_t& w : words) w = uint32_t(rng());
+  const auto* p = reinterpret_cast<const T*>(words);
+  for (size_t i = 0; i < sizeof(words) / (sizeof(T)); ++i) {
+    const T got = crucible::LoadOnce(p + i);
+    Check(!std::memcmp(&got, reinterpret_cast<const char*>(words) + i * sizeof(T), sizeof(T)), "LoadOnce", double(i));
+  }
+}
+void TestLoadOnce() {
+  struct Two { float x, y; };
+  struct alignas(16) Four { uint32_t v[4]; };
+  CheckLoads<uint32_t>(), CheckLoads<float>(), CheckLoads<Two>(), CheckLoads<Four>();
+  std::puts("PASS LoadOnce: the bits of a plain load");
+}
+
+Vec Scores(const Head& head, const Vec& x) {
+  Vec want(head.rows);
+  for (int r = 0; r < head.rows; ++r) want[r] = head.Score(x.data(), r);
+  return want;
+}
+// The screen of a wide race against the scores of all rows. Returns the tail, in weights of the best row.
+double WideScreen(const Head& head, const rq::host::Index& index, const Vec& x, const Vec& want, double margin, float rate, Vec& got,
+                  size_t* bounds, int* scored) {
+  Vec prior(head.rows, NAN);
+  got.assign(head.rows, NAN);
+  float top = -INFINITY;
+  for (float v : want) if (v > top) top = v;
+  unsigned long long units = 0;
+  *scored = rq::host::ScreenHost(index, x.data(), margin, prior.data(), got.data(), [&](int r) { return want[r]; }, rate, &units).exact;
+  const auto a = rq::host::RotateHost(rq::host::ScaleHost(x.data(), index.factors.inverse, index.factors.mean, 1 / rq::kMeanScale));
+  float square = 0, peak = 0;
+  for (float v : a) square = fmaf(v, v, square), peak = std::max(peak, std::fabs(v));
+  const float add = rq::Allowance(index.slack[2][0], index.slack[2][1], sqrtf(square), peak / rq::kInputMax);
+  double omitted = 0;
+  for (int r = 0; r < head.rows; ++r) {
+    if (got[r] == -INFINITY && !Same(want[r], got[r])) {
+      // An omitted row leaves its two-bit estimate in prior.
+      Check(want[r] <= prior[r] + index.scales[r].f[2] * add, "a two-bit bound is below the score", prior[r], want[r]);
+      ++*bounds;
+      Check(double(want[r]) - top < margin, "a wide race misses a candidate", want[r], top);
+    } else Check(Same(got[r], want[r]), "a wide score differs from the readout", got[r], want[r]);
+    if (double(want[r]) - top < margin) omitted += std::exp((double(want[r]) - top) * rate);
+  }
+  const double tail = double(units) * 0x1p-32;
+  if (std::isfinite(top)) Check(omitted <= tail, "the tail does not cover the omitted rows", tail, omitted);
+  return tail;
+}
+
+void TestWideBounds() {
+  size_t bounds = 0;
+  int scored = 0;
+  for (float common : {0.f, 0.5f, 3.f}) {
+    auto head = Model(2560, common);
+    std::fill_n(head.Row(kZero), kWidth, 0);
+    auto spike = head.Get(kSpike);
+    spike[5] = 40;
+    head.Set(kSpike, spike);
+    const auto index = rq::host::BuildHost(head.w.data(), head.rows);
+    std::vector<Vec> inputs{Gaussian(), Toward(head, {kSpike}, 25), Toward(head, {kZero + 1, 17}, 40), Toward(head, {33}, 300)};
+    inputs.push_back(inputs[2]);
+    inputs.back()[2953] = 3000;  // One large value.
+    inputs.push_back(inputs[3]);
+    for (float& v : inputs.back()) v = -v;
+    // The worst case of the two-bit codes would be an input along the error of one row. The mean of all rows is another.
+    Vec mean(kWidth);
+    for (int r = 0; r < head.rows; ++r) for (int i = 0; i < kWidth; ++i) mean[i] += format::Expand(head.Row(r)[i]);
+    inputs.push_back(mean);
+    Vec got;
+    for (const auto& x : inputs) {
+      const auto want = Scores(head, x);
+      for (const auto& [margin, rate] : {std::pair{0., 1.f}, {-11.5, 1.f}, {-16., 1.f}, {-12., 1.25f}})
+        WideScreen(head, index, x, want, margin, rate, got, &bounds, &scored);
+    }
+    for (float bad : {NAN, INFINITY, 1e30f}) {
+      auto x = inputs[2];
+      x[7] = bad;
+      WideScreen(head, index, x, Scores(head, x), -15, 1, got, &bounds, &scored);
+      Check(scored == head.rows, "a wide race screened an input without a bound", scored);
+    }
+  }
+  Check(bounds > 50000, "the fixture leaves too few bounds", double(bounds));
+  Check(rq::TailUnits(0) == 1 && rq::TailWeight(true, 1e30f, 0, {-15, 1}) >= std::exp(-15.) * (1 - 1e-6), "tail units");
+  std::printf("PASS wide races: 0 of %zu two-bit bounds below the score, each tail covers the omitted mass\n", bounds);
+}
+
+namespace nn = crucible::nemochonk;
+namespace sampling = crucible::sampling;
+// The packet that SelectTarget makes of a screened row. The device lists the tokens in any order.
+nn::Packet Pack(const Vec& scores, double margin, unsigned long long tail) {
+  nn::Packet p{};
+  p.tail = tail;
+  const double top = *std::max_element(scores.begin(), scores.end());
+  std::vector<int> ids(scores.size());
+  for (size_t i = 0; i < ids.size(); ++i) ids[i] = int(i);
+  std::shuffle(ids.begin(), ids.end(), rng);
+  for (int id : ids) {
+    if (double(scores[id]) - top < margin) continue;
+    if (p.count < nn::Packet::capacity) p.items[p.count] = {id, scores[id]};
+    ++p.count;
+  }
+  return p;
+}
+sampling::Options Filters(double temperature, int top_k, double top_p, double min_p) {
+  sampling::Options o;
+  o.temperature = temperature, o.top_k = top_k, o.top_p = top_p, o.min_p = min_p, o.seed = 0x5eed;
+  return o;
+}
+
+// From a hidden row to the token, against the draw from the logits of the whole vocabulary.
+void TestWideDraws() {
+  constexpr int kDraws = 200;
+  if constexpr (!nn::wave18::screen_bound_topp) return;
+  auto head = Model(2560, 0.5f);
+  const auto index = rq::host::BuildHost(head.w.data(), head.rows);
+  std::vector<Vec> inputs, scores;
+  for (float size : {14.f, 18.f, 22.f, 26.f, 34.f})
+    for (int i = 0; i < 2; ++i) inputs.push_back(Toward(head, {int(rng() % head.rows), int(rng() % head.rows)}, size));
+  for (const auto& x : inputs) scores.push_back(Scores(head, x));
+  // Pure large top-k (k > 4 without top_p or min_p) bypasses the wide screen to avoid fallback overhead.
+  Check(!nn::TargetRace(Filters(1., 40, 1., 0.), false, false).screen, "pure large top_k skips wide screen");
+  struct Case { const char* name; int top_k; double top_p, min_p; } cases[] = {
+      {"top_k 4", 4, 1, 0}, {"top_p 0.95", 0, .95, 0}, {"top_k 40, top_p 0.95, min_p 0.05", 40, .95, .05},
+      {"top_k 40, min_p 0.05", 40, 1, .05}, {"top_p 0.9, min_p 0.02", 0, .9, .02}, {"top_k 1", 1, 1, 0}, {"top_p 0", 0, 0, 0}};
+  for (const auto& c : cases) {
+    int proven = 0, full = 0;
+    for (double temperature : {.3, .7, 1., 1.6})
+      for (size_t input = 0; input < inputs.size(); ++input) {
+        const auto o = Filters(temperature, c.top_k, c.top_p, c.min_p);
+        const auto race = nn::TargetRace(o, false, false);
+        Check(race.screen && race.wide && race.margin >= nn::kWideMargin && race.margin < 0, "race", race.margin);
+        Vec got, logits(nn::kVocab, -INFINITY);
+        size_t bounds = 0;
+        int scored = 0;
+        std::copy(scores[input].begin(), scores[input].end(), logits.begin());
+        const float rate = race.tail ? float(1 / temperature) : 0;
+        const double tail = WideScreen(head, index, inputs[input], scores[input], race.margin, rate, got, &bounds, &scored);
+        const auto p = Pack(got, race.margin, race.tail ? (unsigned long long)(tail * 0x1p32) : 0);
+        const auto all = sampling::FromLogits(logits, o);
+        for (int position = 0; position < kDraws; ++position) {
+          const auto token = nn::PacketDraw(p, o, {}, position);
+          if (!token) { full += kDraws; break; }  // The proof does not depend on the noise.
+          ++proven;
+          Check(*token == all.KeyedSample(o.seed, position), c.name, *token, all.KeyedSample(o.seed, position));
+          if (position < 2) Check(*token == sampling::Draw(logits, o, {}, position), c.name, *token);
+        }
+      }
+    Check(proven >= kDraws, "no packet proves its draw", proven);
+    std::printf("PASS %s: %d draws from packets equal the full draws, %d need the full readout\n", c.name, proven, full);
+  }
+}
+
+// Packets that do not decide the draw, each next to one that does.
+void TestWideFallback() {
+  if constexpr (!nn::wave18::screen_bound_topp) return;
+  const auto draw = [](const nn::Packet& p, const sampling::Options& o) { return nn::PacketDraw(p, o, {}, 3); };
+  // Weights of 1 and about 0.64, and a mass of 0.05 below the margin. With top_p 0.6, the first token is the nucleus of a sum
+  // below 1 / 0.6. The listed sum is below it and the full one above. The omitted mass is far below (1 - top_p) times the
+  // listed one, so a test of that alone would draw from the wrong nucleus.
+  const auto nucleus = Filters(1, 0, .6, 0);
+  constexpr double low = -15.5;
+  Vec logits(nn::kVocab, float(low));
+  const double hidden = std::exp(low) * (nn::kVocab - 2);
+  logits[5] = 0, logits[9] = float(std::log(1 / .6 - 1 - hidden / 2));
+  const auto race = nn::TargetRace(nucleus, false, false);
+  auto p = Pack(logits, race.margin, 0);
+  Check(p.count == 2, "the fixture lists two tokens", p.count);
+  Check(sampling::FromLogits(logits, nucleus).Ids().size() == 2, "the full nucleus has two tokens");
+  auto listed = logits;
+  for (int i = 0; i < nn::kVocab; ++i) if (i != 5 && i != 9) listed[i] = -INFINITY;
+  Check(sampling::FromLogits(listed, nucleus).Ids().size() == 1, "the listed nucleus has one token");
+  Check(hidden < .4 * (1 / .6 - hidden / 2), "the omitted mass is small");
+  Check(!draw(p, nucleus), "an open nucleus was drawn");
+  p.tail = (unsigned long long)(hidden * 1.001 * 0x1p32);
+  Check(!draw(p, nucleus), "an open nucleus was drawn with its mass");
+  p.tail = (unsigned long long)(hidden * 0.4 * 0x1p32);
+  Check(draw(p, nucleus) == 5, "a closed nucleus was not drawn");
+
+  // Two of forty tokens.
+  p = nn::Packet{2, {{5, 0.f}, {9, -1.f}}};
+  Check(!draw(p, Filters(1, 40, 1, 0)), "top-k drawn from too few tokens");
+  Check(draw(p, Filters(1, 2, 1, 0)).has_value() && draw(p, Filters(1, 40, 1, .05)).has_value(), "top-k with all of its tokens");
+  Check(draw(p, Filters(1, 40, .95, 0)).has_value(), "top-k bounds the mass outside the list");
+  Check(!draw(p, Filters(1, 40, .99999, 0)), "a nucleus of almost all of the mass");
+  Check(!draw(p, Filters(2, 0, .95, 0)), "a temperature that leaves too much mass");
+  for (const auto& o : {Filters(1, 2, 1, 0), Filters(1, 40, .95, 0), Filters(.5, 0, .5, 0)}) {
+    auto q = p;
+    Check(draw(q, o).has_value(), "a valid packet");
+    q.items[1].value = NAN;
+    Check(!draw(q, o), "a packet with NaN");
+    for (int count : {0, -1, nn::Packet::capacity + 1}) {
+      q = p, q.count = count;
+      Check(!draw(q, o), "a packet without its tokens", count);
+    }
+    auto other = o;
+    other.presence_penalty = .5;
+    Check(!draw(p, other), "a penalized request");
+  }
+  // A temperature whose inverse has no FP32 value gets no mass from the device.
+  Check(!nn::TargetRace(Filters(1e-40, 0, .9, 0), false, false).tail, "tiny temperature");
+  std::puts("PASS fallback: open nuclei, short top-k lists, overflow and NaN need the full readout");
+}
+
 void TestThreshold() {
   for (int i = 0; i < 100000; ++i) {
     const float peak = 30 * normal(rng);
@@ -297,4 +533,8 @@ int main() {
   TestScreen();
   TestNegativeLogits();
   TestFailClosed();
+  TestLoadOnce();
+  TestWideFallback();
+  TestWideBounds();
+  TestWideDraws();
 }

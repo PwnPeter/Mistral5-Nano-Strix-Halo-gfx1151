@@ -49,6 +49,8 @@ struct Source {
   bool reuse;  // This workgroup will use the same W2 lines in another group of routes.
 };
 
+constexpr int kScaleCache=wave18::load_once ? kCacheSlcDlc : kCacheDefault;
+
 // Accumulate one of the 32 chains of the dense kernel for 256 rows. Each lane
 // owns eight rows. Depth loads stay in flight across the zero inputs.
 template<int Count,int Depth,int Cache>
@@ -68,7 +70,9 @@ __device__ __forceinline__ void Chain(const Source& s,const float* const (&src)[
     for (int j=0;j<4;++j) live[j]|=x[r][j]!=0;
   // Sixteen steps of 256 inputs. One lane reads the codes of its rows for all.
   const unsigned row=((s.line*8+chain/4)*32+lane)*32;
-  const U32x8 codes=__builtin_shufflevector(LoadB128<0>(s.scales,row,0),LoadB128<0>(s.scales,row,16),0,1,2,3,4,5,6,7);
+  const U32x8 codes=s.reuse
+      ? __builtin_shufflevector(LoadB128<0>(s.scales,row,0),LoadB128<0>(s.scales,row,16),0,1,2,3,4,5,6,7)
+      : __builtin_shufflevector(LoadB128<kScaleCache>(s.scales,row,0),LoadB128<kScaleCache>(s.scales,row,16),0,1,2,3,4,5,6,7);
   const uint64_t lo=__ballot(live[0])|(uint64_t(__ballot(live[1]))<<32);
   const uint64_t hi=__ballot(live[2])|(uint64_t(__ballot(live[3]))<<32);
   Columns columns(lo,hi,s.first);
@@ -115,7 +119,9 @@ __device__ __forceinline__ void Chain(const Source& s,const float* const (&src)[
 #pragma unroll
       for (int i=0;i<8;++i) scale[i]=__uint_as_float((expert_scales::kBase+((bits>>(2*i))&3))<<23);
       if (raw && code>=expert_scales::kEscape) {
-        const auto quad=__builtin_amdgcn_raw_buffer_load_b64(s.scales,((code&65535)+(t&1)*2)*4,0,0);
+        const auto quad=s.reuse
+            ? __builtin_amdgcn_raw_buffer_load_b64(s.scales,((code&65535)+(t&1)*2)*4,0,0)
+            : __builtin_amdgcn_raw_buffer_load_b64(s.scales,((code&65535)+(t&1)*2)*4,0,kScaleCache);
 #pragma unroll
         for (int i=0;i<8;++i) scale[i]=format::Scale(quad[i/4]>>(i%4*8));
       }

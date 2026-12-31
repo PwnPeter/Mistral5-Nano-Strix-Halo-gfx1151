@@ -3,6 +3,7 @@
 
 #include "formats.h"
 #include "expert_scales.h"
+#include "wave7.h"
 #include "../../../gfx1151/cache_hints.h"
 #include "../../../gfx1151/channel_stagger.h"
 
@@ -168,7 +169,9 @@ __device__ __forceinline__ void ExpertRows(
     // One aligned vector covers both adjacent rows. Lanes 0..2 read the
     // first twelve scales. Lanes 3..5 read the next twelve.
     U32x4 pair;
-    __builtin_memcpy(&pair,scales+2*ExpertRow<K,N,Cols>(0),sizeof(pair));
+    const auto* rows=scales+2*ExpertRow<K,N,Cols>(0);
+    if constexpr (wave18::load_once) pair=LoadOnce(reinterpret_cast<const U32x4*>(rows));
+    else __builtin_memcpy(&pair,rows,sizeof(pair));
     const unsigned a=lane<3 ? pair[0] : pair[1], b=lane<3 ? pair[2] : pair[3];
     const unsigned q=lane<3 ? lane : min(lane-3,2);
     exps[0]=expert_scales::ExpandQuad(a,q,a>>24);

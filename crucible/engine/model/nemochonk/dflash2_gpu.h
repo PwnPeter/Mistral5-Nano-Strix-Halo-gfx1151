@@ -8,9 +8,11 @@
 #include "kernels/gdp.h"
 #include "kernels/huffman.h"
 #include "kernels/wave7.h"
+#include "long_ctx_arbiter.h"
 #include "model.h"
 #include "tree.h"
 #include "verify_plan.h"
+#include "../../gfx1151/heap_align.h"
 #include "../../switches.h"
 
 #ifdef __HIPCC__
@@ -345,7 +347,8 @@ struct DevBuf {
   void Alloc(size_t n) {
     Reset();
     if (n == 0) return;
-    CheckHip(hipMalloc(&ptr, n), "hipMalloc");
+    const size_t alloc_n = kWave18HeapAlign2M ? crucible::DeviceHeapBytes(n) : n;
+    CheckHip(hipMalloc(&ptr, alloc_n), "hipMalloc");
     bytes = n;
   }
   void Zero() {
@@ -606,6 +609,7 @@ class GpuRuntime {
     dmtp_mode_ = ResolveDFlashDmtpMode(exact, tree);
     batch_mtp_min_ = ResolveDFlashBatchMtpMin(exact);
     ewma_arbiter_ = ResolveDFlashEwmaArbiter(exact);
+    long_ctx_mtp_min_ = ResolveLongCtxMtpMin(exact, crucible::SwitchText("CRUCIBLE_DRAFT_CHAIN"));
     const LinearStorage dense_mode = ResolveDFlashBitsMode(exact);
 
     pack_bad_.Alloc(sizeof(int));
@@ -844,7 +848,9 @@ class GpuRuntime {
     unary_.Alloc(size_t(max_draft_rows) * size_t(kDFlashMaxTopK) * sizeof(float));
     hproj_.Alloc(size_t(max_draft_rows) * size_t(geom_.selector_rank) * sizeof(float));
     sel_linear_out_.Alloc(size_t(kMaxSlots) * sizeof(DraftLinearOut));
+    sel_linear_out_.Zero();
     sel_tree_out_.Alloc(sizeof(dflash::TreeWindow<dflash::kBlockRows, dflash::kBlockRows - 1>));
+    sel_tree_out_.Zero();
     step_args_.Alloc(sizeof(SingleStepArgs));
     batch_descs_.Alloc(size_t(kMaxSlots) * sizeof(BatchSlotDesc));
     gather_idx_.Alloc(size_t(B) * sizeof(int));
@@ -908,6 +914,7 @@ class GpuRuntime {
   bool HybridEnabled() const noexcept { return hybrid_enabled_; }
   int DmtpMode() const noexcept { return dmtp_mode_; }
   int BatchMtpMin() const noexcept { return batch_mtp_min_; }
+  int LongCtxMtpMin() const noexcept { return long_ctx_mtp_min_; }
   bool EwmaArbiterEnabled() const noexcept { return ewma_arbiter_; }
 
   void MarkStale(int slot) noexcept {
@@ -1451,6 +1458,7 @@ class GpuRuntime {
   bool hybrid_enabled_ = false;
   int dmtp_mode_ = 0;
   int batch_mtp_min_ = 0;
+  int long_ctx_mtp_min_ = 0;
   bool ewma_arbiter_ = false;
 
   OwnedGpuLinear fc_, sel_hidden_proj_;
