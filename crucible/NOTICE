@@ -4,8 +4,16 @@ Copyright 2026 jaedync
 This product includes software developed as part of the Crucible project
 (https://github.com/jaedync/crucible-strix-halo, Apache License 2.0, including
 upstream PRs #596, #603, #612, #626, #630, #641, #665, #670, #671, #682, #689,
-#707, #718, #720, #721, #723, #724, #725, #726, #727, and #728 through commit
-855ac5b4).
+#707, #718, #720, #721, #723, #724, #725, #726, #727, #728, #731, #733, #734,
+#735, #736, #737, #738, #739, #740, #743, and #747 through commit 112c1960).
+
+SGLang
+------
+
+NemoChonk's adaptive long-window DFlash-2 split-KV occupancy scaling and
+zero-array two-pass stage-2 combine (dflash2_geometry.h, draft_attn_split.h)
+adapt ideas from SGLang (https://github.com/sgl-project/sglang, PR #58863,
+commit b4e689e3, Apache License 2.0).
 
 ExLlamaV3
 ---------
