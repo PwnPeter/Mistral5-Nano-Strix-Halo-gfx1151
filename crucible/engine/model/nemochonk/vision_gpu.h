@@ -160,7 +160,9 @@ __global__ void __launch_bounds__(128) PixtralWmmaKernel(const uint16_t* __restr
                                                          const uint16_t* __restrict__ K,
                                                          const uint16_t* __restrict__ Vt, int n, int npad,
                                                          float* __restrict__ out) {
-  __shared__ uint16_t pl[4][16][32];
+  // Pad row stride to 40 BF16s (80 B = 20 LDS banks, 16-byte aligned): each 8-row group hits a
+  // conflict-free permutation of all 32 LDS banks for 16-byte ds_load_b128 reads (+1 KiB LDS, 0 spills).
+  __shared__ __align__(16) uint16_t pl[4][16][40];
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, h = blockIdx.y;
   const int q0 = blockIdx.x * 64 + wave * 16;
   const uint16_t* qh = Q + (size_t)h * npad * 128;
@@ -213,9 +215,7 @@ __global__ void __launch_bounds__(128) PixtralWmmaKernel(const uint16_t* __restr
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
-      H16 pf;
-#pragma unroll
-      for (int e = 0; e < 16; ++e) pf[e] = pl[wave][lane & 15][16 * t + e];
+      const H16 pf = load16(&pl[wave][lane & 15][16 * t]);
       const int key = k0 + 16 * t;
 #pragma unroll
       for (int d = 0; d < 8; ++d)
