@@ -183,6 +183,30 @@ impl PngStream {
         self.info.insert(latin1(key), value);
     }
 
+    // Charge inflation before filtering metadata. Empty or malformed chunks still cost parsing work.
+    fn decompress_text_charged(&mut self, data: &[u8], charge_data: bool) -> Res<Option<Vec<u8>>> {
+        const EMPTY_CHUNK_COST: usize = 1024;
+        if data.is_empty() {
+            self.check_text_memory(EMPTY_CHUNK_COST)?;
+            return Ok(None);
+        }
+        match decompress_text(data) {
+            Bounded::TooLarge => fail("Decompressed data too large for PngImagePlugin.MAX_TEXT_CHUNK"),
+            Bounded::Error => {
+                self.check_text_memory(EMPTY_CHUNK_COST)?;
+                Ok(None)
+            }
+            Bounded::Data(text) => {
+                if text.is_empty() {
+                    self.check_text_memory(EMPTY_CHUNK_COST)?;
+                } else if charge_data {
+                    self.check_text_memory(text.len())?;
+                }
+                Ok(Some(text))
+            }
+        }
+    }
+
     /// ChunkStream.call: the handler of the chunk type.
     fn call<'a>(&mut self, fp: &mut Reader<'a>, chunk: Chunk) -> Res<Called<'a>> {
         let length = i64::from(chunk.length);
@@ -220,9 +244,7 @@ impl PngStream {
                     return fail("Unknown compression method in iCCP chunk");
                 }
                 let start = python_slice_start(i + 2, s.len());
-                if decompress_text(&s[start..]) == Bounded::TooLarge {
-                    return fail("Decompressed data too large for PngImagePlugin.MAX_TEXT_CHUNK");
-                }
+                let _ = self.decompress_text_charged(&s[start..], true)?;
                 self.info.insert("icc_profile".into(), InfoValue::Other);
             }
             b"IHDR" => {
@@ -316,11 +338,7 @@ impl PngStream {
                 if comp_method != 0 {
                     return fail("Unknown compression method in zTXt chunk");
                 }
-                let text = match decompress_text(if v.is_empty() { v } else { &v[1..] }) {
-                    Bounded::TooLarge => return fail("Decompressed data too large for PngImagePlugin.MAX_TEXT_CHUNK"),
-                    Bounded::Error => vec![],
-                    Bounded::Data(text) => text,
-                };
+                let text = self.decompress_text_charged(if v.is_empty() { v } else { &v[1..] }, false)?.unwrap_or_default();
                 if !k.is_empty() {
                     self.set_text(k, InfoValue::Str(!text.is_empty()));
                     self.check_text_memory(text.len())?;
@@ -401,11 +419,8 @@ impl PngStream {
             if cm != 0 {
                 return Ok(());
             }
-            match decompress_text(v) {
-                Bounded::TooLarge => return fail("Decompressed data too large for PngImagePlugin.MAX_TEXT_CHUNK"),
-                Bounded::Error => return Ok(()),
-                Bounded::Data(text) => value = text,
-            }
+            let Some(text) = self.decompress_text_charged(v, false)? else { return Ok(()) };
+            value = text;
         }
         if k == b"XML:com.adobe.xmp" {
             self.info.insert("xmp".into(), InfoValue::Bytes(!value.is_empty()));

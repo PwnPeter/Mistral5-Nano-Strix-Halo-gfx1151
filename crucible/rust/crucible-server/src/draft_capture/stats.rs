@@ -265,6 +265,7 @@ pub struct DraftStats {
     day: Option<String>,
     classes: BTreeMap<String, ClassStats>,
     pub last_write: f64,
+    write_failed: bool,
     pub token_ids_max: usize,
     pub miss_pairs_max: usize,
 }
@@ -281,9 +282,14 @@ impl DraftStats {
             day: None,
             classes: BTreeMap::new(),
             last_write: 0.0,
+            write_failed: false,
             token_ids_max: TOKEN_IDS_MAX,
             miss_pairs_max: MISS_PAIRS_MAX,
         }
+    }
+
+    pub(super) fn defer_transition(&self, day: &str, now: f64) -> bool {
+        self.write_failed && now - self.last_write < WRITE_SECONDS && self.day.as_deref() != Some(day)
     }
 
     fn path(dir: &Path, day: &str) -> PathBuf {
@@ -393,9 +399,9 @@ impl DraftStats {
         doc.insert("k".into(), Value::Int(K as i64));
         doc.insert("classes".into(), Value::Dict(classes_dict));
         let start = day_start_epoch(&day)?;
-        write_day_file(dir, &Self::path(dir, &day), doc, start)?;
-        self.last_write = now;
-        Ok(())
+        let result = write_day_file(dir, &Self::path(dir, &day), doc, start);
+        self.write_failed = result.is_err();
+        result
     }
 }
 

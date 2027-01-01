@@ -8,13 +8,109 @@ use crate::traits::{Backend, Tokenizer, LEGACY_VOCAB};
 use crucible_chat::thinking::{self, ThinkCap};
 use crucible_chat::{Dict, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULT_CLIENT_REQUEST_ID_HEADER: &str = "X-Client-Request-Id";
 pub const SKIPPED_BY: &str = "min_thinking_tokens";
 /// qwen4_format.MAX_POSITION_EMBEDDINGS of v0.42.11.
 pub const MAX_POSITION_EMBEDDINGS: i64 = 1048576;
+pub const DEFAULT_IN_FLIGHT_BODY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Server-wide ceiling on simultaneous raw POST body bytes for a given `--max-body-mib`.
+/// Caps concurrent uploads at `min(512 MiB, 16 * max_body_mib)` while always allowing at least
+/// one full `--max-body-mib` request.
+pub fn default_max_in_flight_body_bytes(max_body_mib: i64) -> u64 {
+    let single = (max_body_mib.max(1) as u64).saturating_mul(1024 * 1024);
+    single.saturating_mul(16).min(DEFAULT_IN_FLIGHT_BODY_BYTES).max(single)
+}
+
+/// Concurrent allocations must fit the same limit even when requests use different connections.
+#[derive(Debug)]
+pub(crate) struct ByteBudget {
+    used: AtomicU64,
+    limit: u64,
+    purpose: &'static str,
+}
+
+impl ByteBudget {
+    pub(crate) const fn new(limit: u64, purpose: &'static str) -> Self {
+        Self { used: AtomicU64::new(0), limit, purpose }
+    }
+
+    pub(crate) fn empty_permit(&self) -> BytePermit<'_> {
+        BytePermit { budget: self, bytes: 0 }
+    }
+
+    pub(crate) fn reserve(&self, bytes: u64) -> Result<BytePermit<'_>, ApiError> {
+        let mut permit = self.empty_permit();
+        permit.grow(bytes)?;
+        Ok(permit)
+    }
+}
+
+#[derive(Debug)]
+pub struct BytePermit<'a> {
+    budget: &'a ByteBudget,
+    bytes: u64,
+}
+
+pub type BodyBytesPermit<'a> = BytePermit<'a>;
+
+impl BytePermit<'_> {
+    #[allow(dead_code)]
+    pub(crate) fn ensure(&mut self, bytes: u64) -> Result<(), ApiError> {
+        if bytes > self.bytes {
+            self.grow(bytes - self.bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn grow(&mut self, bytes: u64) -> Result<(), ApiError> {
+        let used = &self.budget.used;
+        let mut current = used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes).filter(|&n| n <= self.budget.limit) else {
+                let message = format!("The server is at its {} memory limit. Try again later.", self.budget.purpose);
+                let mut err = ApiError::status(message, 503);
+                err.headers.push(("Retry-After".into(), "1".into()));
+                return Err(err);
+            };
+            match used.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
+impl Drop for BytePermit<'_> {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+// A byte-level tokenizer can allocate hundreds of bytes per input byte. Splitting text
+// at arbitrary offsets would change the token IDs at the boundaries.
+pub(crate) const MAX_PROMPT_BYTES: usize = 4 << 20;
+
+pub(crate) fn check_prompt_bytes(bytes: usize) -> Result<(), ApiError> {
+    if bytes > MAX_PROMPT_BYTES {
+        return Err(ApiError::status("Reduce the prompt to at most 4 MiB of text.", 413));
+    }
+    Ok(())
+}
+
+fn text_bytes(value: &Value) -> usize {
+    match value {
+        Value::Str(s) | Value::Big(s) => s.len(),
+        Value::List(items) => items.iter().map(text_bytes).sum(),
+        Value::Dict(map) => map.iter().map(|(k, v)| k.len() + text_bytes(v)).sum(),
+        _ => 0,
+    }
+}
 
 /// Where the server's log lines go: metrics.emit (one line) and log_message (raw stderr text).
 pub trait Log: Send + Sync {
@@ -122,6 +218,7 @@ pub struct Service {
     pub(crate) sampling_limits: crate::traits::SamplingLimits,
     pub(crate) canon: Option<crate::canon::Recipe>,
     client_requests: Mutex<HashMap<Option<String>, i64>>,
+    body_budget: ByteBudget,
     /// Python reads service.default_thinking at each request, and a caller can set it on a running service.
     default_thinking: AtomicBool,
     pub tail_extensions: Arc<dyn crate::tool_tail::TailPending>,
@@ -157,6 +254,7 @@ impl Service {
         let default_thinking = AtomicBool::new(opt.default_thinking);
         let sampling_limits = backend.sampling_limits();
         let canon = crate::canon::verified(&sampling_limits, backend.as_ref(), tokenizer.as_ref());
+        let max_in_flight_body_bytes = default_max_in_flight_body_bytes(opt.max_body_mib);
         Service {
             backend,
             tokenizer,
@@ -169,6 +267,7 @@ impl Service {
             sampling_limits,
             canon,
             client_requests: Mutex::new(HashMap::new()),
+            body_budget: ByteBudget::new(max_in_flight_body_bytes, "in-flight request body"),
             default_thinking,
             tail_extensions: Arc::new(crate::tool_tail::Pending::default()),
             identity: OnceLock::new(),
@@ -335,6 +434,25 @@ impl Service {
         self.backend.model_vocab()
     }
 
+    /// Override the server-wide in-flight request body byte budget (primarily for tests).
+    pub fn with_max_in_flight_body_bytes(mut self, bytes: u64) -> Self {
+        self.body_budget.limit = bytes;
+        self
+    }
+
+    pub fn max_in_flight_body_bytes(&self) -> u64 {
+        self.body_budget.limit
+    }
+
+    pub fn in_flight_body_bytes(&self) -> u64 {
+        self.body_budget.used.load(Ordering::Acquire)
+    }
+
+    /// The permit covers storage from the first body bytes through JSON parsing.
+    pub fn reserve_body_bytes(&self, bytes: u64) -> Result<BodyBytesPermit<'_>, ApiError> {
+        self.body_budget.reserve(bytes)
+    }
+
     /// Service.admit_client: count one open request of this address, or 429.
     pub fn admit_client(&self, address: &Option<String>) -> Result<bool, ApiError> {
         if self.opt.max_requests_per_client == 0 {
@@ -364,6 +482,14 @@ impl Service {
 
     /// (prompt IDs, image offsets) as the engine prefills them.
     pub fn prompt_ids(&self, request: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
+        // Image parts have become placeholders by this point. Do not count base64 or token IDs as text.
+        let tools: &[Value] = if request.tool_choice.as_str() == Some("none") {
+            &[]
+        } else {
+            request.render_tools.as_deref().unwrap_or(&request.tools)
+        };
+        let chat_bytes: usize = request.messages.iter().chain(tools).map(text_bytes).sum();
+        check_prompt_bytes(chat_bytes + request.prompt.as_str().map_or(0, str::len))?;
         if !request.images.is_empty() {
             return self.tokenizer.encode_images(request);
         }
@@ -640,5 +766,36 @@ impl Service {
 
     pub fn context(&self) -> Option<i64> {
         self.context_int()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn incremental_reservations_release_only_acquired_bytes(
+            changes in prop::collection::vec((0usize..4, 0u64..80, any::<bool>()), 1..80)
+        ) {
+            let budget = ByteBudget::new(100, "test");
+            let mut permits: [_; 4] = std::array::from_fn(|_| budget.reserve(0).unwrap());
+            let mut sizes = [0u64; 4];
+            for (i, bytes, reset) in changes {
+                if reset {
+                    permits[i] = budget.reserve(0).unwrap();
+                    sizes[i] = 0;
+                }
+                let fits = sizes.iter().sum::<u64>() + bytes <= 100;
+                prop_assert_eq!(permits[i].grow(bytes).is_ok(), fits);
+                if fits {
+                    sizes[i] += bytes;
+                }
+                prop_assert_eq!(budget.used.load(Ordering::Acquire), sizes.iter().sum::<u64>());
+            }
+            drop(permits);
+            prop_assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        }
     }
 }

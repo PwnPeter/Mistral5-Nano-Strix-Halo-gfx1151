@@ -735,13 +735,33 @@ pub fn flatten_rgb(loaded: &pil::Loaded) -> pil::Res<pil::Im> {
     if !matches!(loaded.mode, Mode::Rgba | Mode::LA) && !keyed {
         return pil::convert::convert(&loaded.im, Mode::Rgb);
     }
-    let rgba = pil::convert::to_rgba(&loaded.im, loaded.mode, loaded.transparency.as_ref())?;
-    let white = pil::convert::composite_on_white(&rgba)?;
-    pil::convert::convert(&white, Mode::Rgb)
+    let converted;
+    let rgba = if loaded.im.mode == Mode::Rgba {
+        &loaded.im
+    } else {
+        converted = pil::convert::to_rgba(&loaded.im, loaded.mode, loaded.transparency.as_ref())?;
+        &converted
+    };
+    // Both core modes use four bytes per pixel. Compositing already set every alpha byte to 255.
+    let mut white = pil::convert::composite_on_white(rgba)?;
+    white.mode = Mode::Rgb;
+    Ok(white)
 }
+
+const MAX_DECODE_BYTES: u64 = 512 << 20;
+static DECODE_MEMORY: crate::service::ByteBudget = crate::service::ByteBudget::new(MAX_DECODE_BYTES, "image decode");
 
 /// decode_bytes: the decode, the size and token checks, flatten_rgb, the resize and the digest.
 pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> Result<VisionImage, ApiError> {
+    decode_with_budget(raw, settings, used_tokens, &DECODE_MEMORY)
+}
+
+fn decode_with_budget(
+    raw: &[u8],
+    settings: &VisionSettings,
+    used_tokens: i64,
+    memory: &crate::service::ByteBudget,
+) -> Result<VisionImage, ApiError> {
     let limit = settings.max_pixels.max(0).saturating_mul(DECODE_FACTOR);
     let too_large = || error(format!("The image is too large. The limit before resizing is {limit} pixels."));
     let failed = |e: pil::PilError| match e {
@@ -786,8 +806,18 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
             settings.max_image_tokens
         )));
     }
+    // Allow three four-byte source buffers, the horizontal pass, the canvas, and two packed RGB copies.
+    let pixels = (width0 * height0) as i128;
+    let scratch = 12 * pixels
+        + 4 * i128::from(content_w) * i128::from(height0)
+        + 10 * i128::from(width) * i128::from(height);
+    if scratch > i128::from(MAX_DECODE_BYTES) {
+        return Err(too_large());
+    }
+    let _permit = memory.reserve(scratch as u64)?;
     let loaded = opened.load().map_err(failed)?;
     let mut image = flatten_rgb(&loaded).map_err(failed)?;
+    drop(loaded);
     if (content_w, content_h) != (width0, height0) {
         image = pil::resample::resize_bicubic(&image, content_w as usize, content_h as usize).map_err(failed)?;
     }

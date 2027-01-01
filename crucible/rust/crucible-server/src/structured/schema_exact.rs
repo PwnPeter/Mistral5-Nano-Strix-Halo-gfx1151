@@ -103,6 +103,8 @@ pub const BUILTIN_FORMATS: [&str; 14] = [
 /// Pattern escapes that cannot name a quote, a backslash or a control character.
 const PATTERN_ESCAPES: &str = "dDwWsS.-^$|?*+()[]{}/,:;=!<>#&%'@`~_";
 const MAX_DEPTH: usize = 64;
+// Each child stores its full escaped pointer, including every ancestor name.
+const MAX_SCHEMA_PATH_BYTES: usize = 4 << 20;
 /// The number grammar's decimals: a grid of 10^-6; bounds of 1e15 or more break its range.
 const GRID_DIGITS: i64 = 6;
 const MAX_NUMBER_BOUND: i64 = 1_000_000_000_000_000;
@@ -201,6 +203,7 @@ struct Walk<'a> {
     root: &'a Value,
     tool: bool,
     nodes: IndexMap<Path, &'a Value>,
+    path_bytes: usize,
     refs: Vec<(&'a str, Path)>,
     dead: HashMap<Path, Dead>,
 }
@@ -245,6 +248,15 @@ impl<'a> Walk<'a> {
             return Err(
                 ApiError::new("The JSON schema is too deep for structured output.").with_code("constraint_depth")
             );
+        }
+        self.path_bytes = self.path_bytes.saturating_add(path.bytes());
+        if self.path_bytes > MAX_SCHEMA_PATH_BYTES {
+            return Err(super::grammar_limits::over(
+                "MAX_SCHEMA_PATH_BYTES",
+                MAX_SCHEMA_PATH_BYTES,
+                "schema",
+                "cumulative JSON pointer bytes",
+            ));
         }
         self.nodes.insert(path.clone(), schema);
         let Value::Dict(d) = schema else { return Ok(()) };
@@ -975,7 +987,7 @@ fn uncheckable(d: &Dict, head: &str, root: &Value) -> Option<&'static str> {
 /// schema_exact.check_exact: refuse a schema whose grammar would take a document that the schema forbids (or one that
 /// is impossible). field: the request field of the 400 (response_format or tools).
 pub fn check_exact(schema: &Value, field: &str, tool: bool) -> Result<(), ApiError> {
-    let mut walk = Walk { root: schema, tool, nodes: IndexMap::new(), refs: vec![], dead: HashMap::new() };
+    let mut walk = Walk { root: schema, tool, nodes: IndexMap::new(), path_bytes: 0, refs: vec![], dead: HashMap::new() };
     walk.run().map_err(|mut error| {
         if error.status != 500 {
             error.param = Some(field.to_string());

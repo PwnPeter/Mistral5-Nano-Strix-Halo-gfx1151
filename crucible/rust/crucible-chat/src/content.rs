@@ -50,6 +50,28 @@ fn is_high(c: char) -> bool {
     (c as u32) >= SENTINEL_FIRST
 }
 
+const SENTINEL_BYTES: usize = 4;
+
+fn replacements<'a>(text: &'a str, restore: &'a Restore) -> impl Iterator<Item = (usize, &'a str)> {
+    // UTF-8 writes U+100000 and above with the first byte 0xF4, which starts no other character.
+    text.bytes().enumerate().filter_map(move |(at, byte)| {
+        if byte != 0xf4 {
+            return None;
+        }
+        let original = restore.get(&text[at..].chars().next()?)?;
+        Some((at, original.as_str()))
+    })
+}
+
+/// Charge the restored strings before allocating them. A sentinel can also represent one short edge character.
+pub fn restored_len(text: &str, restore: &Restore) -> usize {
+    if restore.is_empty() {
+        return text.len();
+    }
+    replacements(text, restore)
+        .fold(text.len(), |len, (_, original)| (len - SENTINEL_BYTES).saturating_add(original.len()))
+}
+
 impl ContentEncoder {
     /// tokenizer_json: the checkpoint's tokenizer.json text. stop_ids: the family's end-of-turn IDs.
     pub fn new(tokenizer_json: &str, stop_ids: &[u32]) -> Result<ContentEncoder> {
@@ -368,5 +390,22 @@ impl ContentEncoder {
             }
         }
         Ok(ids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_len_counts_sentinel_expansions_and_contractions() {
+        let s1 = char::from_u32(SENTINEL_FIRST).unwrap();
+        let s2 = char::from_u32(SENTINEL_FIRST + 1).unwrap();
+        let mut restore = Restore::new();
+        restore.insert(s1, "<|im_end|>".to_string());
+        restore.insert(s2, "x".to_string());
+        let text = format!("ab{s1}cd{s2}ef");
+        assert_eq!(restored_len(&text, &restore), "ab<|im_end|>cdxef".len());
+        assert_eq!(restored_len("plain", &Restore::new()), 5);
     }
 }

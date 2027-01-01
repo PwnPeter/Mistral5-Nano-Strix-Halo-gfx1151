@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -288,11 +288,86 @@ impl CountsDoc {
     }
 }
 
+/// The directory lock excludes other writers. Recheck record boundaries on restart, replacement or size change.
+#[derive(PartialEq)]
+struct SpoolEnd {
+    device: u64,
+    inode: u64,
+    len: u64,
+}
+
+impl SpoolEnd {
+    fn at(meta: &fs::Metadata, len: u64) -> Self {
+        Self { device: meta.dev(), inode: meta.ino(), len }
+    }
+}
+
+fn truncate_and_sync(file: &File, len: u64) -> Result<(), CaptureErr> {
+    file.set_len(len).and_then(|()| file.sync_all()).map_err(CaptureErr::io)
+}
+
+/// Only short reads implied by the file length indicate a torn append. Propagate I/O errors and
+/// invalid headers instead of treating them as permission to discard data.
+fn complete_end_v2(file: &File, size: u64, mut end: u64) -> Result<u64, CaptureErr> {
+    if size < end {
+        return Err(CaptureErr::value("truncated DCT2 spool"));
+    }
+    let mut header = [0u8; RECORD_HEADER_SIZE];
+    while size - end >= RECORD_HEADER_SIZE as u64 {
+        file.read_exact_at(&mut header, end).map_err(CaptureErr::io)?;
+        if usize::from(header[0]) >= CLASSES.len() {
+            return Err(CaptureErr::value("invalid DCT2 record class"));
+        }
+        let n_prompt = u32::from_le_bytes(header[1..5].try_into().expect("fixed header field")) as u64;
+        let n_output = u32::from_le_bytes(header[5..9].try_into().expect("fixed header field")) as u64;
+        let tokens = n_prompt.checked_add(n_output).ok_or_else(|| CaptureErr::value("DCT2 token count overflow"))?;
+        let payload = tokens.checked_mul(4).ok_or_else(|| CaptureErr::value("DCT2 payload overflow"))?;
+        let bytes = (RECORD_HEADER_SIZE as u64)
+            .checked_add(payload)
+            .ok_or_else(|| CaptureErr::value("DCT2 record size overflow"))?;
+        if bytes > size - end {
+            break;
+        }
+        end += bytes;
+    }
+    Ok(end)
+}
+
+/// Yesterday's last record may never get another append. Leave intact, read-only archives alone.
+fn recover_spool_on_open(path: &Path, source: &File, header: u64) -> Result<(), CaptureErr> {
+    let original = source.metadata().map_err(CaptureErr::io)?;
+    let size = original.len();
+    let end = complete_end_v2(source, size, header)?;
+    if end == size {
+        return Ok(());
+    }
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(CaptureErr::io)?;
+    let meta = file.metadata().map_err(CaptureErr::io)?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || SpoolEnd::at(&meta, meta.len()) != SpoolEnd::at(&original, size)
+        || complete_end_v2(&file, size, header)? != end
+    {
+        return Err(CaptureErr::value("invalid private DCT2 spool"));
+    }
+    let modified = original.modified().map_err(CaptureErr::io)?;
+    file.set_len(end).map_err(CaptureErr::io)?;
+    file.set_modified(modified).map_err(CaptureErr::io)?;
+    file.sync_all().map_err(CaptureErr::io)
+}
+
 struct CaptureState {
     lock_fd: Option<RawFd>,
     day: Option<String>,
     doc: Option<CountsDoc>,
     last_write: f64,
+    write_failed: bool,
+    spool_end: Option<SpoolEnd>,
     dropped: usize,
     stats: Option<DraftStats>,
 }
@@ -382,7 +457,7 @@ impl DraftCapture {
                     written += n as usize;
                 }
             }
-            migrate_dir(&dir)?;
+            migrate_dir(&dir, mode == CaptureMode::Tokens)?;
             Ok(())
         })();
         if let Err(err) = write_lock_res {
@@ -402,6 +477,8 @@ impl DraftCapture {
                 day: None,
                 doc: None,
                 last_write: 0.0,
+                write_failed: false,
+                spool_end: None,
                 dropped: 0,
                 stats,
             }),
@@ -435,9 +512,10 @@ impl DraftCapture {
         let Some(doc) = st.doc.as_ref() else { return Ok(()) };
         let path = self.dir.join(format!("draft-counts-{}.json", doc.day));
         let day_start = day_start_epoch(&doc.day)?;
-        write_day_file(&self.dir, &path, doc.to_dict(), day_start)?;
         st.last_write = (self.clock)();
-        Ok(())
+        let result = write_day_file(&self.dir, &path, doc.to_dict(), day_start);
+        st.write_failed = result.is_err();
+        result
     }
 
     fn load_counts(&self, day: &str) -> Result<CountsDoc, CaptureErr> {
@@ -533,10 +611,38 @@ impl DraftCapture {
             self.upgrade_spool(&path, day)?;
         }
         let header = spool_header();
+        let start = day_start_epoch(day)?;
+        let stamp = || utime_ns_nofollow(&path, start, 0, start, 0);
+        let used = self.spool_bytes()?;
         let rec_bytes = (if is_new { header.len() } else { 0 })
             + RECORD_HEADER_SIZE
             + 4 * (prompt_ids.len() + output_ids.len());
-        if self.spool_bytes()?.saturating_add(rec_bytes as u64) > self.max_bytes {
+        if is_new && used.saturating_add(rec_bytes as u64) > self.max_bytes {
+            st.dropped += 1;
+            return Ok(());
+        }
+        let fd = open_nofollow(&path, libc::O_RDWR | libc::O_CREAT | libc::O_APPEND, 0o600)?;
+        // SAFETY: fd ownership transfers to File.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata().map_err(CaptureErr::io)?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(CaptureErr::value("invalid private DCT2 spool"));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(CaptureErr::io)?;
+        let end = if is_new || st.spool_end.as_ref() == Some(&SpoolEnd::at(&meta, meta.len())) {
+            meta.len()
+        } else {
+            let end = complete_end_v2(&file, meta.len(), header.len() as u64)?;
+            if end != meta.len() {
+                truncate_and_sync(&file, end)?;
+            }
+            st.spool_end = Some(SpoolEnd::at(&meta, end));
+            end
+        };
+        if used.saturating_sub(meta.len() - end).saturating_add(rec_bytes as u64) > self.max_bytes {
+            if end != meta.len() {
+                stamp()?;
+            }
             st.dropped += 1;
             return Ok(());
         }
@@ -550,16 +656,16 @@ impl DraftCapture {
         for &id in prompt_ids.iter().chain(output_ids.iter()) {
             buf.extend_from_slice(&(id as u32).to_le_bytes());
         }
-        let fd = open_nofollow(&path, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o600)?;
-        // SAFETY: fd ownership transfers to File.
-        let mut file = unsafe { File::from_raw_fd(fd) };
-        file.write_all(&buf).map_err(CaptureErr::io)?;
-        file.flush().map_err(CaptureErr::io)?;
-        file.sync_all().map_err(CaptureErr::io)?;
+        if let Err(error) = file.write_all(&buf).and_then(|()| file.flush()).and_then(|()| file.sync_all()) {
+            st.spool_end = None;
+            truncate_and_sync(&file, end)?;
+            stamp()?;
+            st.spool_end = Some(SpoolEnd::at(&meta, end));
+            return Err(CaptureErr::io(error));
+        }
         drop(file);
-        let start = day_start_epoch(day)?;
-        utime_ns_nofollow(&path, start, 0, start, 0)?;
-        Ok(())
+        st.spool_end = Some(SpoolEnd::at(&meta, end + rec_bytes as u64));
+        stamp()
     }
 
     pub fn record_turn(
@@ -584,6 +690,11 @@ impl DraftCapture {
             return self.write_spool(&mut st, &day, class_index(cls), prompt_ids, output_ids);
         }
         if st.day.as_deref() != Some(day.as_str()) {
+            // Keep the unsaved document. Never mix a new day into its counters.
+            if st.write_failed && now - st.last_write < WRITE_SECONDS {
+                st.dropped += 1;
+                return Ok(());
+            }
             self.flush_counts(&mut st)?;
             st.doc = Some(self.load_counts(&day)?);
             st.day = Some(day);
@@ -613,6 +724,10 @@ impl DraftCapture {
         let day = format_utc_day(now);
         let cls = turn_class(tools, thinking);
         if let Some(s) = st.stats.as_mut() {
+            if s.defer_transition(&day, now) {
+                st.dropped += 1;
+                return Ok(());
+            }
             s.record(&self.dir, &day, now, cls, events)?;
         }
         Ok(())
@@ -705,7 +820,7 @@ fn append_canary_trailer(dir: &Path, path: &Path, data: &[u8]) -> Result<(), Cap
 }
 
 /// Stamp the leak canary onto every pre-existing regular file in `dir` (mirrors `DraftCapture._migrate`).
-fn migrate_dir(dir: &Path) -> Result<(), CaptureErr> {
+fn migrate_dir(dir: &Path, recover_tokens: bool) -> Result<(), CaptureErr> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(CaptureErr::io)?
         .filter_map(Result::ok)
@@ -728,12 +843,17 @@ fn migrate_dir(dir: &Path) -> Result<(), CaptureErr> {
             let mut head = vec![0u8; header.len()];
             let n = f.read(&mut head).map_err(CaptureErr::io)?;
             head.truncate(n);
-            drop(f);
-            // A first write can stop after file creation. A bare canary trailer is not a spool header.
-            if head.is_empty() {
+            // A crash can leave a prefix of the initial private header. Never adopt a foreign marker.
+            if head.len() < header.len() && header.starts_with(&head) {
+                drop(f);
                 rewrite_preserving_times(dir, &path, |out| out.write_all(&header).map_err(CaptureErr::io))?;
                 continue;
             }
+            if recover_tokens && head == header {
+                recover_spool_on_open(&path, &f, header.len() as u64)?;
+                continue;
+            }
+            drop(f);
             if head.get(..SPOOL_MAGIC.len()) != Some(SPOOL_MAGIC.as_slice()) {
                 if !bytes_contain(&head, cb) {
                     let data = fs::read(&path).map_err(CaptureErr::io)?;

@@ -62,6 +62,16 @@ pub fn compact(value: &Value) -> Result<String, ApiError> {
     pyjson::dumps_compact(value).map_err(|e| crash("ValueError", &e.to_string()))
 }
 
+pub(crate) const MAX_SPEC_BYTES: usize = 1 << 20;
+
+pub(crate) fn compact_spec(value: &Value, field: &str) -> Result<String, ApiError> {
+    let text = compact(value)?;
+    if text.len() > MAX_SPEC_BYTES {
+        return Err(grammar_limits::over("kMaxSpecBytes", MAX_SPEC_BYTES, field, "bytes of compact grammar JSON"));
+    }
+    Ok(text)
+}
+
 /// The text of a ToolError as str(exc) gives it.
 fn error_text(error: &ToolError) -> String {
     match error {

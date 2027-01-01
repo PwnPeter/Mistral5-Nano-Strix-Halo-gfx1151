@@ -280,6 +280,7 @@ pub struct Handler<'s> {
     pub output: Option<CompletionResponse>,
     pub adapter: Option<Arc<dyn Adapter>>,
     pub body_read: bool,
+    body_consumed: usize,
     pub api_body: Value,
     /// The unkeyed pool: the key check passed (Handler.authorize calls unkeyed.keyed).
     pub on_keyed: Option<Box<dyn FnMut() + 's>>,
@@ -315,6 +316,7 @@ impl<'s> Handler<'s> {
             output: None,
             adapter: None,
             body_read: false,
+            body_consumed: 0,
             api_body: Value::Null,
             on_keyed: None,
             on_read: None,
@@ -333,8 +335,9 @@ impl<'s> Handler<'s> {
         self.wire.jobs.push(job);
     }
 
-    fn headers(&self) -> Headers {
-        self.req.headers.clone().unwrap_or_default()
+    fn headers(&self) -> &Headers {
+        static EMPTY: Headers = Headers { items: Vec::new() };
+        self.req.headers.as_ref().unwrap_or(&EMPTY)
     }
 
     /// Handler.client_request_id
@@ -430,7 +433,7 @@ impl<'s> Handler<'s> {
 
     fn authorize(&mut self) -> Result<(), ApiError> {
         if let Some(gate) = &self.service.api_key {
-            gate.check(&self.headers())?;
+            gate.check(self.headers())?;
             if let Some(f) = self.on_keyed.as_mut() {
                 f();
             }
@@ -603,6 +606,8 @@ impl<'s> Handler<'s> {
         if length > DRAIN_LIMIT_BYTES {
             return;
         }
+        // A refusal during growth leaves only the unread suffix, not another full body.
+        length = length.saturating_sub(self.body_consumed as u64);
         while length > 0 {
             match self.wire.conn.read_body(length.min(1 << 16) as usize) {
                 Ok(chunk) if !chunk.is_empty() => length -= chunk.len() as u64,
@@ -636,7 +641,15 @@ impl<'s> Handler<'s> {
         if headers.content_type() != "application/json" {
             return Err(ApiError::status("Use Content-Type: application/json.", 415).into());
         }
-        let raw = self.wire.conn.read_body(length as usize)?;
+        let mut permit = self.service.reserve_body_bytes(0)?;
+        let raw = match self.wire.conn.read_body_budgeted(length as usize, &mut permit, &mut self.body_consumed) {
+            Ok(raw) => raw,
+            Err(error) => {
+                // The budget can fill after part of the body. Never reuse a partially consumed stream.
+                self.wire.close_connection = true;
+                return Err(error);
+            }
+        };
         self.body_read = true;
         self.request_read();
         if raw.len() as u64 != length {
@@ -793,6 +806,11 @@ impl<'s> Handler<'s> {
             if !matches!(content, Value::Str(_) | Value::List(_)) {
                 return Err(ApiError::param("content must be text or a list of token IDs.", "content").into());
             }
+            // Raw tokenization has no context check and also returns all IDs as JSON.
+            const MAX_TOKENIZE_BYTES: usize = 1 << 20;
+            if matches!(content, Value::Str(text) if text.len() > MAX_TOKENIZE_BYTES) {
+                return Err(ApiError::status("Send at most 1 MiB of text in content.", 413).into());
+            }
             let mut body = dict! {"prompt" => content.clone()};
             if let Some(m) = d.get("model") {
                 body.insert("model".into(), m.clone());
@@ -833,6 +851,7 @@ impl<'s> Handler<'s> {
         self.wire.jobs.clear();
         self.output = None;
         self.body_read = false;
+        self.body_consumed = 0;
         self.choice_tokens = 0;
         self.wire.last_write = monotonic();
         let address = self.wire.conn.client_address();

@@ -6,6 +6,23 @@ use crucible_chat::{nemochonk, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+static INPUT: crate::service::ByteBudget = crate::service::ByteBudget::new(8 << 20, "tokenizer input");
+
+pub(super) fn nemo_text_bytes(segments: &[nemochonk::Segment]) -> usize {
+    segments
+        .iter()
+        .map(|segment| match segment {
+            nemochonk::Segment::Text(text) => text.len(),
+            nemochonk::Segment::Control(_) => 0,
+        })
+        .sum()
+}
+
+pub(super) fn admit_encoding(bytes: usize) -> crate::error::Res<crate::service::BytePermit<'static>> {
+    crate::service::check_prompt_bytes(bytes)?;
+    Ok(INPUT.reserve(bytes as u64)?)
+}
+
 /// True when the tokenizer of a server keeps the pieces of its chats: the engine can continue a conversation, from the
 /// paged pool or from host snapshots. Else each turn prefills the whole prompt, and its encoding is a small part of that.
 pub(in crate::cli) fn reuse_in<O: Clone>(call: &Call<O>) -> bool {

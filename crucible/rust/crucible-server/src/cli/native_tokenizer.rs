@@ -12,7 +12,7 @@ use crate::request::{CacheBreakpoint, Request};
 use crate::sched::prefix_marks::{HeadTokenizer, PrefixMarks};
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
 use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, GLM5NEXT_VISION, HY4_VISION, NEMOCHONK_VISION, QWEN_VISION};
-use crucible_chat::content::{ContentEncoder, Restore};
+use crucible_chat::content::{restored_len, ContentEncoder, Restore};
 use crucible_chat::reply_marks::ReplyMemory;
 use crucible_chat::{inkling2, muse_glimmer, nemochonk};
 use crucible_chat::qwen4::{prepare_chat_inputs, template_effort, EncodeOptions, Qwen4ChatEncoder, Segment};
@@ -21,7 +21,7 @@ use crucible_chat::template::{model_family, ChatTemplate, RenderOptions};
 use crucible_chat::tokenizer::{Backend as SegBackend, SegmentTokenizer};
 use crucible_chat::tokenizers::Tokenizer as HfTokenizer;
 use crucible_chat::{Dict, Value};
-use pieces::PieceCache;
+use pieces::{admit_encoding, nemo_text_bytes, PieceCache};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -642,24 +642,24 @@ impl NativeTokenizer {
     ) -> Res<Vec<i64>> {
         if let Kind::NemoChonk { tokenizer, replies } = &self.kind {
             let segments = Self::nemochonk_segments(replies, request, add_generation_prompt, messages)?;
+            let _permit = admit_encoding(nemo_text_bytes(&segments))?;
             return PieceCache::encode_nemochonk(self.chat_cache(request), tokenizer, &segments, has_surrogate)
                 .map_err(|e| map_chat_err(e, request));
         }
         if self.qwen4 {
             let segs = self.qwen4_segments(request, add_generation_prompt, messages)?;
-            if segments_have_surrogate(&segs) {
-                return Err(tokenize_err(request));
-            }
+            if segments_have_surrogate(&segs) { return Err(tokenize_err(request)); }
+            let _permit = admit_encoding(segs.iter().map(|s| s.text.len()).sum())?;
             return self.qwen4_ids(request, &segs).map_err(|_| tokenize_err(request));
         }
         if self.deepseekv41 {
             let segs = self.deepseekv41_segments(request, add_generation_prompt, messages)?;
-            if segs.iter().any(|s| has_surrogate(&s.text)) {
-                return Err(tokenize_err(request));
-            }
+            if segs.iter().any(|s| has_surrogate(&s.text)) { return Err(tokenize_err(request)); }
+            let _permit = admit_encoding(segs.iter().map(|s| s.text.len()).sum())?;
             return self.deepseekv41_ids(request, &segs).map_err(|_| tokenize_err(request));
         }
         let (text, restore) = self.render_prompt_parts(request, add_generation_prompt, messages)?;
+        let _permit = admit_encoding(restored_len(&text, &restore))?;
         self.encode_pieces(&text, &restore, self.chat_cache(request)).map_err(|_| tokenize_err(request))
     }
 
@@ -1070,7 +1070,9 @@ impl HeadTokenizer for NativeTokenizer {
     }
 
     fn encode_prompt(&self, text: &str, restore: &Value) -> Result<Vec<i64>, String> {
-        self.encode_prompt_text(text, &value_to_restore(restore))
+        let restore = value_to_restore(restore);
+        let _permit = admit_encoding(restored_len(text, &restore)).map_err(|e| format!("{e:?}"))?;
+        self.encode_prompt_text(text, &restore)
     }
 }
 
@@ -1131,7 +1133,10 @@ impl Tokenizer for NativeTokenizer {
                     _ => None,
                 })
                 .collect()),
-            Value::Str(text) => self.encode_prompt_text(text, &BTreeMap::new()).map_err(|_| tokenize_err(request)),
+            Value::Str(text) => {
+                let _permit = admit_encoding(text.len())?;
+                self.encode_prompt_text(text, &BTreeMap::new()).map_err(|_| tokenize_err(request))
+            }
             _ => Ok(vec![]),
         }
     }
