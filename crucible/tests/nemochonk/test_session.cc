@@ -2191,12 +2191,47 @@ void CheckBranchCheckpointsSurviveSupersede() {
     second.ids.insert(second.ids.end(), gen.begin(), gen.end());
     for (int i = 0; i < 13; ++i) second.ids.push_back(6000 + i);
     second.shared_prefix_tokens = 70;
-    RunTurn(session, 11, second);
+    int second_cached = 0;
+    RunTurn(session, 11, second, &second_cached);
+    assert(second_cached > second.shared_prefix_tokens);
+    const auto& tails = session.CheckpointsForTest().OffGrid();
+    assert(std::any_of(tails.begin(), tails.end(), [&](const auto& c) {
+      return c.ids.size() == 70 && session.CheckpointsForTest().OffGridSharedUse(c) != 0;
+    }));
     OpenRequest other = first;
     for (int i = 0; i < 20; ++i) other.ids.push_back(9200 + i);
     int other_cached = 0;
     RunTurn(session, 12, other, &other_cached);
     assert(other_cached == 70);
+  }
+  {
+    HotPathPagedMock model;
+    NemoSession session(model, 4096, true, 256, true, 2, {}, opts);
+    OpenRequest r;
+    r.ids.assign(128, 55);
+    r.max_tokens = 1;
+    r.default_stop = false;
+    r.shared_prefix_tokens = 64;
+    RunTurn(session, 20, r);
+    const auto start = [&] {
+      uint64_t best = 0;
+      for (const auto& [id, _] : session.CheckpointsForTest().Grid()) {
+        best = std::max(best, session.CheckpointsForTest().GridSharedUse(id));
+      }
+      return best;
+    };
+    const auto first_hint = start();
+    assert(first_hint > 0);
+    r.ids.push_back(56);
+    const auto opened = session.Open(21, r);
+    assert(opened.front().cached_tokens == 128 && start() > first_hint);
+    session.Close(21);
+    // Multi-tenant isolation: another tenant cannot resume from or promote the first tenant's shared start.
+    OpenRequest other_tenant = r;
+    other_tenant.tenant[0] ^= 0x5au;
+    const auto other_opened = session.Open(22, other_tenant);
+    assert(other_opened.front().cached_tokens == 0);
+    session.Close(22);
   }
   std::puts("NemoChonk branch checkpoints survive supersede passed");
 }

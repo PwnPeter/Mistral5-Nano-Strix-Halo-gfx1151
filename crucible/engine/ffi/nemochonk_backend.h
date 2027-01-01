@@ -366,6 +366,7 @@ class NemoSession final : public ffi::SessionBackend {
   size_t GdpCheckpointCountForTest() const noexcept { return kv_ ? Checkpoints().GridCount() : 0; }
   size_t GdpLruSizeForTest() const noexcept { return kv_ ? Checkpoints().GridLruSize() : 0; }
   size_t HostCheckpointBytesForTest() const noexcept { return kv_ ? Checkpoints().TotalBytes() : 0; }
+  const KvController::CheckpointStore& CheckpointsForTest() const noexcept { return kv_->Checkpoints(); }
   void SetHostPressureOverrideForTest(std::optional<HostPressureSample> sample) {
     if (kv_) kv_->SetHostPressureOverrideForTest(sample);
   }
@@ -1968,6 +1969,7 @@ class NemoSession final : public ffi::SessionBackend {
         model_.RestoreGdpCheckpoint(s.index, Checkpoints().Grid().at(found.full_cid).data());
         Checkpoints().TouchGrid(found.full_cid);
       }
+      Checkpoints().MarkSharedGridPrefix(*kv_pool_, s.pool_seq_id, size_t(r.shared_prefix_tokens), match);
       if (s.cache.live) {
         s.cache.ids.assign(r.ids.begin(), r.ids.begin() + static_cast<std::ptrdiff_t>(match));
         s.cache.images = ExtractCachedImageMeta(s.images, match);
@@ -2151,6 +2153,7 @@ class NemoSession final : public ffi::SessionBackend {
         if (visible && c.tenant == tenant && c.ids.size() == ids.size() && PrefixMatches(c.ids, ids) &&
             CachedImageMetaEqualPrefix(c.images, meta, ids.size())) {
           c.branch_point = true;
+          if (prefix == r.shared_prefix_tokens) Checkpoints().MarkSharedOffGrid(c, c.ids.size());
         }
       }
     }
@@ -2163,6 +2166,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (ClampCachedTokens(int(ids.size()), imgs) != int(ids.size())) return;
     auto meta = ExtractCachedImageMeta(imgs, ids.size());
     const size_t n = ids.size();
+    const bool shared = n == size_t(s.request.shared_prefix_tokens);
     const int rem = int(n % kKvPageTokens);
     kv_->PruneOrphans();
     RememberRoutes(routes);
@@ -2170,13 +2174,14 @@ class NemoSession final : public ffi::SessionBackend {
       // Full 64-token boundary: attach O(1) GDP checkpoint directly to the prefix-tree node (zero KV copy!).
       const size_t block_idx = n / kKvPageTokens - 1;
       const auto existing = kv_pool_->GetGdpCheckpoint(s.pool_seq_id, block_idx);
-      if (existing.has_value() && !refresh && Checkpoints().FindGrid(existing->checkpoint_id)) return;
+      if (existing.has_value() && !refresh && Checkpoints().FindGrid(existing->checkpoint_id)) { if (shared) Checkpoints().MarkSharedGrid(existing->checkpoint_id); return; }
       std::vector<uint8_t> gdp(kNemoGdpCheckpointBytes);
       model_.ExtractGdpCheckpoint(s.index, gdp.data());
       const uint64_t cid = Checkpoints().NextGridId();
       if (kv_pool_->AttachGdpCheckpoint(s.pool_seq_id, block_idx, cid)) {
         if (existing.has_value()) Checkpoints().EraseGrid(existing->checkpoint_id);
         Checkpoints().StoreGrid(cid, std::move(gdp));
+        if (shared) Checkpoints().MarkSharedGrid(cid);
       }
       if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, routes, ids, meta);
       return;
@@ -2190,11 +2195,9 @@ class NemoSession final : public ffi::SessionBackend {
     for (auto it = OffGrid().begin(); it != OffGrid().end(); ++it) {
       if (it->tenant == s.pool_tenant && it->routes == routes && it->ids.size() == n && PrefixMatches(it->ids, ids) &&
           CachedImageMetaEqualPrefix(it->images, meta, n)) {
-        Checkpoints().TouchOffGrid(it);
+        Checkpoints().TouchOffGrid(it, shared, n);
         it->branch_point = it->branch_point || branch_point;
-        if (!it->last_full_key.has_value() && n >= kKvPageTokens) {
-          it->last_full_key = kv_pool_->SequenceBlockKey(s.pool_seq_id, n / kKvPageTokens - 1);
-        }
+        if (!it->last_full_key.has_value() && n >= kKvPageTokens) it->last_full_key = kv_pool_->SequenceBlockKey(s.pool_seq_id, n / kKvPageTokens - 1);
         if (refresh) {
           model_.ExtractGdpCheckpoint(s.index, it->gdp_bytes.data());
           it->tail_bytes.resize(tail_bytes_len);
@@ -2217,7 +2220,7 @@ class NemoSession final : public ffi::SessionBackend {
     ckpt.charge = charge;
     model_.ExtractGdpCheckpoint(s.index, ckpt.gdp_bytes.data());
     model_.TransferPartialTail(s.index, page_idx, rem, ckpt.tail_bytes.data(), /*restore=*/false, draft_);
-    Checkpoints().InsertOffGrid(std::move(ckpt));
+    Checkpoints().InsertOffGrid(std::move(ckpt), shared, n);
   }
   bool AllTailPagesPrivate(uint64_t seq_id, size_t prompt_len) const {
     const auto view = kv_pool_->GetPageTableView(seq_id);

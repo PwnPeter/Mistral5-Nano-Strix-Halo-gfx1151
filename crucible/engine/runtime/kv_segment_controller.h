@@ -129,8 +129,30 @@ class HostCheckpointStore {
   // A resume is a use. Without this the LRU is insertion order, and a burst of new checkpoints evicts a shared prefix
   // that every request resumes from.
   void TouchGrid(uint64_t cid) { TouchCheckpointLru(grid_lru_, grid_lru_pos_, cid); }
+  // The family has matched the tenant, text and images. An ordinary hit must not promote a shared start.
+  void MarkSharedGrid(uint64_t cid) noexcept {
+    if (grid_.find(cid) != grid_.end()) grid_shared_use_[cid] = ++shared_uses_;
+  }
+  void MarkSharedOffGrid(const OffGridEntry& entry, size_t token_count) noexcept {
+    // A settings header shorter than one page can otherwise displace a long reusable start.
+    if (token_count >= kKvPageTokens) off_grid_shared_use_[&entry] = ++shared_uses_;
+  }
+  // A longer hit skips capture at the shared boundary. Only follow full pages of this sequence.
+  void MarkSharedGridPrefix(const KvPagePool& pool, uint64_t seq, size_t tokens, size_t matched) {
+    if (!tokens || tokens > matched || tokens % kKvPageTokens) return;
+    if (const auto meta = pool.GetGdpCheckpoint(seq, tokens / kKvPageTokens - 1)) MarkSharedGrid(meta->checkpoint_id);
+  }
+  uint64_t GridSharedUse(uint64_t cid) const noexcept {
+    const auto it = grid_shared_use_.find(cid);
+    return it == grid_shared_use_.end() ? 0 : it->second;
+  }
+  uint64_t OffGridSharedUse(const OffGridEntry& entry) const noexcept {
+    const auto it = off_grid_shared_use_.find(&entry);
+    return it == off_grid_shared_use_.end() ? 0 : it->second;
+  }
   void EraseGrid(uint64_t cid) {
     upgraded_.erase(cid);
+    grid_shared_use_.erase(cid);
     grid_.erase(cid);
     if (const auto it = grid_lru_pos_.find(cid); it != grid_lru_pos_.end()) {
       grid_lru_.erase(it->second);
@@ -163,12 +185,17 @@ class HostCheckpointStore {
   // Entries can change in place. Only the methods below add, remove or recharge one.
   OffGridList& OffGrid() noexcept { return off_grid_; }
   const OffGridList& OffGrid() const noexcept { return off_grid_; }
-  void TouchOffGrid(OffGridIterator it) { off_grid_.splice(off_grid_.begin(), off_grid_, it); }
-  void InsertOffGrid(OffGridEntry entry) {
+  void TouchOffGrid(OffGridIterator it, bool shared_start = false, size_t token_count = 0) {
+    off_grid_.splice(off_grid_.begin(), off_grid_, it);
+    if (shared_start) MarkSharedOffGrid(*it, token_count);
+  }
+  void InsertOffGrid(OffGridEntry entry, bool shared_start = false, size_t token_count = 0) {
     off_grid_.push_front(std::move(entry));
     off_grid_bytes_ += off_grid_.front().charge;
+    if (shared_start) MarkSharedOffGrid(off_grid_.front(), token_count);
   }
   OffGridIterator EraseOffGrid(OffGridIterator it) {
+    off_grid_shared_use_.erase(&*it);
     off_grid_bytes_ -= it->charge;
     return off_grid_.erase(it);
   }
@@ -177,18 +204,28 @@ class HostCheckpointStore {
     it->charge = charge;
   }
 
-  // Makes room for incoming bytes. The kind that holds more than half of the budget gives way first: an off-grid entry
-  // for a grid payload (prefer_evict_off_grid) and a grid payload for an off-grid entry.
+  // Makes room for incoming bytes. Recently shared starts reserve up to a quarter of the effective
+  // budget so ordinary tails cannot displace them; pins still take precedence even over reserved starts.
   void EvictFor(size_t incoming, size_t budget, bool prefer_evict_off_grid, std::span<const uint64_t> pinned = {},
                 const OffGridEntry* protected_off = nullptr) {
     while (TotalBytes() + incoming > budget) {
-      if (prefer_evict_off_grid) {
-        if (off_grid_bytes_ > budget / 2 && EvictOldestOffGrid(protected_off)) continue;
-        if (EvictOldestGrid(pinned) || EvictOldestOffGrid(protected_off)) continue;
-      } else {
-        if (grid_.size() * grid_entry_bytes_ > budget / 2 && EvictOldestGrid(pinned)) continue;
-        if (EvictOldestOffGrid(protected_off) || EvictOldestGrid(pinned)) continue;
-      }
+      std::unordered_set<uint64_t> reserved_grid;
+      std::unordered_set<const OffGridEntry*> reserved_off;
+      ComputeSharedReserve(budget, reserved_grid, reserved_off);
+      const auto evict = [&](bool skip_reserved) {
+        if (prefer_evict_off_grid) {
+          if (off_grid_bytes_ > budget / 2 && EvictOldestOffGrid(protected_off, skip_reserved ? &reserved_off : nullptr))
+            return true;
+          return EvictOldestGrid(pinned, skip_reserved ? &reserved_grid : nullptr) ||
+                 EvictOldestOffGrid(protected_off, skip_reserved ? &reserved_off : nullptr);
+        }
+        if (grid_.size() * grid_entry_bytes_ > budget / 2 &&
+            EvictOldestGrid(pinned, skip_reserved ? &reserved_grid : nullptr))
+          return true;
+        return EvictOldestOffGrid(protected_off, skip_reserved ? &reserved_off : nullptr) ||
+               EvictOldestGrid(pinned, skip_reserved ? &reserved_grid : nullptr);
+      };
+      if (evict(/*skip_reserved=*/true) || evict(/*skip_reserved=*/false)) continue;
       return;
     }
   }
@@ -196,24 +233,63 @@ class HostCheckpointStore {
   // Drops off-grid entries whose last full page left both the pool and the disk: no prompt can reach them. Does work
   // only after a cold eviction, after MarkPruneRecheck, or while an entry depends on a page on disk.
   void PruneOrphans(const KvPagePool& pool, nemochonk::KvPageSpillStore* spill_store) {
+    const size_t before = off_grid_.size();
     PruneOrphanedOffGridCheckpoints(pool, spill_store, off_grid_, off_grid_bytes_, pruned_at_evictions_,
                                     prune_recheck_);
+    if (off_grid_.size() != before && !off_grid_shared_use_.empty()) {
+      std::unordered_set<const OffGridEntry*> live;
+      live.reserve(off_grid_.size());
+      for (const auto& entry : off_grid_) live.insert(&entry);
+      for (auto it = off_grid_shared_use_.begin(); it != off_grid_shared_use_.end();) {
+        it = live.count(it->first) ? std::next(it) : off_grid_shared_use_.erase(it);
+      }
+    }
   }
   // Call it when pages leave the pool without a cold eviction (a release that does not keep them).
   void MarkPruneRecheck() noexcept { prune_recheck_ = true; }
 
  private:
-  bool EvictOldestGrid(std::span<const uint64_t> pinned) {
+  void ComputeSharedReserve(size_t budget, std::unordered_set<uint64_t>& reserved_grid,
+                            std::unordered_set<const OffGridEntry*>& reserved_off) const {
+    if (grid_shared_use_.empty() && off_grid_shared_use_.empty()) return;
+    struct SharedItem {
+      uint64_t order;
+      size_t bytes;
+      uint64_t grid_id;
+      const OffGridEntry* off_ptr;
+    };
+    std::vector<SharedItem> items;
+    items.reserve(grid_shared_use_.size() + off_grid_shared_use_.size());
+    for (const auto& [cid, order] : grid_shared_use_) {
+      if (order && grid_.count(cid)) items.push_back({order, grid_entry_bytes_, cid, nullptr});
+    }
+    for (const auto& entry : off_grid_) {
+      const auto it = off_grid_shared_use_.find(&entry);
+      if (it != off_grid_shared_use_.end() && it->second) items.push_back({it->second, entry.charge, 0, &entry});
+    }
+    std::sort(items.begin(), items.end(), [](const SharedItem& a, const SharedItem& b) { return a.order > b.order; });
+    size_t room = budget / 4;
+    for (const auto& item : items) {
+      if (item.bytes > room) continue;
+      if (item.off_ptr) reserved_off.insert(item.off_ptr);
+      else reserved_grid.insert(item.grid_id);
+      room -= item.bytes;
+    }
+  }
+  bool EvictOldestGrid(std::span<const uint64_t> pinned, const std::unordered_set<uint64_t>* reserved) {
     const auto victim = std::find_if(grid_lru_.begin(), grid_lru_.end(), [&](uint64_t id) {
+      if (reserved && reserved->count(id)) return false;
       return std::find(pinned.begin(), pinned.end(), id) == pinned.end();
     });
     if (victim == grid_lru_.end()) return false;
     EraseGrid(uint64_t(*victim));
     return true;
   }
-  bool EvictOldestOffGrid(const OffGridEntry* protected_off) {
+  bool EvictOldestOffGrid(const OffGridEntry* protected_off,
+                          const std::unordered_set<const OffGridEntry*>* reserved) {
     for (auto it = off_grid_.end(); it != off_grid_.begin();) {
       if (&*--it == protected_off) continue;
+      if (reserved && reserved->count(&*it)) continue;
       EraseOffGrid(it);
       return true;
     }
@@ -223,11 +299,14 @@ class HostCheckpointStore {
   size_t grid_entry_bytes_;
   size_t cache_budget_bytes_;
   uint64_t last_grid_id_ = 0;
+  uint64_t shared_uses_ = 0;
   GridMap grid_;
   std::list<uint64_t> grid_lru_;  // least recently used first
   std::unordered_map<uint64_t, std::list<uint64_t>::iterator> grid_lru_pos_;
+  std::unordered_map<uint64_t, uint64_t> grid_shared_use_;
   std::unordered_set<uint64_t> upgraded_;
   OffGridList off_grid_;
+  std::unordered_map<const OffGridEntry*, uint64_t> off_grid_shared_use_;
   size_t off_grid_bytes_ = 0;
   uint64_t pruned_at_evictions_ = 0;
   bool prune_recheck_ = false;
