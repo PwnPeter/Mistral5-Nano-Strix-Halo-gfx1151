@@ -343,7 +343,7 @@ void Startup() {
   CHECK(mock.config.kv_cold_max_idle_seconds == 600.0);
   t.Send(R"({"op":"ping"})", "ping");
   CHECK(t.lines.size() == 1);
-  t.Send(R"({"op":"shutdown"})", "shutdown");
+  t.Send(R"({"op":"shutdown"})", "shutdown", 0);
   CHECK(t.lines.size() == 1);
   CHECK(t.serve->Finish() == 0 && mock.settles == 1);
   Test vision({"--streams", "1", "--ctx", "65536", "--vision", "1"});
