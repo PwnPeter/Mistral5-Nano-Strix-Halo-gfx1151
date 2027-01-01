@@ -1578,6 +1578,53 @@ int main() {
     std::printf("  [Wave15 SplitK-Attn ctx=%d + PendingTapRing + Rewind] max_diff=%.5f OK!\n", kCtx, max_diff);
   }
 
+  // Wave 21 (SGLang #58863): verify 10/15-split long-window attention (ctx=1280 >= 1024, window=16384)
+  // and zero-array 2-pass merge match exact single-split across both L0..3 (10 splits) and L4 (15 splits).
+  {
+    auto g_w21 = MakeTestGeom(NemoDFlashTapMode::kBlockReadout, /*is_causal=*/false, /*conv_taps=*/4,
+                              /*full_nope_last=*/true, /*vocab=*/512);
+    g_w21.sliding_window = 16384;
+    g_w21.global_window = 16384;
+    CHECK(ResolveDraftAttnSplits(1, g_w21.q_heads, g_w21.block_size, g_w21.sliding_window) == 10);
+    CHECK(ResolveDraftAttnSplits(1, g_w21.q_heads, 8, g_w21.global_window) == 15);
+    const NemoDFlashHostWeights hw = MakeTestWeights(g_w21, /*exl3=*/false, 58863u);
+    setenv("CRUCIBLE_DRAFT_CHAIN", "bits=16,graph=0,hybrid=0", 1);
+    setenv("CRUCIBLE_DRAFT_HEAD", "full", 1);
+    GpuRuntime rt_fast, rt_ref;
+    rt_fast.Init(hw, 16384, /*exact=*/false, /*tree=*/false, /*allocate_wide_gdp_saved=*/false);
+    rt_ref.Init(hw, 16384, /*exact=*/true, /*tree=*/false, /*allocate_wide_gdp_saved=*/false);
+
+    std::mt19937 rng(58863);
+    std::normal_distribution<float> nd(0.0f, 0.20f);
+    constexpr int kCtx = 1280;
+    std::vector<uint16_t> taps(size_t(kCtx) * size_t(g_w21.FeatureWidth()));
+    for (uint16_t& b : taps) b = NemoDFlashF32ToBf16(nd(rng));
+    for (int off = 0; off < kCtx; off += 64) {
+      const int n = std::min(64, kCtx - off);
+      const size_t bytes = size_t(n) * size_t(g_w21.FeatureWidth()) * sizeof(uint16_t);
+      const uint16_t* src = taps.data() + size_t(off) * size_t(g_w21.FeatureWidth());
+      CheckHip(hipMemcpy(rt_fast.Ws().taps_bf16, src, bytes, hipMemcpyHostToDevice), "w21 taps fast");
+      CheckHip(hipMemcpy(rt_ref.Ws().taps_bf16, src, bytes, hipMemcpyHostToDevice), "w21 taps ref");
+      rt_fast.CommitCapturedLinear(0, 0, n, off);
+      rt_ref.CommitCapturedLinear(0, 0, n, off);
+    }
+    std::vector<uint16_t> emb_table(size_t(g_w21.vocab) * size_t(g_w21.hidden));
+    for (uint16_t& b : emb_table) b = NemoDFlashF32ToBf16(nd(rng));
+    DevBuf d_emb;
+    d_emb.Upload(emb_table.data(), emb_table.size() * sizeof(uint16_t));
+    LaunchDraftBlock(rt_fast.Weights(), rt_fast.Slot(0), d_emb.As<uint16_t>(), 23, kCtx, rt_fast.Ws(), false, nullptr);
+    LaunchDraftBlock(rt_ref.Weights(), rt_ref.Slot(0), d_emb.As<uint16_t>(), 23, kCtx, rt_ref.Ws(), true, nullptr);
+    CheckHip(hipDeviceSynchronize(), "w21 split-kv sync");
+    const size_t n_out = size_t(g_w21.Proposals()) * size_t(g_w21.hidden);
+    std::vector<float> out_fast(n_out), out_ref(n_out);
+    CheckHip(hipMemcpy(out_fast.data(), rt_fast.Ws().draft_out, n_out * sizeof(float), hipMemcpyDeviceToHost), "w21 fast");
+    CheckHip(hipMemcpy(out_ref.data(), rt_ref.Ws().draft_out, n_out * sizeof(float), hipMemcpyDeviceToHost), "w21 ref");
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < n_out; ++i) max_diff = std::max(max_diff, std::fabs(out_fast[i] - out_ref[i]));
+    CHECK(max_diff < 0.08f);
+    std::printf("  [Wave21 SplitKV-10/15 ctx=%d win=16384] max_diff=%.5f OK!\n", kCtx, max_diff);
+  }
+
   std::puts("nemochonk_dflash2_gpu: PASS");
   return 0;
 }

@@ -40,7 +40,8 @@ inline constexpr int kWideGdpRows = dflash::kBlockRows;  // 16
 inline constexpr int kPrefixTopKChunks = 160;            // 4 WGs/CU across 40 CUs (zero tail imbalance!)
 inline constexpr int kTailTopKChunks = 40;               // 1 WG/CU across 40 CUs
 inline constexpr int kMaxTopKChunks = kPrefixTopKChunks + kTailTopKChunks;
-inline constexpr int kAttnSplits = 5;                    // Split-K context partitions (240/120 WGs = exact 6x/3x 40 CUs!)
+inline constexpr int kAttnSplits = kDFlashAttnSplits;        // Base split-K partitions (5)
+inline constexpr int kAttnMaxSplits = kDFlashAttnMaxSplits;  // Long-window split-K cap (15, adapted from SGLang #58863)
 inline constexpr int kPendingTapCap = 64;                // Deferred BF16 tap ring capacity per slot (~1.9 MiB, matches commit_chunk)
 inline constexpr size_t kWideGdpWindowFloats =
     size_t(kWideGdpRows) * size_t(kernels::kGdpMatrix) + size_t(kWideGdpRows + 2) * size_t(kernels::kGdpChannels);
@@ -197,8 +198,8 @@ struct GpuWorkspaceRef {
   float* mlp_conv_proj = nullptr;     // [max_draft_rows, max_conv_proj]
   float* qkv = nullptr;               // [max_draft_rows, max_q_dim + 2 * max_kv_dim]
   float* att = nullptr;               // [max_draft_rows, max_q_dim]
-  float* attn_partial_out = nullptr;  // [max_draft_rows, q_heads, kAttnSplits, head_dim]
-  float* attn_partial_ml = nullptr;   // [max_draft_rows, q_heads, kAttnSplits, 2]
+  float* attn_partial_out = nullptr;  // [max_draft_rows, q_heads, kAttnMaxSplits, head_dim]
+  float* attn_partial_ml = nullptr;   // [max_draft_rows, q_heads, kAttnMaxSplits, 2]
   float* gate_up = nullptr;           // [max_draft_rows, 2 * max_intermediate]
   float* gate = nullptr;              // [max_draft_rows, max_intermediate]
   float* q4_split_buf = nullptr;      // [kMaxSplitK, 16, max(D, NC)] L2-resident 40-CU exact-wave scratch
@@ -820,9 +821,9 @@ class GpuRuntime {
     qkv_.Alloc(size_t(max_draft_rows) * size_t(Q + 2 * KV) * sizeof(float));
     att_.Alloc(size_t(max_draft_rows) * size_t(Q) * sizeof(float));
     if constexpr (wave16::cu40_waves || wave16::bf16_draft_act) {
-      attn_partial_out_.Alloc(size_t(max_draft_rows) * size_t(geom_.q_heads) * size_t(kAttnSplits) *
+      attn_partial_out_.Alloc(size_t(max_draft_rows) * size_t(geom_.q_heads) * size_t(kAttnMaxSplits) *
                               size_t(geom_.head_dim) * sizeof(float));
-      attn_partial_ml_.Alloc(size_t(max_draft_rows) * size_t(geom_.q_heads) * size_t(kAttnSplits) * 2u * sizeof(float));
+      attn_partial_ml_.Alloc(size_t(max_draft_rows) * size_t(geom_.q_heads) * size_t(kAttnMaxSplits) * 2u * sizeof(float));
     }
     gate_up_.Alloc(size_t(max_draft_rows) * size_t(2 * I) * sizeof(float));
     gate_.Alloc(size_t(max_draft_rows) * size_t(I) * sizeof(float));

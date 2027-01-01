@@ -280,11 +280,12 @@ inline void LaunchDraftBlockBatchBf16(const GpuWeightsRef& w, const BatchSlotDes
     BlockQkNormRopeBatchBf16Kernel<<<dim3(g.q_heads + g.kv_heads, Bk, num_slots), 64, 0, s>>>(
         qkv_b, qkv_stride, L.q_norm, L.k_norm, g.q_heads, g.kv_heads, g.head_dim, Bk, g.rms_norm_eps, g.rope_theta,
         descs_dev, !g.layer_no_rope[size_t(l)]);
-    BlockAttnSplitBf16Kernel<<<dim3(g.q_heads, (q_r + 7) / 8, num_slots * kAttnSplits), 256, 0, s>>>(
+    const int n_splits = ResolveDraftAttnSplits(num_slots, g.q_heads, q_r, g.LayerWindow(l));
+    BlockAttnSplitBf16Kernel<<<dim3(g.q_heads, (q_r + 7) / 8, num_slots * n_splits), 256, 0, s>>>(
         qkv_b, qkv_stride, descs_dev, l, g.q_heads, g.kv_heads, g.head_dim, Bk, q_r, g.LayerWindow(l), g.is_causal,
-        ws.attn_partial_out, ws.attn_partial_ml);
+        n_splits, ws.attn_partial_out, ws.attn_partial_ml);
     BlockAttnMergeBf16Kernel<<<dim3(g.q_heads, q_r, num_slots), 32, 0, s>>>(
-        ws.attn_partial_out, ws.attn_partial_ml, g.q_heads, g.head_dim, Bk, q_r, att_b);
+        ws.attn_partial_out, ws.attn_partial_ml, g.q_heads, g.head_dim, Bk, q_r, n_splits, att_b);
     run_q4(L.o_proj, att_b, post_total, m_b, D);
     ConvFinishAddNormBatchBf16Kernel<<<dim3(q_r, num_slots), 256, 0, s>>>(
         m_b, cp_b, L.attn_conv_base, res_b, L.post_attn_norm, D, Bk, Bk, g.conv_taps, g.conv_group_size, g.rms_norm_eps,

@@ -706,4 +706,20 @@ inline NemoDFlashGeometry ParseNemoDFlashConfigJson(const std::string& path, boo
   return ParseNemoDFlashConfigText(text, path, allow_synthetic_target, global_window_override);
 }
 
+inline constexpr int kDFlashAttnSplits = 5;      // Base split-K partitions (240 WGs = 6x40 CUs on L0..3)
+inline constexpr int kDFlashAttnMaxSplits = 15;  // Max split-K partitions (360 WGs = 9x40 CUs on L4 long-window)
+
+// Adapted from SGLang #58863: scale split-KV partitions for long-window single-slot draft attention while
+// keeping exact 40-CU wave multiples (5/10/15) and HIP-Graph-static grid dimensions.
+constexpr int ResolveDraftAttnSplits(int num_slots, int q_heads, int q_rows, int window) noexcept {
+  (void)q_heads;
+  if (num_slots > 1) return kDFlashAttnSplits;
+  if (q_rows <= 8) {
+    if (window > 8192) return 15;
+    if (window >= 4096) return 10;
+    return kDFlashAttnSplits;
+  }
+  return window > 4096 ? 10 : kDFlashAttnSplits;
+}
+
 }  // namespace crucible::nemochonk

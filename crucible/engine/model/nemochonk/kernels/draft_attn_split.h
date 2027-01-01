@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Split-K cooperative FlashAttention kernels for NemoChonk DFlash 2 drafters (included by dflash2_kernels.hip).
-// Wave 16: supports q_rows < block_size (L4 16->8 truncation while preserving 16-row self-KV!), kAttnSplits=5
-// (240 WGs = 6x40 CUs exact on L0..3; 120 WGs = 3x40 CUs exact on L4!), and both FP32 & packed BF16 activations.
+// Supports q_rows < block_size (L4 16->8 truncation while preserving 16-row self-KV), adaptive 5/10/15 split-KV
+// occupancy on long windows (adapted from SGLang #58863), zero-array 2-pass stage-2 merge (0 spills), and FP32/BF16.
 #pragma once
 
 template <typename ActT>
@@ -47,7 +47,7 @@ template <typename ActT>
 __device__ __forceinline__ void BlockAttnSplitImpl(const ActT* __restrict__ qkv, int qkv_stride,
                                                    const BatchSlotDesc* __restrict__ descs, int layer, int q_heads,
                                                    int kv_heads, int head_dim, int block_size, int q_rows, int window,
-                                                   bool is_causal, float* __restrict__ partial_out,
+                                                   bool is_causal, int n_splits, float* __restrict__ partial_out,
                                                    float* __restrict__ partial_ml) {
   __shared__ uint16_t k_lds[16][128];
   __shared__ uint16_t v_lds[16][128];
@@ -55,8 +55,8 @@ __device__ __forceinline__ void BlockAttnSplitImpl(const ActT* __restrict__ qkv,
   const int tid = int(threadIdx.x), wave = tid >> 5, lane = tid & 31;
   const int t_tok = tid >> 4, t_seg = tid & 15;
   const int qh = int(blockIdx.x), r_base = int(blockIdx.y) * 8;
-  const int slot = int(blockIdx.z) / kAttnSplits;
-  const int sp = int(blockIdx.z) % kAttnSplits;
+  const int slot = int(blockIdx.z) / n_splits;
+  const int sp = int(blockIdx.z) % n_splits;
   const int r = r_base + wave;
   const bool row_live = (r < q_rows);
   const int kvh = qh / (q_heads / kv_heads), kvd = kv_heads * head_dim, q_dim = q_heads * head_dim;
@@ -70,11 +70,12 @@ __device__ __forceinline__ void BlockAttnSplitImpl(const ActT* __restrict__ qkv,
   const int pos = desc.pos, ctx_rows = desc.ctx_rows[layer];
   const int wg_first = max(pos - ctx_rows, pos + r_base - window + 1);
   const int wg_ctx = max(0, pos - wg_first);
-  const bool split_active = (wg_ctx >= 256);
+  // HIP-Graph-safe dynamic gating: keep short contexts at 1 or kAttnSplits (5), full n_splits (10/15) for >= 1024.
+  const int active_splits = (wg_ctx < 256) ? 1 : ((wg_ctx < 1024) ? min(n_splits, kAttnSplits) : n_splits);
 
-  if (!split_active && sp > 0) {
+  if (sp >= active_splits) {
     if (row_live && lane == 0) {
-      const size_t ml_idx = ((size_t(row) * size_t(q_heads) + size_t(qh)) * size_t(kAttnSplits) + size_t(sp)) * 2u;
+      const size_t ml_idx = ((size_t(row) * size_t(q_heads) + size_t(qh)) * size_t(n_splits) + size_t(sp)) * 2u;
       partial_ml[ml_idx + 0] = -INFINITY;
       partial_ml[ml_idx + 1] = 0.0f;
     }
@@ -139,10 +140,10 @@ __device__ __forceinline__ void BlockAttnSplitImpl(const ActT* __restrict__ qkv,
   const int r_first = max(pos - ctx_rows, pos + r - window + 1);
   const int seg = head_dim >> 4;
   int p_lo = wg_first, p_hi = pos;
-  if (split_active) {
+  if (active_splits > 1) {
     const int n_tiles = (wg_ctx + 15) >> 4;
-    p_lo = wg_first + (((sp * n_tiles) / kAttnSplits) << 4);
-    p_hi = min(pos, wg_first + ((((sp + 1) * n_tiles) / kAttnSplits) << 4));
+    p_lo = wg_first + (((sp * n_tiles) / active_splits) << 4);
+    p_hi = min(pos, wg_first + ((((sp + 1) * n_tiles) / active_splits) << 4));
   }
   for (int p0 = p_lo; p0 < p_hi; p0 += 16) {
     const int tile_n = min(16, p_hi - p0);
@@ -167,7 +168,7 @@ __device__ __forceinline__ void BlockAttnSplitImpl(const ActT* __restrict__ qkv,
     __syncthreads();
   }
 
-  if ((!split_active && sp == 0) || (split_active && sp == kAttnSplits - 1)) {
+  if (sp == active_splits - 1) {
     if (t_tok < block_size) {
       const size_t base = size_t(row0 + t_tok) * size_t(qkv_stride) + size_t(q_dim) + size_t(kvh) * size_t(head_dim) +
                           size_t(t_seg) * seg;
@@ -181,7 +182,7 @@ __device__ __forceinline__ void BlockAttnSplitImpl(const ActT* __restrict__ qkv,
   }
 
   if (row_live) {
-    const size_t p_idx = (size_t(row) * size_t(q_heads) + size_t(qh)) * size_t(kAttnSplits) + size_t(sp);
+    const size_t p_idx = (size_t(row) * size_t(q_heads) + size_t(qh)) * size_t(n_splits) + size_t(sp);
     if (lane == 0) {
       partial_ml[p_idx * 2u + 0] = m;
       partial_ml[p_idx * 2u + 1] = l;
@@ -196,39 +197,35 @@ __device__ __forceinline__ void BlockAttnSplitImpl(const ActT* __restrict__ qkv,
 template <typename ActT>
 __device__ __forceinline__ void BlockAttnMergeImpl(const float* __restrict__ partial_out,
                                                    const float* __restrict__ partial_ml, int q_heads, int head_dim,
-                                                   int block_size, int q_rows, ActT* __restrict__ out) {
+                                                   int block_size, int q_rows, int n_splits, ActT* __restrict__ out) {
   const int qh = int(blockIdx.x), r = int(blockIdx.y), slot = int(blockIdx.z), lane = int(threadIdx.x);
   if (r >= q_rows) return;
   const int row = slot * block_size + r;
   const int per = head_dim >> 5;
-  const size_t base = (size_t(row) * size_t(q_heads) + size_t(qh)) * size_t(kAttnSplits);
+  const size_t base = (size_t(row) * size_t(q_heads) + size_t(qh)) * size_t(n_splits);
 
+  // Zero-array 2-pass combine (adapted from SGLang #58863): 0 spills / 0 scratch up to kAttnMaxSplits=15, 0-ULP exact.
   float m_max = -INFINITY;
-  float ms[kAttnSplits], ls[kAttnSplits];
-#pragma unroll
-  for (int sp = 0; sp < kAttnSplits; ++sp) {
-    ms[sp] = partial_ml[(base + size_t(sp)) * 2u + 0];
-    ls[sp] = partial_ml[(base + size_t(sp)) * 2u + 1];
-    if (ls[sp] > 0.0f) m_max = fmaxf(m_max, ms[sp]);
+  for (int sp = 0; sp < n_splits; ++sp) {
+    const float ls = partial_ml[(base + size_t(sp)) * 2u + 1];
+    if (ls > 0.0f) m_max = fmaxf(m_max, partial_ml[(base + size_t(sp)) * 2u + 0]);
   }
-  float ws[kAttnSplits];
   float l_tot = 0.0f;
-#pragma unroll
-  for (int sp = 0; sp < kAttnSplits; ++sp) {
-    ws[sp] = (ls[sp] > 0.0f) ? __expf(ms[sp] - m_max) : 0.0f;
-    l_tot = fmaf(ls[sp], ws[sp], l_tot);
-  }
-  const float inv_l = l_tot > 0.0f ? (1.0f / l_tot) : 0.0f;
   float acc[4] = {};
+  for (int sp = 0; sp < n_splits; ++sp) {
+    const float ls = partial_ml[(base + size_t(sp)) * 2u + 1];
+    if (ls > 0.0f) {
+      const float w = __expf(partial_ml[(base + size_t(sp)) * 2u + 0] - m_max);
+      l_tot = fmaf(ls, w, l_tot);
+      if (w > 0.0f) {
+        const float* src = partial_out + (base + size_t(sp)) * size_t(head_dim) + size_t(lane) * per;
 #pragma unroll
-  for (int sp = 0; sp < kAttnSplits; ++sp) {
-    if (ws[sp] > 0.0f) {
-      const float* src = partial_out + (base + size_t(sp)) * size_t(head_dim) + size_t(lane) * per;
-#pragma unroll
-      for (int j = 0; j < 4; ++j)
-        if (j < per) acc[j] = fmaf(ws[sp], src[j], acc[j]);
+        for (int j = 0; j < 4; ++j)
+          if (j < per) acc[j] = fmaf(w, src[j], acc[j]);
+      }
     }
   }
+  const float inv_l = l_tot > 0.0f ? (1.0f / l_tot) : 0.0f;
   ActT* dst = out + (size_t(row) * size_t(q_heads) + size_t(qh)) * size_t(head_dim) + size_t(lane) * per;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
@@ -344,33 +341,33 @@ __global__ void __launch_bounds__(256) BlockAttnBatchKernel(const float* __restr
 __global__ void __launch_bounds__(256) BlockAttnSplitKernel(const float* __restrict__ qkv, int qkv_stride,
                                                             const BatchSlotDesc* __restrict__ descs, int layer,
                                                             int q_heads, int kv_heads, int head_dim, int block_size,
-                                                            int q_rows, int window, bool is_causal,
+                                                            int q_rows, int window, bool is_causal, int n_splits,
                                                             float* __restrict__ partial_out,
                                                             float* __restrict__ partial_ml) {
   BlockAttnSplitImpl<float>(qkv, qkv_stride, descs, layer, q_heads, kv_heads, head_dim, block_size, q_rows, window,
-                            is_causal, partial_out, partial_ml);
+                            is_causal, n_splits, partial_out, partial_ml);
 }
 
 __global__ void __launch_bounds__(32) BlockAttnMergeKernel(const float* __restrict__ partial_out,
                                                            const float* __restrict__ partial_ml, int q_heads,
-                                                           int head_dim, int block_size, int q_rows,
+                                                           int head_dim, int block_size, int q_rows, int n_splits,
                                                            float* __restrict__ out) {
-  BlockAttnMergeImpl<float>(partial_out, partial_ml, q_heads, head_dim, block_size, q_rows, out);
+  BlockAttnMergeImpl<float>(partial_out, partial_ml, q_heads, head_dim, block_size, q_rows, n_splits, out);
 }
 
 __global__ void __launch_bounds__(256) BlockAttnSplitBf16Kernel(const uint16_t* __restrict__ qkv, int qkv_stride,
                                                                 const BatchSlotDesc* __restrict__ descs, int layer,
                                                                 int q_heads, int kv_heads, int head_dim, int block_size,
-                                                                int q_rows, int window, bool is_causal,
+                                                                int q_rows, int window, bool is_causal, int n_splits,
                                                                 float* __restrict__ partial_out,
                                                                 float* __restrict__ partial_ml) {
   BlockAttnSplitImpl<uint16_t>(qkv, qkv_stride, descs, layer, q_heads, kv_heads, head_dim, block_size, q_rows, window,
-                               is_causal, partial_out, partial_ml);
+                               is_causal, n_splits, partial_out, partial_ml);
 }
 
 __global__ void __launch_bounds__(32) BlockAttnMergeBf16Kernel(const float* __restrict__ partial_out,
                                                                const float* __restrict__ partial_ml, int q_heads,
-                                                               int head_dim, int block_size, int q_rows,
+                                                               int head_dim, int block_size, int q_rows, int n_splits,
                                                                uint16_t* __restrict__ out) {
-  BlockAttnMergeImpl<uint16_t>(partial_out, partial_ml, q_heads, head_dim, block_size, q_rows, out);
+  BlockAttnMergeImpl<uint16_t>(partial_out, partial_ml, q_heads, head_dim, block_size, q_rows, n_splits, out);
 }

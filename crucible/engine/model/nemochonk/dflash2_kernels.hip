@@ -2313,12 +2313,13 @@ void LaunchDraftBlockBatch(const GpuWeightsRef& w, const BatchSlotDesc* descs_de
     CheckHip(hipGetLastError(), "BlockQkNormRopeBatchKernel");
 
     if (!force_exact && wave16::cu40_waves && ws.attn_partial_out && ws.attn_partial_ml) {
-      BlockAttnSplitKernel<<<dim3(g.q_heads, (q_r + 7) / 8, num_slots * kAttnSplits), 256, 0, s>>>(
+      const int n_splits = ResolveDraftAttnSplits(num_slots, g.q_heads, q_r, g.LayerWindow(l));
+      BlockAttnSplitKernel<<<dim3(g.q_heads, (q_r + 7) / 8, num_slots * n_splits), 256, 0, s>>>(
           ws.qkv, qkv_stride, descs_dev, l, g.q_heads, g.kv_heads, g.head_dim, Bk, q_r, g.LayerWindow(l), g.is_causal,
-          ws.attn_partial_out, ws.attn_partial_ml);
+          n_splits, ws.attn_partial_out, ws.attn_partial_ml);
       CheckHip(hipGetLastError(), "BlockAttnSplitKernel");
       BlockAttnMergeKernel<<<dim3(g.q_heads, q_r, num_slots), 32, 0, s>>>(
-          ws.attn_partial_out, ws.attn_partial_ml, g.q_heads, g.head_dim, Bk, q_r, ws.att);
+          ws.attn_partial_out, ws.attn_partial_ml, g.q_heads, g.head_dim, Bk, q_r, n_splits, ws.att);
       CheckHip(hipGetLastError(), "BlockAttnMergeKernel");
     } else {
       BlockAttnBatchKernel<<<dim3(g.q_heads, (q_r + 7) / 8, num_slots), 256, 0, s>>>(

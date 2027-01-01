@@ -702,6 +702,69 @@ void TestWideDecodeKeepsTheBranches() {
   }
 }
 
+// Verify SGLang #58863-adapted split-KV policy (40-CU alignment + HIP-Graph static bounds) and
+// 0-ULP bit-equivalence between the zero-array 2-pass combine and the legacy 3-array combine.
+void TestDraftAttnSplitsAndTwoPassMerge() {
+  // TensorFold 24-head C1: L0..3 stay at 5 (240 WGs = 6x40 CUs); L4 scales to 10 (4K..8K, 240 WGs) / 15 (>8K, 360 WGs).
+  CHECK(ResolveDraftAttnSplits(1, 24, 16, 4096) == 5);
+  CHECK(ResolveDraftAttnSplits(1, 24, 16, 16384) == 10);
+  CHECK(ResolveDraftAttnSplits(1, 24, 8, 2048) == 5);
+  CHECK(ResolveDraftAttnSplits(1, 24, 8, 4096) == 10);
+  CHECK(ResolveDraftAttnSplits(1, 24, 8, 8192) == 10);
+  CHECK(ResolveDraftAttnSplits(1, 24, 8, 16384) == 15);
+  CHECK(ResolveDraftAttnSplits(1, 24, 8, 32768) == 15);
+  // Multi-slot C4 stays at base 5 splits (480/960 WGs already saturate 40 CUs).
+  CHECK(ResolveDraftAttnSplits(4, 24, 8, 32768) == 5);
+  CHECK(ResolveDraftAttnSplits(4, 24, 16, 16384) == 5);
+  for (int slots : {1, 2, 4})
+    for (int heads : {16, 24})
+      for (int qr : {8, 16})
+        for (int win : {512, 2048, 4096, 8192, 16384, 32768}) {
+          const int sp = ResolveDraftAttnSplits(slots, heads, qr, win);
+          CHECK(sp >= kDFlashAttnSplits && sp <= kDFlashAttnMaxSplits);
+          CHECK((heads * ((qr + 7) / 8) * slots * sp) % 40 == 0);
+        }
+
+  // 0-ULP equivalence of zero-array 2-pass combine vs 3-array combine across n_splits in {1, 5, 10, 15}.
+  std::mt19937 rng(58863);
+  std::uniform_real_distribution<float> dist_m(-40.0f, 40.0f), dist_l(0.01f, 8.0f), dist_v(-2.0f, 2.0f);
+  for (const int n_splits : {1, 5, 10, 15}) {
+    for (int trial = 0; trial < 64; ++trial) {
+      std::array<float, kDFlashAttnMaxSplits> ms{}, ls{}, out_part{};
+      for (int sp = 0; sp < n_splits; ++sp) {
+        const bool active = (sp == 0) || ((rng() & 3u) != 0u);
+        ms[size_t(sp)] = active ? dist_m(rng) : -INFINITY;
+        ls[size_t(sp)] = active ? dist_l(rng) : 0.0f;
+        out_part[size_t(sp)] = active ? dist_v(rng) : 0.0f;
+      }
+      float m1 = -INFINITY;
+      for (int sp = 0; sp < n_splits; ++sp) if (ls[size_t(sp)] > 0.0f) m1 = std::fmax(m1, ms[size_t(sp)]);
+      std::array<float, kDFlashAttnMaxSplits> ws{};
+      float l1 = 0.0f;
+      for (int sp = 0; sp < n_splits; ++sp) {
+        ws[size_t(sp)] = ls[size_t(sp)] > 0.0f ? std::exp(ms[size_t(sp)] - m1) : 0.0f;
+        l1 = std::fma(ls[size_t(sp)], ws[size_t(sp)], l1);
+      }
+      float a1 = 0.0f;
+      for (int sp = 0; sp < n_splits; ++sp) if (ws[size_t(sp)] > 0.0f) a1 = std::fma(ws[size_t(sp)], out_part[size_t(sp)], a1);
+      const float r1 = a1 * (l1 > 0.0f ? 1.0f / l1 : 0.0f);
+
+      float m2 = -INFINITY;
+      for (int sp = 0; sp < n_splits; ++sp) if (ls[size_t(sp)] > 0.0f) m2 = std::fmax(m2, ms[size_t(sp)]);
+      float l2 = 0.0f, a2 = 0.0f;
+      for (int sp = 0; sp < n_splits; ++sp) {
+        if (ls[size_t(sp)] > 0.0f) {
+          const float w = std::exp(ms[size_t(sp)] - m2);
+          l2 = std::fma(ls[size_t(sp)], w, l2);
+          if (w > 0.0f) a2 = std::fma(w, out_part[size_t(sp)], a2);
+        }
+      }
+      const float r2 = a2 * (l2 > 0.0f ? 1.0f / l2 : 0.0f);
+      CHECK(std::memcmp(&r1, &r2, sizeof(float)) == 0);
+    }
+  }
+}
+
 void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
   using namespace crucible::ffi;
   // 1. Verify PlanNemoDFlashTree couples Gumbel noise at exact target draw position (pos + 1 + slot).
@@ -1375,6 +1438,7 @@ int main(int argc, char** argv) {
   TestCausalBidirectionalRopeAndStateFuzz(tmp);
   TestSelectorTreeAndLosslessVerify(tmp);
   TestWideDecodeKeepsTheBranches();
+  TestDraftAttnSplitsAndTwoPassMerge();
   TestCoupledGumbelPositionAndNemoSessionDFlash2();
 
   // Wave 15: verify DFlashHybridArbiter ([THINK]/[/THINK] zero-tax switch, 8-cycle probation, 24-cycle cooldown,
