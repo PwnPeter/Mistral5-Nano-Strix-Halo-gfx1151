@@ -31,6 +31,11 @@ the patched file in place (`cmp`: identical).
    (`maxLength` or `minLength`) used a character class that allowed raw control characters (U+0000 to U+001F), so
    `json.loads` refused the output. The bounded class now excludes them, as the unbounded class does. Test:
    `tests/constraint_test.cpp` (a raw TAB is refused).
+2. `0002..0011` (`single-leaf-replay`, `xml-bounded-repeat-functor`, `xml-bounded-repeat-bitsets`,
+   `repeat-bound-overflow`, `compile-dfa-and-parser-reuse`, `accepted-mask-in-output`,
+   `configuration-mask-cache`, `trie-subtree-prefix`, `optional-property-separator`,
+   `shared-tag-prefix`): Apache-2.0 XGrammar compilation/matching speedups and parser-reuse fixes from upstream
+   `mlc-ai/xgrammar` / `crucible-strix-halo` (#682, #689, #707, #718). Test: `tests/constraint_backport_test.cpp`.
 
 Logging: the wrapper defines `XGRAMMAR_LOG_CUSTOMIZE=1` and supplies the log hooks: warnings are dropped (no schema
 text reaches a log) and a fatal check becomes `std::runtime_error`, which the wrapper turns into a fixed error code.

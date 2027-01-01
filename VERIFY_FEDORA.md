@@ -1,4 +1,4 @@
-# Build & Verification Guide — Mistral 5 Nano 95B (`gfx1151`, v1.5.0)
+# Build & Verification Guide — Mistral 5 Nano 95B (`gfx1151`, v1.6.0)
 
 ## 1. Prerequisites
 
@@ -14,8 +14,8 @@
 ./build_fedora.sh --plan --tests
 
 # Build release serving image + GPU verification image (Podman default; set CONTAINER_ENGINE=docker for Docker)
-TAG=localhost/mistral5-nano-gfx1151:v1.5.0 BUILD_JOBS=4 ./build_fedora.sh --tests
-CONTAINER_ENGINE=docker TAG=mistral5-nano-gfx1151:v1.5.0 BUILD_JOBS=4 ./build_fedora.sh --tests
+TAG=localhost/mistral5-nano-gfx1151:v1.6.0 BUILD_JOBS=4 ./build_fedora.sh --tests
+CONTAINER_ENGINE=docker TAG=mistral5-nano-gfx1151:v1.6.0 BUILD_JOBS=4 ./build_fedora.sh --tests
 ```
 
 Verify static repository invariants without touching any GPU:
@@ -36,7 +36,7 @@ podman run --rm --network=none \
   --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --security-opt seccomp=unconfined \
   -v /path/to/model:/models:ro \
-  localhost/mistral5-nano-gfx1151:v1.5.0-tests \
+  localhost/mistral5-nano-gfx1151:v1.6.0-tests \
   bash -lc '
     python3 /src/tools/kernel_regs.py check-spills --strict /build/lib/libcrucible_nemochonk.so && \
     ./nemochonk_native_head_gpu && \
@@ -47,35 +47,35 @@ podman run --rm --network=none \
   '
 ```
 
-Expected v1.5.0 gates: `0` GPU test failures across all suites (`24/24` runnable binaries including `RaBitQ 0 ULP`, `ScreenBoundKernel 0 ULP`, `nemochonk_dflash2_gpu`, and `nemochonk_tree_gpu /models`), `0` VGPR/SGPR spills across `1,028` kernels, `27/27` CTest host tests passing (`0` skipped), exact 262,144-vocab PPL `PASS` (`prose top-5 99.93%`, `code top-5 100.00%`, `code median KL 0.00033`).
+Expected v1.6.0 gates: `0` GPU test failures across all suites (`24/24` runnable binaries including `RaBitQ 0 ULP`, `ScreenBoundKernel 0 ULP`, `nemochonk_dflash2_gpu`, and `nemochonk_tree_gpu /models`), `0` VGPR/SGPR spills and `0` private scratch across `1,028` kernels, `42/42` CTest host tests passing (`0` skipped), `1,707/1,707` Rust unit tests passing (`104` `crucible-chat` + `1,603` `crucible-server`, `0` ignored), `108/108` Python invariants passing, and exact 262,144-vocab PPL `PASS` (`prose top-5 99.93%`, `code top-5 100.00%`, `code median KL 0.000333`).
 
 ## 4. Launch Serving Container (Podman & Docker — MTP or Zero-Latency DFlash-2 Hybrid)
 
-**Podman — Default MTP mode** (zero extra weights, `66.4 GiB` base, best 1-user code `82.9 tok/s` & 100K PP `2,806 tok/s`):
+**Podman — Default MTP mode** (zero extra weights, `66.4 GiB` base, `168.1 C4`, `82.9 code`, `193.6` CopySuffix edit):
 
 ```bash
 podman run --rm --name mistral5-nano \
   --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --ipc=host --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
   -v /path/to/model:/models:ro \
-  localhost/mistral5-nano-gfx1151:v1.5.0 \
+  localhost/mistral5-nano-gfx1151:v1.6.0 \
   /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
   --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check
 ```
 
-**Docker — Default MTP or DFlash-2 Hybrid mode** (pass `--group-add video --group-add render --ipc=host`; add `-v /path/to/dflash2:/dflash:ro` and `--dflash /dflash` for Hybrid, or `--dflash-tree` for `0.86 s` vision):
+**Docker — Default MTP or DFlash-2 Hybrid mode** (pass `--group-add video --group-add render --ipc=host`; add `-v /path/to/dflash2:/dflash:ro` and `--dflash /dflash` for Hybrid, or `--dflash-tree` for `0.83 s` vision):
 
 ```bash
 docker run --rm --name mistral5-nano \
   --device /dev/kfd --device /dev/dri --group-add video --group-add render \
   --ipc=host --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
   -v /path/to/model:/models:ro \
-  mistral5-nano-gfx1151:v1.5.0 \
+  mistral5-nano-gfx1151:v1.6.0 \
   /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
   --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check
 ```
 
-**Podman — Zero-Latency DFlash-2 Hybrid mode** (`69.4 GiB` base, automatic 24K+ long-ctx MTP handoff, best 4-user 100K `156.9 tok/s`; add `--dflash-tree` for `0.86 s` vision):
+**Podman — Zero-Latency DFlash-2 Hybrid mode** (`69.4 GiB` base, automatic 24K+ long-ctx MTP handoff, `0.87 s` Linear / `0.83 s` Tree vision):
 
 ```bash
 podman run --rm --name mistral5-nano \
@@ -83,7 +83,7 @@ podman run --rm --name mistral5-nano \
   --ipc=host --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
   -v /path/to/model:/models:ro \
   -v /path/to/dflash2:/dflash:ro \
-  localhost/mistral5-nano-gfx1151:v1.5.0 \
+  localhost/mistral5-nano-gfx1151:v1.6.0 \
   /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
   --dflash /dflash --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check
 ```

@@ -591,6 +591,64 @@ pub fn dumps_compact(value: &Value) -> Result<String, JsonError> {
     dumps_with(value, &DumpOptions::compact())
 }
 
+/// The byte length of dumps_compact(value) without building the string (#723).
+pub fn compact_len(value: &Value) -> Result<usize, JsonError> {
+    let list = |len: usize| if len == 0 { 2 } else { 1 + len };
+    Ok(match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Int(n) => {
+            let mut abs = n.unsigned_abs();
+            let mut digits = 1 + usize::from(*n < 0);
+            while abs >= 10 {
+                abs /= 10;
+                digits += 1;
+            }
+            digits
+        }
+        Value::Big(digits) => digits.len(),
+        Value::Float(f) if !f.is_finite() => {
+            return Err(JsonError(format!(
+                "Out of range float values are not JSON compliant: {}",
+                float_repr(*f)
+            )));
+        }
+        Value::Float(f) => float_repr(*f).len(),
+        Value::Str(text) => string_len(text),
+        Value::List(items) => {
+            let mut bytes = list(items.len());
+            for item in items {
+                bytes += compact_len(item)?;
+            }
+            bytes
+        }
+        Value::Dict(map) => {
+            let mut bytes = list(map.len());
+            for (key, item) in map.iter() {
+                bytes += string_len(key) + 1 + compact_len(item)?;
+            }
+            bytes
+        }
+    })
+}
+
+/// The bytes that write_string writes for text without ensure_ascii (#723).
+pub fn string_len(text: &str) -> usize {
+    let mut rest = text;
+    let mut extra = 0usize;
+    while !rest.is_empty() {
+        let plain = crate::json_scan::plain_len(rest.as_bytes(), false);
+        rest = &rest[plain..];
+        let mut chars = rest.chars();
+        if let Some(c) = chars.next() {
+            extra += if matches!(c, '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}') { 1 } else { 5 };
+            rest = chars.as_str();
+        }
+    }
+    2 + text.len() + extra
+}
+
 pub fn dumps_with(value: &Value, options: &DumpOptions) -> Result<String, JsonError> {
     let mut out = String::new();
     write_value(&mut out, value, options, 0)?;
@@ -683,7 +741,19 @@ fn write_value(out: &mut String, value: &Value, options: &DumpOptions, level: us
 /// surrogate pair above U+FFFF); both modes escape the quote, the backslash and the control characters below 0x20.
 pub fn write_string(out: &mut String, s: &str, ensure_ascii: bool) {
     out.push('"');
-    for c in s.chars() {
+    let mut rest = s;
+    while !rest.is_empty() {
+        let plain = crate::json_scan::plain_len(rest.as_bytes(), ensure_ascii);
+        if plain > 0 {
+            out.push_str(&rest[..plain]);
+            rest = &rest[plain..];
+            if rest.is_empty() {
+                break;
+            }
+        }
+        let mut chars = rest.chars();
+        let Some(c) = chars.next() else { break };
+        rest = chars.as_str();
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),

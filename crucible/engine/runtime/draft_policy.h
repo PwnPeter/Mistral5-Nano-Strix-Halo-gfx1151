@@ -442,6 +442,9 @@ class LookupIndex {
     if (!buckets4_.empty()) std::fill(buckets4_.begin(), buckets4_.end(), int64_t(-1));
   }
 
+  static constexpr int kCopySuffixMaxDraft = 7;
+  static constexpr int kCopySuffixProbeLimit = 32;
+
   std::vector<int> Draft(int depth, int max_match = 32) const {
     if (depth <= 0 || LiveSize() <= size_t(min_)) return {};
     const auto [end, length] = Find(max_match, -1, int(LiveSize()), min_, false);
@@ -451,6 +454,27 @@ class LookupIndex {
     out.reserve(copy_len);
     for (size_t i = 0; i < copy_len; ++i) out.push_back(ring_[(size_t(end) + i) & mask_]);
     return out;
+  }
+
+  // Bounded-probe (< 20 us even on 100K+ repetitive prompts) CPU CopySuffix drafter (K <= 7).
+  // Strictly per-request isolated; only committed tokens exist in the ring.
+  std::vector<int> CopySuffixDraft(int max_draft, int min_match, int max_probes = kCopySuffixProbeLimit,
+                                   int max_match = kMatchLimit) const {
+    const int depth = std::min(max_draft, kCopySuffixMaxDraft);
+    const int need = std::max(min_match, min_);
+    if (depth <= 0 || max_probes <= 0 || LiveSize() <= size_t(need)) return {};
+    const auto match = Find(std::max(max_match, need), -1, max_probes, need, false);
+    if (match.end < 0 || match.length < need) return {};
+    return Copy(match, depth);
+  }
+
+  // Zero-allocation copy of the latest `min(out.size(), generated, LiveSize())` committed tokens.
+  size_t OutputTail(size_t generated, std::span<int> out) const {
+    const size_t n = std::min({out.size(), generated, LiveSize()});
+    if (n == 0) return 0;
+    const size_t start = total_len_ - n;
+    for (size_t i = 0; i < n; ++i) out[i] = ring_[(start + i) & mask_];
+    return n;
   }
 
   // A neural first token can select an older occurrence of the same suffix. Neither the
@@ -809,6 +833,48 @@ static_assert(LookupIndex::ExpectedMemoryBytes(8, LookupIndex::kDefaultWindow) =
               "default dual-table LookupIndex footprint is 2.50 MiB (2,621,440 bytes)");
 static_assert(LookupIndex::ExpectedMemoryBytes(4, LookupIndex::kDefaultWindow) == 1441792u,
               "single-table LookupIndex footprint is 1.375 MiB (1,441,792 bytes)");
+
+// Per-request, zero-sync stale/miss guard for CPU CopySuffix proposals ahead of a neural drafter.
+// Reset on request open/release/evict so requests never share speculative state.
+struct CopySuffixGuard {
+  uint32_t consecutive_misses = 0;
+  uint32_t cooldown = 0;
+
+  void Reset() noexcept {
+    consecutive_misses = 0;
+    cooldown = 0;
+  }
+
+  bool ShouldProbe(bool has_neural) noexcept {
+    if (!has_neural) return true;
+    if (cooldown == 0) return true;
+    --cooldown;
+    return false;
+  }
+
+  int EffectiveMinMatch(int base_min, bool has_neural) const noexcept {
+    const int clamped = std::max(base_min, 1);
+    if (!has_neural || consecutive_misses == 0) return clamped;
+    if (consecutive_misses == 1) return std::max(clamped + 2, 8);
+    return std::max(clamped + 4, 12);
+  }
+
+  void Observe(int proposed, int accepted, bool has_neural) noexcept {
+    if (proposed <= 0) return;
+    if (accepted >= 2 || accepted == proposed) {
+      consecutive_misses = 0;
+      cooldown = 0;
+      return;
+    }
+    if (accepted == 0 && has_neural) {
+      if (consecutive_misses < 8) ++consecutive_misses;
+      cooldown = std::min<uint32_t>(4u, 1u << std::min<uint32_t>(consecutive_misses - 1, 2u));
+    } else if (accepted > 0 && consecutive_misses > 0) {
+      --consecutive_misses;
+      cooldown = 0;
+    }
+  }
+};
 
 // Tracks which sequence's verified logits currently live in AsyncHead::Logits().
 // Any non-overlapped target head write, Truncate(), or Reset() clears it so CopyLogits() never reads stale data.

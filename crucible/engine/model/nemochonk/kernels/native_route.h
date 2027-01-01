@@ -7,6 +7,7 @@
 // have the bits of gpu::RouteAndPrepare and TokenRows.
 #pragma once
 
+#include "../../../gfx1151/common.h"
 #include "panel.h"
 
 namespace crucible::nemochonk::kernels::native_route {
@@ -15,17 +16,9 @@ constexpr int kExperts = linear::kExperts, kTop = linear::kTop, kLatent = w2::kO
 
 __device__ __forceinline__ float Logistic(float x) { return 1.f / (1.f + expf(-x)); }
 
-__device__ __forceinline__ float WaveMax(float v) {
-#pragma unroll
-  for (int d = 16; d; d /= 2) v = fmaxf(v, __shfl_xor(v, d, 32));
-  return v;
-}
+__device__ __forceinline__ float WaveMax(float v) { return crucible::WaveMax(v); }
 
-__device__ __forceinline__ unsigned WaveMin(unsigned v) {
-#pragma unroll
-  for (int d = 16; d; d /= 2) v = min(v, __shfl_xor(v, d, 32));
-  return v;
-}
+__device__ __forceinline__ unsigned WaveMin(unsigned v) { return crucible::WaveMin(v); }
 
 // A lane reads four adjacent floats of each block of 128.
 constexpr int kBlock = 128, kEach = 4;
@@ -41,8 +34,7 @@ __device__ __forceinline__ void StoreInputs(const U32x4 (&x)[kLatent / kBlock], 
       v[z] = format::Bfloat(__uint_as_float(x[b][z]));
       peak = max(peak, int(v[z] & 0x7fff));
     }
-#pragma unroll
-    for (int d = 4; d; d /= 2) peak = max(peak, __shfl_xor(peak, d, 32));
+    peak = crucible::WaveMax8(peak);
 #pragma unroll
     for (int z = 0; z < kEach; ++z) v[z] = linear::PrepareAtPeak(v[z], peak);
     *reinterpret_cast<uint64_t*>(y + b * kBlock + lane * kEach) =
@@ -60,8 +52,7 @@ __device__ __forceinline__ void StoreInputsBf16(const uint64_t (&x)[kLatent / kB
       v[z] = uint16_t(x[b] >> (16 * z));
       peak = max(peak, int(v[z] & 0x7fff));
     }
-#pragma unroll
-    for (int d = 4; d; d /= 2) peak = max(peak, __shfl_xor(peak, d, 32));
+    peak = crucible::WaveMax8(peak);
 #pragma unroll
     for (int z = 0; z < kEach; ++z) v[z] = linear::PrepareAtPeak(v[z], peak);
     *reinterpret_cast<uint64_t*>(y + b * kBlock + lane * kEach) =

@@ -9,6 +9,7 @@
 #include <type_traits>
 #if defined(__HIPCC__) || defined(__HIP__)
 #include <hip/hip_runtime.h>
+#include "../../../gfx1151/common.h"
 #define NEMO_DSA_HD __host__ __device__
 #else
 #define NEMO_DSA_HD
@@ -218,11 +219,7 @@ __device__ __forceinline__ uint32_t half_pair_normal(uint32_t x) {
   return __builtin_bit_cast(uint32_t, scaled);
 }
 
-__device__ __forceinline__ float wave_max(float x) {
-#pragma unroll
-  for (int d = 16; d; d >>= 1) x = fmaxf(x, __shfl_xor(x, d, 32));
-  return x;
-}
+__device__ __forceinline__ float wave_max(float x) { return crucible::WaveMax(x); }
 
 // TwoSum recovers the low bits of a + b even if the larger operand comes last.
 __device__ __forceinline__ float add_error(float a, float b, float sum) {
@@ -233,13 +230,18 @@ __device__ __forceinline__ float add_error(float a, float b, float sum) {
 // Keep both residuals at each level. A later cancellation can expose either one.
 template <int Width>
 __device__ __forceinline__ float wave_sum(float sum, float residual = 0) {
-#pragma unroll
-  for (int d = Width / 2; d; d >>= 1) {
-    const float other = __shfl_xor(sum, d, Width);
+  auto step = [&](auto tag) {
+    constexpr int d = decltype(tag)::value;
+    const float other = crucible::LaneXor<d>(sum);
     const float next = sum + other;
-    residual = (residual + __shfl_xor(residual, d, Width)) + add_error(sum, other, next);
+    residual = (residual + crucible::LaneXor<d>(residual)) + add_error(sum, other, next);
     sum = next;
-  }
+  };
+  if constexpr (Width >= 32) step(std::integral_constant<int, 16>{});
+  if constexpr (Width >= 16) step(std::integral_constant<int, 8>{});
+  if constexpr (Width >= 8) step(std::integral_constant<int, 4>{});
+  if constexpr (Width >= 4) step(std::integral_constant<int, 2>{});
+  if constexpr (Width >= 2) step(std::integral_constant<int, 1>{});
   return sum + residual;
 }
 

@@ -66,10 +66,71 @@ __device__ __forceinline__ float RoundH(float v) { return __half2float(__float2h
 __device__ __forceinline__ float Sigmoid(float v) { return 1.f / (1.f + __expf(-v)); }
 __device__ __forceinline__ float Silu(float v) { return v / (1.f + __expf(-v)); }
 
+// Cross-lane XOR exchange by gfx1151 DPP / permlanex16 (0 ds_bpermute, 0 LDS wait).
+// Falls back to __shfl_xor on CPU emulation or non-gfx1151 targets.
+template <int M, class T>
+__device__ __forceinline__ T LaneXor(T v) {
+  static_assert(sizeof(T) == 4 && (M == 1 || M == 2 || M == 4 || M == 8 || M == 16));
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
+  int x = __builtin_bit_cast(int, v);
+  if constexpr (M == 16) x = __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, true);
+  else x = __builtin_amdgcn_mov_dpp(x, 0x160 + M, 0xf, 0xf, true);
+  return __builtin_bit_cast(T, x);
+#else
+  return __shfl_xor(v, M, 32);
+#endif
+}
+
 __device__ __forceinline__ float WaveSum(float v) {
-#pragma unroll
-  for (int m = 1; m < 32; m <<= 1) v += __shfl_xor(v, m);
-  return v;
+  v += LaneXor<1>(v);
+  v += LaneXor<2>(v);
+  v += LaneXor<4>(v);
+  v += LaneXor<8>(v);
+  return v + LaneXor<16>(v);
+}
+
+__device__ __forceinline__ float WaveSumDesc(float v) {
+  v += LaneXor<16>(v);
+  v += LaneXor<8>(v);
+  v += LaneXor<4>(v);
+  v += LaneXor<2>(v);
+  return v + LaneXor<1>(v);
+}
+
+__device__ __forceinline__ float WaveMax(float v) {
+  v = fmaxf(v, LaneXor<16>(v));
+  v = fmaxf(v, LaneXor<8>(v));
+  v = fmaxf(v, LaneXor<4>(v));
+  v = fmaxf(v, LaneXor<2>(v));
+  return fmaxf(v, LaneXor<1>(v));
+}
+
+__device__ __forceinline__ unsigned WaveMin(unsigned v) {
+  v = min(v, LaneXor<16>(v));
+  v = min(v, LaneXor<8>(v));
+  v = min(v, LaneXor<4>(v));
+  v = min(v, LaneXor<2>(v));
+  return min(v, LaneXor<1>(v));
+}
+
+__device__ __forceinline__ float WaveMax16(float v) {
+  v = fmaxf(v, LaneXor<8>(v));
+  v = fmaxf(v, LaneXor<4>(v));
+  v = fmaxf(v, LaneXor<2>(v));
+  return fmaxf(v, LaneXor<1>(v));
+}
+
+__device__ __forceinline__ float WaveSum16(float v) {
+  v += LaneXor<8>(v);
+  v += LaneXor<4>(v);
+  v += LaneXor<2>(v);
+  return v + LaneXor<1>(v);
+}
+
+__device__ __forceinline__ int WaveMax8(int v) {
+  v = max(v, LaneXor<4>(v));
+  v = max(v, LaneXor<2>(v));
+  return max(v, LaneXor<1>(v));
 }
 
 // Sum over a whole block of NT threads; `red` holds NT/32 floats. Every thread

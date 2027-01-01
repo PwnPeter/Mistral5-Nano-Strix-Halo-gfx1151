@@ -273,8 +273,8 @@ pub fn normalize_message(
 /// Qwen4 and GLM render parallel replies in call order. Visit intact replies in that order before
 /// message_content splits the images from their captions. Keep original indices for validation errors.
 /// Only reorder a complete group: the validated call IDs are unique, so a match for every ID is a permutation.
-fn tool_image_order(items: &[Value], start: usize, pending: &[(String, String)]) -> Option<Vec<usize>> {
-    let results = items.get(start..start + pending.len())?;
+fn tool_image_order(items: &[Value], start: usize, pending_order: &[String]) -> Option<Vec<usize>> {
+    let results = items.get(start..start + pending_order.len())?;
     if !results.iter().any(|r| {
         r.get("content")
             .and_then(Value::as_list)
@@ -282,19 +282,15 @@ fn tool_image_order(items: &[Value], start: usize, pending: &[(String, String)])
     }) {
         return None;
     }
-    pending
-        .iter()
-        .rev()
-        .map(|(id, _)| {
-            results
-                .iter()
-                .position(|r| {
-                    r.get("role").and_then(Value::as_str) == Some("tool")
-                        && r.get("tool_call_id").and_then(Value::as_str) == Some(id)
-                })
-                .map(|i| start + i)
-        })
-        .collect()
+    let mut by_id: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(results.len());
+    for (i, r) in results.iter().enumerate() {
+        if r.get("role").and_then(Value::as_str) == Some("tool") {
+            if let Some(id) = r.get("tool_call_id").and_then(Value::as_str) {
+                by_id.entry(id).or_insert(start + i);
+            }
+        }
+    }
+    pending_order.iter().rev().map(|id| by_id.get(id.as_str()).copied()).collect()
 }
 
 /// chat_messages
@@ -309,9 +305,10 @@ pub fn chat_messages(
     if items.is_empty() {
         return Err(ApiError::param("messages must be a nonempty list.", "messages"));
     }
-    let mut messages = vec![];
-    let mut pending: Vec<(String, String)> = vec![];
-    let mut seen: Vec<String> = vec![];
+    let mut messages = Vec::with_capacity(items.len());
+    let mut pending: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut pending_order: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let order_images =
         vision.is_some_and(|v| crate::vision::VisionSettings::from_value(v).is_ok_and(|s| s.reorder_tool_results));
     let mut replies = Vec::new();
@@ -320,8 +317,8 @@ pub fn chat_messages(
         let message = normalize_message(&items[index], index, vision, images)?;
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         if role == "tool" {
-            let call_id = message.get("tool_call_id").and_then(Value::as_str).unwrap_or("").to_string();
-            let found = pending.iter().find(|(k, _)| *k == call_id).map(|(_, n)| n.clone());
+            let call_id = message.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+            let found = pending.remove(call_id);
             let name_mismatch = match (&found, message.get("name").and_then(Value::as_str)) {
                 (Some(expected), Some(name)) => expected != name,
                 _ => false,
@@ -329,7 +326,9 @@ pub fn chat_messages(
             if found.is_none() || name_mismatch {
                 return Err(ApiError::param("A tool result must match one pending assistant tool call.", "messages"));
             }
-            pending.retain(|(k, _)| *k != call_id);
+            if pending.is_empty() {
+                pending_order.clear();
+            }
         } else if !pending.is_empty() {
             return Err(ApiError::param(
                 "Return all pending tool results before the next conversation message.",
@@ -337,22 +336,21 @@ pub fn chat_messages(
             ));
         }
         if let Some(Value::List(calls)) = message.get("tool_calls") {
+            pending_order.clear();
             for call in calls {
                 let id = call.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                if seen.contains(&id) {
+                if !seen.insert(id.clone()) {
                     return Err(ApiError::param("Tool call IDs must be unique in the conversation.", "messages"));
                 }
-                seen.push(id.clone());
                 let name =
                     call.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
-                if let Some(entry) = pending.iter_mut().find(|(k, _)| *k == id) {
-                    entry.1 = name;
-                } else {
-                    pending.push((id, name));
+                if order_images {
+                    pending_order.push(id.clone());
                 }
+                pending.insert(id, name);
             }
             if order_images && pending.len() > 1 {
-                replies = tool_image_order(items, pos + 1, &pending).unwrap_or_default();
+                replies = tool_image_order(items, pos + 1, &pending_order).unwrap_or_default();
             }
         }
         messages.push(message);

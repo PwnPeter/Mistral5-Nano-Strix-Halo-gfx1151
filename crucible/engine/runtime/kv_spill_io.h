@@ -845,11 +845,25 @@ class KvPageSpillStore {
   }
 
   bool TryReloadGdpCheckpoint(const PageKey& key, std::vector<uint8_t>& out, size_t expected_bytes) {
-    std::vector<uint8_t> buf;
-    if (!ReloadFile(PageFileStem(key) + ".gdp", kGdpMagic, key, expected_bytes, buf)) return false;
-    out.assign(buf.begin() + static_cast<std::ptrdiff_t>(kHeaderBytes),
-               buf.begin() + static_cast<std::ptrdiff_t>(kHeaderBytes + expected_bytes));
-    return true;
+    const std::string name = PageFileStem(key) + ".gdp";
+    uint64_t generation = 0;
+    {
+      std::lock_guard<std::mutex> lock(disk_mu_);
+      const auto it = disk_map_.find(name);
+      if (it == disk_map_.end()) return false;
+      generation = it->second.it->generation;
+    }
+    // Reserve and append directly without zero-filling large checkpoints or making a second copy (#724).
+    std::vector<uint8_t> bytes;
+    bytes.reserve(expected_bytes);
+    const FileState state = ReadVerifiedGdpPayload(name, key, expected_bytes, bytes);
+    if (state == FileState::Good) {
+      TouchDiskEntry(name);
+      out = std::move(bytes);
+      return true;
+    }
+    if (state == FileState::GoneOrWrong) RemoveDiskEntry(name, generation);
+    return false;
   }
 
   uint64_t DiskUsedBytes() {
@@ -961,6 +975,20 @@ class KvPageSpillStore {
         return false;
       }
       off += static_cast<size_t>(n);
+    }
+    return true;
+  }
+
+  // Appends the next `bytes` of the file to `out`, which has room for them, via a cache-resident chunk buffer
+  // so large checkpoints avoid zero-filling every page before the read (#724).
+  static bool AppendAll(int fd, std::vector<uint8_t>& out, size_t bytes) {
+    constexpr size_t kChunk = 256u << 10;
+    const auto chunk = std::make_unique_for_overwrite<uint8_t[]>(kChunk);
+    while (bytes) {
+      const size_t take = std::min(bytes, kChunk);
+      if (!ReadAll(fd, chunk.get(), take)) return false;
+      out.insert(out.end(), chunk.get(), chunk.get() + take);
+      bytes -= take;
     }
     return true;
   }
@@ -1208,6 +1236,40 @@ class KvPageSpillStore {
     sha.Update(buf.data(), kHeaderBytes + expected_payload_bytes);
     const auto digest = sha.Digest();
     return std::memcmp(digest.data(), buf.data() + kHeaderBytes + expected_payload_bytes, kDigestBytes) == 0
+               ? FileState::Good
+               : FileState::GoneOrWrong;
+  }
+
+  FileState ReadVerifiedGdpPayload(const std::string& name, const PageKey& expected_key,
+                                   size_t expected_payload_bytes, std::vector<uint8_t>& out_payload) {
+    const int fd = ::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT || errno == ELOOP ? FileState::GoneOrWrong : FileState::Unread;
+    StateFd owned(fd);
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) return FileState::Unread;
+    const uint64_t total_bytes = kHeaderBytes + expected_payload_bytes + kDigestBytes;
+    if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || static_cast<uint64_t>(st.st_size) != total_bytes) {
+      return FileState::GoneOrWrong;
+    }
+    std::array<uint8_t, kHeaderBytes> hdr{};
+    std::array<uint8_t, kDigestBytes> tail_digest{};
+    if (!ReadAll(fd, hdr.data(), hdr.size()) || !AppendAll(fd, out_payload, expected_payload_bytes) ||
+        !ReadAll(fd, tail_digest.data(), tail_digest.size())) {
+      return errno ? FileState::Unread : FileState::GoneOrWrong;
+    }
+    if (std::memcmp(hdr.data(), kGdpMagic, 8) != 0) return FileState::GoneOrWrong;
+    if (GetU32(hdr.data() + 8) != expected_payload_bytes) return FileState::GoneOrWrong;
+    if (std::memcmp(hdr.data() + 16, cfg_.runtime_identity.data(), 32) != 0 ||
+        std::memcmp(hdr.data() + 48, expected_key.tenant.data(), 32) != 0 ||
+        std::memcmp(hdr.data() + 80, expected_key.prefix_block_hash.data(), 32) != 0 ||
+        std::memcmp(hdr.data() + 112, expected_key.image_digest.data(), 32) != 0) {
+      return FileState::GoneOrWrong;
+    }
+    Sha256 sha;
+    sha.Update(hdr.data(), hdr.size());
+    sha.Update(out_payload.data(), expected_payload_bytes);
+    const auto digest = sha.Digest();
+    return std::memcmp(digest.data(), tail_digest.data(), kDigestBytes) == 0
                ? FileState::Good
                : FileState::GoneOrWrong;
   }

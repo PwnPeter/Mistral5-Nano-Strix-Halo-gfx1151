@@ -93,12 +93,9 @@ inline constexpr size_t dsa_mwg_select_bytes(int queries, int context, int k = k
 }
 
 #if defined(__HIPCC__) || defined(__HIP__)
+#include "../../../gfx1151/common.h"
 
-__device__ __forceinline__ unsigned wave_min_u32(unsigned x) {
-#pragma unroll
-  for (int d = 16; d; d >>= 1) x = min(x, __shfl_xor(x, d, 32));
-  return x;
-}
+__device__ __forceinline__ unsigned wave_min_u32(unsigned x) { return crucible::WaveMin(x); }
 
 __device__ __forceinline__ unsigned block_min_u32(unsigned x, unsigned* tails) {
   const unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;

@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 
 namespace crucible::nemochonk::dflash2_gpu {
 namespace {
@@ -106,9 +107,7 @@ __global__ void __launch_bounds__(32) PackG64TiledKernel(const uint16_t* __restr
   const float x = NemoDFlashBf16ToF32(src[base]);
   const float y = NemoDFlashBf16ToF32(src[base + 1u]);
   if (!isfinite(x) || !isfinite(y)) atomicExch(bad, 1);
-  float peak = fmaxf(fabsf(x), fabsf(y));
-#pragma unroll
-  for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, 32));
+  float peak = crucible::WaveMax(fmaxf(fabsf(x), fabsf(y)));
   uint16_t sbits = NemoDFlashF32ToBf16(peak / float(limit));
   if (Four && peak < 0x1p-100f) sbits = 0x3F80;  // Q4BlockKernel divides by the scale.
   const float scale = NemoDFlashBf16ToF32(sbits);
@@ -655,9 +654,7 @@ __global__ void __launch_bounds__(256) TailPriorQ4ScreenTopKChunkKernel(
         if (band < band_end) {
           const int tok = prefix_vocab + band * 32 + lane;
           float v = (tok < vocab) ? prior[tok] : -INFINITY;
-          float peak = v;
-#pragma unroll
-          for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, 32));
+          const float peak = crucible::WaveMax(v);
           const unsigned m = __ballot(v == peak);
           const int win = m ? (__ffs(m) - 1) : 0;
           if (lane == 0) sel_ids[idx16] = prefix_vocab + band * 32 + win;
@@ -1188,15 +1185,20 @@ __global__ void __launch_bounds__(256) ScaleSoftcapKernel(float* __restrict__ lo
 // ---- Top-32 selection (used by exact/Q8 head + merge stage of fused Q4 ScreenHead+TopK!) ------
 
 __device__ __forceinline__ void BlockArgmax256(float& v, int& id, float* sv, int* si) {
-#pragma unroll
-  for (int m = 1; m < 32; m <<= 1) {
-    const float ov = __shfl_xor(v, m);
-    const int oi = __shfl_xor(id, m);
+  auto merge = [&](auto tag) {
+    constexpr int m = decltype(tag)::value;
+    const float ov = crucible::LaneXor<m>(v);
+    const int oi = crucible::LaneXor<m>(id);
     if (BetterCand(ov, oi, v, id)) {
       v = ov;
       id = oi;
     }
-  }
+  };
+  merge(std::integral_constant<int, 1>{});
+  merge(std::integral_constant<int, 2>{});
+  merge(std::integral_constant<int, 4>{});
+  merge(std::integral_constant<int, 8>{});
+  merge(std::integral_constant<int, 16>{});
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   __syncthreads();
   if (lane == 0) {
@@ -1359,10 +1361,15 @@ __device__ __forceinline__ void RunLinearWalkDevice(
     const float* t1_mtp_prob_dev = nullptr, int row_offset = 0) {
   __shared__ float smem[8];
   __shared__ float raw_sc[kDFlashMaxTopK];
+  __shared__ int second_tok[dflash::kBlockRows - 1];
+  __shared__ float second_reach[dflash::kBlockRows - 1];
   __shared__ int shared_pred;
   __shared__ float best_s;
   __shared__ int best_c;
   __shared__ int best_tok;
+  __shared__ float second_s;
+  __shared__ int second_c;
+  __shared__ int second_id;
   __shared__ float p_cum;
   __shared__ float e_acc;
   __shared__ float best_tps;
@@ -1375,6 +1382,10 @@ __device__ __forceinline__ void RunLinearWalkDevice(
     e_acc = 1.0f;
     best_tps = -1.0f;
     best_d = max_d;
+    for (int i = 0; i < dflash::kBlockRows - 1; ++i) {
+      second_tok[i] = -1;
+      second_reach[i] = 0.0f;
+    }
     if (seed_t1) {
       const int t1 = max(*t1_mtp_dev, 0);
       out_slot->tokens[0] = t1;
@@ -1404,6 +1415,9 @@ __device__ __forceinline__ void RunLinearWalkDevice(
       best_s = -INFINITY;
       best_c = 0;
       best_tok = cand_ids[row * k];
+      second_s = -INFINITY;
+      second_c = -1;
+      second_id = -1;
     }
     __syncthreads();
     for (int c = 0; c < k; ++c) {
@@ -1420,9 +1434,18 @@ __device__ __forceinline__ void RunLinearWalkDevice(
           sc = float(double(sc) / temperature - log(-log(u)));
         }
         if (sc > best_s) {
+          if (best_s > -INFINITY && best_tok != cid) {
+            second_s = best_s;
+            second_c = best_c;
+            second_id = best_tok;
+          }
           best_s = sc;
           best_c = c;
           best_tok = cid;
+        } else if (sc > second_s && cid != best_tok) {
+          second_s = sc;
+          second_c = c;
+          second_id = cid;
         }
       }
       __syncthreads();
@@ -1436,12 +1459,18 @@ __device__ __forceinline__ void RunLinearWalkDevice(
         const float pscale = (temperature > 0.0) ? float(1.0 / temperature) : curve.temp_scale;
         float den = 0.0f;
         float chosen_num = 0.0f;
+        float second_num = 0.0f;
         for (int c = 0; c < k; ++c) {
           const float wv = (isfinite(raw_sc[c]) && isfinite(peak)) ? expf((raw_sc[c] - peak) * pscale) : 0.0f;
           den += wv;
           if (c == best_c) chosen_num = wv;
+          else if (c == second_c) second_num = wv;
         }
+        const float p_parent = p_cum;
         const float pe = (den > 0.0f) ? (chosen_num / den) : 0.0f;
+        const float p2 = (den > 0.0f && second_c >= 0) ? (second_num / den) : 0.0f;
+        second_tok[e] = second_id;
+        second_reach[e] = p_parent * p2;
         p_cum *= pe;
         e_acc += p_cum;
         const int d_cur = e + 1;
@@ -1460,7 +1489,15 @@ __device__ __forceinline__ void RunLinearWalkDevice(
     __syncthreads();
   }
   const int final_count = curve.enabled ? best_d : max_d;
-  if (t == 0) out_slot->count = final_count;
+  if (t == 0) {
+    out_slot->count = final_count;
+    if (curve.enabled) {
+      SelectSpareRowAlternates(final_count, max_d + 1, out_slot->tokens, second_tok, second_reach, out_slot->alt_tokens,
+                               out_slot->alt_parents, &out_slot->alt_count);
+    } else {
+      out_slot->alt_count = 0;
+    }
+  }
   if (t >= final_count && t < dflash::kBlockRows - 1) out_slot->tokens[t] = 0;
 }
 
@@ -1704,6 +1741,7 @@ __device__ __forceinline__ void RunPlanTreeDevice(
           best_m = m;
         }
       }
+      best_m = ExtendTreeToSpareBucket(best_m, tree.count, prefix_e_acc);
       tree.count = best_m;
       bool br = false;
       for (int r = 1; r < tree.count; ++r) {

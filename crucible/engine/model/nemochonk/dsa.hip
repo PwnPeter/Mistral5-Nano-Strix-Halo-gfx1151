@@ -2,6 +2,7 @@
 // synchronization, or workspace allocation is required between tokens.
 #include <hip/hip_runtime.h>
 
+#include "../../gfx1151/common.h"
 #include "../../runtime/fatal.h"
 #include "dsa.h"
 
@@ -26,16 +27,14 @@ static_assert(sizeof(DeviceWork) <= dsa_scratch_bytes(0));
 
 template <class T>
 __device__ __forceinline__ T wave_sum(T x) {
-#pragma unroll
-  for (int step = 16; step; step /= 2) x += __shfl_xor(x, step, 32);
-  return x;
+  x += crucible::LaneXor<16>(x);
+  x += crucible::LaneXor<8>(x);
+  x += crucible::LaneXor<4>(x);
+  x += crucible::LaneXor<2>(x);
+  return x + crucible::LaneXor<1>(x);
 }
 
-__device__ __forceinline__ float wave_max(float x) {
-#pragma unroll
-  for (int step = 16; step; step /= 2) x = fmaxf(x, __shfl_xor(x, step, 32));
-  return x;
-}
+__device__ __forceinline__ float wave_max(float x) { return crucible::WaveMax(x); }
 
 // One wave per 128-value group: K0, K1, V0, V1, IK, IQ0..IQ3.
 // For a short prefix every row participates, so only IK needs to be cached.

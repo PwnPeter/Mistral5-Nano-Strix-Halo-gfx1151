@@ -242,19 +242,31 @@ class Rng {
 
 class Distribution {
  public:
-  Distribution(std::vector<int> ids, std::vector<double> weights) {
-    if (ids.size() != weights.size() || ids.empty()) throw std::invalid_argument("empty or mismatched distribution");
+  Distribution(std::vector<int> ids, std::vector<double> weights)
+      : ids_(std::move(ids)), probabilities_(std::move(weights)) {
+    if (ids_.size() != probabilities_.size() || ids_.empty())
+      throw std::invalid_argument("empty or mismatched distribution");
     double sum = 0;
-    for (size_t i = 0; i < ids.size(); ++i) {
-      if (ids[i] < 0 || (i && ids[i] <= ids[i - 1]) || !std::isfinite(weights[i]) || weights[i] < 0)
+    size_t positive = 0;
+    for (size_t i = 0; i < ids_.size(); ++i) {
+      const int id = ids_[i];
+      const double w = probabilities_[i];
+      if (id < 0 || (i && id <= ids_[i - 1]) || !std::isfinite(w) || w < 0)
         throw std::invalid_argument("invalid distribution IDs or weights");
-      if (weights[i] > 0) { ids_.push_back(ids[i]); probabilities_.push_back(weights[i]); sum += weights[i]; }
+      if (w > 0) {
+        if (positive != i) {
+          ids_[positive] = id;
+          probabilities_[positive] = w;
+        }
+        ++positive;
+        sum += w;
+      }
     }
     if (!(sum > 0) || !std::isfinite(sum)) throw std::invalid_argument("distribution has no finite positive mass");
     // A positive weight can round to zero during normalization. Keep the
     // support exact for constrained draws, including an empty legal subset.
     size_t kept = 0;
-    for (size_t i = 0; i < probabilities_.size(); ++i) {
+    for (size_t i = 0; i < positive; ++i) {
       const double p = probabilities_[i] / sum;
       if (p == 0) continue;
       if (kept != i) ids_[kept] = ids_[i];
@@ -432,16 +444,14 @@ inline Distribution FromCandidates(std::vector<Candidate> candidates, const Opti
     sum += item.value;
   }
   if (options.top_p < 1) Nucleus(candidates, sum, options.top_p);
-  std::vector<Candidate> kept;
-  kept.reserve(candidates.size());
-  for (const Candidate& item : candidates)
-    if (item.value > 0 && item.value >= options.min_p) kept.push_back(item);
+  std::erase_if(candidates, [&](const Candidate& item) { return !(item.value > 0 && item.value >= options.min_p); });
   const auto by_token = [](const Candidate& a, const Candidate& b) { return a.token < b.token; };
-  if (!std::is_sorted(kept.begin(), kept.end(), by_token)) std::sort(kept.begin(), kept.end(), by_token);
+  if (!std::is_sorted(candidates.begin(), candidates.end(), by_token))
+    std::sort(candidates.begin(), candidates.end(), by_token);
   std::vector<int> ids;
   std::vector<double> weights;
-  ids.reserve(kept.size()); weights.reserve(kept.size());
-  for (const Candidate& item : kept) { ids.push_back(item.token); weights.push_back(item.value); }
+  ids.reserve(candidates.size()); weights.reserve(candidates.size());
+  for (const Candidate& item : candidates) { ids.push_back(item.token); weights.push_back(item.value); }
   return Distribution(std::move(ids), std::move(weights));
 }
 

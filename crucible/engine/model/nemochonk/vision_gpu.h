@@ -21,17 +21,9 @@ namespace crucible::nemochonk::gpu {
 
 namespace vision_detail {
 
-__device__ __forceinline__ float WarpSum(float v) {
-#pragma unroll
-  for (int d = 16; d > 0; d >>= 1) v += __shfl_xor(v, d, 32);
-  return v;
-}
+__device__ __forceinline__ float WarpSum(float v) { return crucible::WaveSumDesc(v); }
 
-__device__ __forceinline__ float WarpMax(float v) {
-#pragma unroll
-  for (int d = 16; d > 0; d >>= 1) v = fmaxf(v, __shfl_xor(v, d, 32));
-  return v;
-}
+__device__ __forceinline__ float WarpMax(float v) { return crucible::WaveMax(v); }
 
 // RGB uint8 [H, W, 3] -> normalized BF16-rounded (C, dy, dx) patches -> patch_conv [H_vis, 588] -> [N, H_vis].
 // Grid: (ceil(hidden / 8), min(N, 65535)), Block: 256 (8 waves, 1 wave per output channel). SCRATCH=0.
@@ -204,8 +196,7 @@ __global__ void __launch_bounds__(128) PixtralWmmaKernel(const uint16_t* __restr
     for (int i = 0; i < 8; ++i) {
       float a = k0 + (lane & 15) < n ? s[0][i] * kScale : -INFINITY;
       float b = k0 + 16 + (lane & 15) < n ? s[1][i] * kScale : -INFINITY;
-      float mx = fmaxf(a, b);
-      for (int x = 8; x; x >>= 1) mx = fmaxf(mx, __shfl_xor(mx, x));
+      float mx = crucible::WaveMax16(fmaxf(a, b));
       const float next = fmaxf(m[i], mx), alpha = exp2f(m[i] - next);
       m[i] = next;
       a = exp2f(a - next);
@@ -237,8 +228,7 @@ __global__ void __launch_bounds__(128) PixtralWmmaKernel(const uint16_t* __restr
   }
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    float total = l[i];
-    for (int x = 8; x; x >>= 1) total += __shfl_xor(total, x);
+    float total = crucible::WaveSum16(l[i]);
     const int row = q0 + 2 * i + (lane >> 4);
     if (row >= n) continue;
 #pragma unroll

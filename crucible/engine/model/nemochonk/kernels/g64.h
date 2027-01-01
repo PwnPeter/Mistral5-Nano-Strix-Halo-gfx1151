@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "../../../gfx1151/common.h"
 #include "g32.h"
 
 namespace crucible::nemochonk::kernels::g64 {
@@ -22,9 +23,7 @@ __global__ void PackGroups(const uint16_t* src, Matrix a, int* bad) {
   if (i>=unsigned(a.n*a.k)) return;
   const float x=format::Expand(src[i]), y=format::Expand(src[i+1]);
   if (!isfinite(x) || !isfinite(y)) atomicExch(bad,1);
-  float peak=fmaxf(fabsf(x),fabsf(y));
-#pragma unroll
-  for (int d=16;d;d/=2) peak=fmaxf(peak,__shfl_xor(peak,d,32));
+  const float peak=crucible::WaveMax(fmaxf(fabsf(x),fabsf(y)));
   const uint16_t bits=format::Bfloat(peak/limit);
   const float scale=format::Expand(bits);
   const unsigned group=Offset(i,a.k);
@@ -323,9 +322,7 @@ __global__ void __launch_bounds__(linear::kNemoThreads) DraftTailKernel(
   const int lane=threadIdx.x&31;
   const unsigned first=prefix+blockIdx.x*linear::kNemoThreads+(threadIdx.x&~31u);
   const float v=prior[first+lane];
-  float peak=v;
-#pragma unroll
-  for (int d=16;d;d/=2) peak=fmaxf(peak,__shfl_xor(peak,d,32));
+  const float peak=crucible::WaveMax(v);
   const unsigned mask=__ballot(v==peak);
   const int selected=mask ? __ffs(mask)-1 : 0;
   if (lane!=selected) y[first+lane]=-INFINITY;

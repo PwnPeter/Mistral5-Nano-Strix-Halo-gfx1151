@@ -29,6 +29,7 @@
 #include <numeric>
 #include <vector>
 #ifdef __HIPCC__
+#include "../../../gfx1151/common.h"
 #include "g64.h"
 #define NEMO_SIGN_HD __host__ __device__ __forceinline__
 #else
@@ -173,16 +174,14 @@ inline hipError_t Build(g64::Matrix a, ShortlistTable* table) {
   return hipGetLastError();
 }
 
-__device__ __forceinline__ float WaveSum(float v) {
-#pragma unroll
-  for (int i = 16; i; i /= 2) v += __shfl_xor(v, i);
-  return v;
-}
+__device__ __forceinline__ float WaveSum(float v) { return crucible::WaveSumDesc(v); }
 
 __device__ __forceinline__ Pick WaveBest(Pick p) {
-#pragma unroll
-  for (int i = 16; i; i /= 2) p = Best(p, {__shfl_xor(p.score, i), __shfl_xor(p.id, i)});
-  return p;
+  p = Best(p, {crucible::LaneXor<16>(p.score), crucible::LaneXor<16>(p.id)});
+  p = Best(p, {crucible::LaneXor<8>(p.score), crucible::LaneXor<8>(p.id)});
+  p = Best(p, {crucible::LaneXor<4>(p.score), crucible::LaneXor<4>(p.id)});
+  p = Best(p, {crucible::LaneXor<2>(p.score), crucible::LaneXor<2>(p.id)});
+  return Best(p, {crucible::LaneXor<1>(p.score), crucible::LaneXor<1>(p.id)});
 }
 
 __device__ __forceinline__ void MergeSignLists(Pick a, Pick b, int* out) {

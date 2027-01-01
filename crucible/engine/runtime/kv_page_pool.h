@@ -602,38 +602,49 @@ class KvPagePool {
     res.started = true;
     res.segment_id = tail_id;
 
-    const int32_t seg_begin = static_cast<int32_t>(tail_id * pages_per_segment_);
-    const int32_t seg_end = seg_begin + static_cast<int32_t>(pages_per_segment_);
+    const int32_t seg_begin = static_cast<int32_t>(tail_id * pages_per_segment_), seg_end = seg_begin + static_cast<int32_t>(pages_per_segment_);
 
-    // Step 1: Evict all ColdCached pages residing in the retiring segment (bottom-up subtree detach).
+    // Flat CSR bindings of active pages in the retiring tail segment (#721).
+    struct Binding { ActiveSequence* seq; int32_t* page; };
+    std::vector<Binding> bindings;
+    std::vector<uint32_t> ends;
+    if (segments_[tail_id].pages_active) {
+      ends.resize(size_t(pages_per_segment_) + 1);
+      auto in_tail = [&](auto&& bind) {
+        for (auto& [id, seq] : sequences_) for (int32_t& pid : seq.page_ids)
+          if (const uint32_t at = uint32_t(pid - seg_begin); at < pages_per_segment_) bind(seq, pid, ends[at + 1]);
+      };
+      in_tail([](ActiveSequence&, int32_t&, uint32_t& c) { ++c; });
+      uint32_t total = 0;
+      for (uint32_t& c : ends) total += std::exchange(c, total);
+      bindings.resize(total);
+      in_tail([&](ActiveSequence& seq, int32_t& pid, uint32_t& n) { bindings[n++] = {&seq, &pid}; });
+    }
     for (int32_t pid = seg_begin; pid < seg_end; ++pid) {
       if (pages_[static_cast<size_t>(pid)].state != PageState::ColdCached) continue;
-      const uint32_t nid = pages_[static_cast<size_t>(pid)].tree_node;
-      if (nid != kInvalidTreeNode) {
+      if (const uint32_t nid = pages_[static_cast<size_t>(pid)].tree_node; nid != kInvalidTreeNode)
         EvictColdSubtree(nid, tail_id, clock, allow_spill_cold);
-      }
     }
-
-    // Step 2: Relocate every Active page in the retiring segment into free pages in segments < tail_id.
-    std::unordered_set<uint64_t> remapped_set;
+    const uint64_t generation_before = mapping_nonce_;
+    res.relocations.reserve(size_t(segments_[tail_id].pages_active));
     for (int32_t src_pid = seg_begin; src_pid < seg_end; ++src_pid) {
       if (pages_[static_cast<size_t>(src_pid)].state != PageState::Active) continue;
       const int32_t dst_pid = AllocateOneFreePageOutsideRetiring(clock);
-      if (dst_pid == kInvalidPageId) {
-        // Should never happen because CanShrinkTailSegment verified active + spilling_outside <= remaining_cap.
-        break;
+      if (dst_pid == kInvalidPageId) break;
+      RelocateActivePage(src_pid, dst_pid);
+      const size_t tp = size_t(src_pid - seg_begin);
+      for (size_t at = ends[tp]; at < ends[tp + 1]; ++at) {
+        const auto& [seq, page] = bindings[at];
+        if (seq->mapping_generation <= generation_before) res.remapped_seq_ids.push_back(seq->request_id);
+        *page = dst_pid;
+        seq->mapping_generation = ++mapping_nonce_;
       }
-      RelocateActivePage(src_pid, dst_pid, remapped_set);
       res.relocations.push_back(PageRelocationDesc{src_pid, dst_pid, kKvPageTokens});
     }
-    res.remapped_seq_ids.assign(remapped_set.begin(), remapped_set.end());
     std::sort(res.remapped_seq_ids.begin(), res.remapped_seq_ids.end());
 
     const SegmentDesc& tail = segments_[tail_id];
-    res.ready_to_finalize =
-        (tail.pages_active == 0 && tail.pages_cold == 0 && tail.pages_spilling == 0 &&
-         tail.pages_free == pages_per_segment_);
-    // Count descendants in other segments and any cold victims needed for relocation.
+    res.ready_to_finalize = (tail.pages_active == 0 && tail.pages_cold == 0 && tail.pages_spilling == 0 && tail.pages_free == pages_per_segment_);
     res.cold_pages_evicted = static_cast<uint32_t>(stats_.cold_evictions - before);
     if (res.cold_pages_evicted) RecordShrinkEvictions(res, reason, clock.now_s);
     return res;
@@ -1936,22 +1947,11 @@ class KvPagePool {
     return dst_pid;
   }
 
-  void RelocateActivePage(int32_t src_pid, int32_t dst_pid, std::unordered_set<uint64_t>& remapped_set) {
+  void RelocateActivePage(int32_t src_pid, int32_t dst_pid) {
     PageDesc& src = pages_[static_cast<size_t>(src_pid)];
     PageDesc& dst = pages_[static_cast<size_t>(dst_pid)];
     dst = src;
-    if (dst.tree_node != kInvalidTreeNode) {
-      nodes_[dst.tree_node].page_id = dst_pid;
-    }
-    for (auto& [seq_id, seq] : sequences_) {
-      for (int32_t& pid : seq.page_ids) {
-        if (pid == src_pid) {
-          pid = dst_pid;
-          seq.mapping_generation = ++mapping_nonce_;
-          remapped_set.insert(seq_id);
-        }
-      }
-    }
+    if (dst.tree_node != kInvalidTreeNode) nodes_[dst.tree_node].page_id = dst_pid;
     src.state = PageState::Free;
     src.active_ref = 0;
     src.tree_node = kInvalidTreeNode;

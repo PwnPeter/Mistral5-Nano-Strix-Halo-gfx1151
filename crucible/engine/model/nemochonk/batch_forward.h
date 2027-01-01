@@ -638,10 +638,7 @@ inline void Network::DraftDFlash2One(int slot_idx, int anchor_token, int pos, in
       out_input.assign(tree.tokens.begin(), tree.tokens.begin() + tree.count);
       out_fork = tree.fork;
     } else {
-      const int d = std::clamp(lin_out.count, 0, max_d);
-      out_input.resize(size_t(d + 1));
-      out_input[0] = anchor_token;
-      for (int j = 0; j < d; ++j) out_input[size_t(1 + j)] = lin_out.tokens[j];
+      dflash2_gpu::ApplyLinearWithSpareAlts(anchor_token, max_d, lin_out, /*allow_alts=*/true, out_input, out_fork);
     }
     return;
   }
@@ -676,10 +673,7 @@ inline void Network::DraftDFlash2One(int slot_idx, int anchor_token, int pos, in
                                   ws.sel_linear_out, nullptr);
     dflash2_gpu::DraftLinearOut lin_out{};
     Buffer::Fetch(&lin_out, ws.sel_linear_out, sizeof(lin_out));
-    const int d = std::clamp(lin_out.count, 0, max_d);
-    out_input.resize(size_t(d + 1));
-    out_input[0] = anchor_token;
-    for (int j = 0; j < d; ++j) out_input[size_t(1 + j)] = lin_out.tokens[j];
+    dflash2_gpu::ApplyLinearWithSpareAlts(anchor_token, max_d, lin_out, !exact_, out_input, out_fork);
   }
 }
 

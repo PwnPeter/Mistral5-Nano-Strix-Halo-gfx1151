@@ -12,6 +12,7 @@ pub mod nemochonk;
 pub mod pattern_grammar;
 pub mod retry;
 pub mod schema_exact;
+mod schema_path;
 mod triggered_suffix;
 
 #[cfg(test)]

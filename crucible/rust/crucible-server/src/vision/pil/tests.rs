@@ -60,3 +60,91 @@ fn transparent_pixels_go_onto_white() {
     let white = convert::composite_on_white(&im).expect("composite");
     assert_eq!(convert::rgb_bytes(&convert::convert(&white, Mode::Rgb).expect("rgb")), vec![255, 255, 255, 10, 20, 30]);
 }
+
+fn png_chunk(id: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = (data.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(id);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32(crc32(0, id), data).to_be_bytes());
+    out
+}
+
+/// Valid uncompressed zlib stream (RFC 1950 + RFC 1951 stored blocks + Adler-32), zero external deps.
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78u8, 0x01u8];
+    let mut offset = 0usize;
+    loop {
+        let len = (data.len() - offset).min(65_535);
+        let is_final = offset + len == data.len();
+        out.push(u8::from(is_final));
+        let len16 = len as u16;
+        out.extend_from_slice(&len16.to_le_bytes());
+        out.extend_from_slice(&(!len16).to_le_bytes());
+        out.extend_from_slice(&data[offset..offset + len]);
+        offset += len;
+        if is_final {
+            break;
+        }
+    }
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+    out
+}
+
+/// The Adam7 passes of the PNG specification: the first column and row, then the steps between columns and rows.
+const ADAM7: [(usize, usize, usize, usize); 7] =
+    [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+
+/// A PNG with the raw samples of `pixel` ("bits" bits, in the low end of the number).
+fn png_of(size: (usize, usize), depth: u8, color: u8, interlaced: bool, pixel: impl Fn(usize, usize) -> u64) -> Vec<u8> {
+    let channels = [1, 0, 3, 1, 2, 0, 4][usize::from(color)];
+    let bits = usize::from(depth) * channels;
+    let passes = if interlaced { &ADAM7[..] } else { &[(0, 0, 1, 1)] };
+    let mut raw = vec![];
+    for &(left, top, right, down) in passes {
+        for y in (top..size.1).step_by(down).filter(|_| left < size.0) {
+            raw.push(0);
+            let mut row = vec![];
+            for x in (left..size.0).step_by(right) {
+                row.extend((0..bits).rev().map(|bit| pixel(x, y) >> bit & 1));
+            }
+            raw.extend(
+                row.chunks(8)
+                    .map(|byte| byte.iter().enumerate().fold(0, |out, (i, bit)| out | (*bit as u8) << (7 - i))),
+            );
+        }
+    }
+    let ihdr =
+        [&(size.0 as u32).to_be_bytes()[..], &(size.1 as u32).to_be_bytes(), &[depth, color, 0, 0, u8::from(interlaced)]];
+    let palette: Vec<u8> = (0..3usize << depth.min(8)).map(|i| (i * 37) as u8).collect();
+    let palette = if color == 3 { png_chunk(b"PLTE", &palette) } else { vec![] };
+    [
+        &b"\x89PNG\r\n\x1a\n"[..],
+        &png_chunk(b"IHDR", &ihdr.concat()),
+        &palette,
+        &png_chunk(b"IDAT", &zlib_stored(&raw)),
+        &png_chunk(b"IEND", b""),
+    ]
+    .concat()
+}
+
+/// One image has the same pixels with and without the seven passes, for each color type, depth and narrow width.
+#[test]
+fn an_interlaced_png_equals_the_same_image_in_rows() {
+    let formats =
+        [(0, &[1, 2, 4, 8, 16][..]), (2, &[8, 16][..]), (3, &[1, 2, 4, 8][..]), (4, &[8, 16][..]), (6, &[8, 16][..])];
+    for (color, depths) in formats {
+        for &depth in depths {
+            for size in (1..=17).flat_map(|w| [(w, 1), (w, 5), (w, 9)]).chain([(33, 16), (70, 8)]) {
+                let pixel = |x: usize, y: usize| ((x + 131 * y + 1) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let load =
+                    |interlaced| open(&png_of(size, depth, color, interlaced, pixel), 1 << 20).unwrap().load().unwrap();
+                assert_eq!(load(true), load(false), "color type {color}, depth {depth}, size {size:?}");
+            }
+        }
+    }
+}

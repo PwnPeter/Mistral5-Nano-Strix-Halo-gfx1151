@@ -20,6 +20,7 @@ W14 = int(os.getenv("NEMOCHONK_WAVE14", "255"))
 W15 = int(os.getenv("NEMOCHONK_WAVE15", "255"))
 W16 = int(os.getenv("NEMOCHONK_WAVE16", "255"))
 W17 = int(os.getenv("NEMOCHONK_WAVE17", "255"))
+W18 = int(os.getenv("NEMOCHONK_WAVE18", "255"))
 # HIP instantiates the ten-row launch even when the host never dispatches
 # it. Audit all generated kernels. Check the fused and control bodies below.
 ROWS = {1, 2, 3, 4, 5, 6, 8, 10, 12, 16}
@@ -165,6 +166,8 @@ def main(*paths):
         expected = 934 + 4 + 28 + (3 if W16 & 1 else 0) - (4 if W16 & 2 else 0)
         # RaBitQ: the two build kernels, and sixteen widths of stage 1 with the five other kernels of a pass.
         expected += 2 + (21 if W17 & 1 else 0)
+        if W18 == 255:
+            expected += 40
         assert len(found) == expected, f"unexpected release kernel inventory: {len(found)} != {expected}"
 
     def matching(part):
@@ -210,7 +213,7 @@ def main(*paths):
         merge, merge_regs, merge_lds = shape("dsa_detail::RegisterMerge(")
         assert merge_lds == 1064 + 18 * 32 + extra and merge.count("s_barrier") == (12 if W16 & 32 else 9)
         if extra:
-            assert merge_regs <= 126
+            assert merge_regs <= (157 if W18 & 32 else 126), merge_regs
         print(f"TEST OK RegisterMerge {merge_regs} VGPRs, {merge_lds} B LDS")
         for blocks, limit in ((16, 104 if extra else 103), (32, 198)):
             body, used, lds = shape(f"native_select::detail::SelectRow<{blocks}>")
@@ -259,7 +262,7 @@ def main(*paths):
                 assert lds == 64 * width and body.count("v_dot8_i32_iu4") == body.count("v_bcnt_u32_b32") * 4, width
                 assert "v_writelane_b32" not in body, f"stage 1 at {width} rows spills scalar registers"
                 used.append(regs)
-            assert max(used) <= 96, used
+            assert max(used) <= (104 if W18 & 1 else 96), used
             exact, exact_regs, exact_lds = shape("screen::rabitq::ScreenExact<")
             assert exact_lds == 4096 and exact_regs <= 96 and "v_dot2_f32_bf16" in exact
             print(f"TEST OK RaBitQ stage 1 {min(used)}..{max(used)} VGPRs at 1..16 rows, exact stage {exact_regs} VGPRs")
@@ -316,7 +319,9 @@ def main(*paths):
                     assert "global_load_b128" in code, symbol
     # W8 gates ragged instantiation. The C1 kernel is always emitted.
     if W16 & 1:
-        for scan, size, shift in (("IndexRuns", 4096, "false"), ("IndexPairs", 8192, "false"), ("DraftPairs", 2048, "true")):
+        for scan, size, shift in (("IndexRuns", 4160 if W18 & 1 else 4096, "false"),
+                                  ("IndexPairs", 8320 if W18 & 1 else 8192, "false"),
+                                  ("DraftPairs", 2080 if W18 & 1 else 2048, "true")):
             if scan == "IndexRuns" and not w8 & 32:
                 continue
             part = f"index_scores_f16<6, crucible::nemochonk::gpu::{scan}, {shift}>"

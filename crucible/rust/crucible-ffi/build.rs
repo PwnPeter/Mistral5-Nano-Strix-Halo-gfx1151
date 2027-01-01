@@ -24,6 +24,24 @@ const FFI_FILES: [&str; 15] = [
 ];
 const ENGINE_LIBS: [&str; 4] = ["crucible_engine", "crucible_constraint", "crucible_xgr_core", "crucible_host"];
 
+/// The patches of one source apply in the order of the list.
+const XGR_PATCHES: [(&str, &[&str]); 8] = [
+    (
+        "json_schema_converter.cc",
+        &["0001-bounded-string-control-characters.patch", "0010-optional-property-separator.patch"],
+    ),
+    (
+        "grammar_matcher.cc",
+        &["0002-single-leaf-replay.patch", "0007-accepted-mask-in-output.patch", "0008-configuration-mask-cache.patch"],
+    ),
+    ("grammar_functor.cc", &["0003-xml-bounded-repeat-functor.patch"]),
+    ("compiled_grammar.cc", &["0004-xml-bounded-repeat-bitsets.patch"]),
+    ("grammar_parser.cc", &["0005-repeat-bound-overflow.patch"]),
+    ("grammar_compiler.cc", &["0006-compile-dfa-and-parser-reuse.patch"]),
+    ("tokenizer_info.cc", &["0009-trie-subtree-prefix.patch"]),
+    ("structural_tag.cc", &["0011-shared-tag-prefix.patch"]),
+];
+
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ffi = manifest.join("../../engine/ffi");
@@ -47,10 +65,11 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={}", manifest.join("../../engine").join(dir).display());
     }
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest.join("../../third_party/patches/xgrammar/0001-bounded-string-control-characters.patch").display()
-    );
+    for &(_, patches) in &XGR_PATCHES {
+        for patch in patches {
+            println!("cargo:rerun-if-changed={}", manifest.join("../../third_party/patches/xgrammar").join(patch).display());
+        }
+    }
     println!("cargo:rerun-if-changed={}", manifest.join("../../tools/vendor_patch.py").display());
     for var in [
         "CRUCIBLE_ENGINE_BUILD_DIR",
@@ -157,7 +176,6 @@ fn build_constraint_for_host_plugin(manifest: &Path, out: &Path, ctx: &CompileCt
     for rel in [
         "third_party/xgrammar/cpp",
         "third_party/xgrammar/include",
-        "third_party/patches/xgrammar/0001-bounded-string-control-characters.patch",
         "tools/vendor_patch.py",
         "engine/runtime/constraint.h",
         "engine/runtime/constraint_vocab.h",
@@ -169,23 +187,36 @@ fn build_constraint_for_host_plugin(manifest: &Path, out: &Path, ctx: &CompileCt
     ] {
         println!("cargo:rerun-if-changed={}", root.join(rel).display());
     }
-
-    let patch_src = xgr.join("cpp/json_schema_converter.cc");
-    let patch_file = root.join("third_party/patches/xgrammar/0001-bounded-string-control-characters.patch");
-    let patch_tool = root.join("tools/vendor_patch.py");
-    let patched_out = out.join("patched/third_party/xgrammar/cpp/json_schema_converter.cc");
-    if let Some(parent) = patched_out.parent() {
-        std::fs::create_dir_all(parent).expect("create patched xgrammar dir");
+    for &(_, patches) in &XGR_PATCHES {
+        for patch in patches {
+            println!("cargo:rerun-if-changed={}", root.join("third_party/patches/xgrammar").join(patch).display());
+        }
     }
-    if !is_newer(&patched_out, &[&patch_src, &patch_file, &patch_tool, &build_rs]) {
-        run(Command::new("python3")
-            .arg("-I")
-            .arg(&patch_tool)
-            .arg(&patch_src)
-            .arg(&patch_file)
-            .arg(&patched_out)
-            .arg("--path")
-            .arg("third_party/xgrammar/cpp/json_schema_converter.cc"));
+
+    let patch_tool = root.join("tools/vendor_patch.py");
+    let mut patched_srcs: Vec<PathBuf> = Vec::with_capacity(XGR_PATCHES.len());
+    let mut patched_outs: Vec<PathBuf> = Vec::with_capacity(XGR_PATCHES.len());
+    for &(source, patches) in &XGR_PATCHES {
+        let rel = format!("third_party/xgrammar/cpp/{source}");
+        let patch_src = xgr.join("cpp").join(source);
+        let patch_files: Vec<PathBuf> = patches.iter().map(|p| root.join("third_party/patches/xgrammar").join(p)).collect();
+        let patched_out = out.join("patched").join(&rel);
+        if let Some(parent) = patched_out.parent() {
+            std::fs::create_dir_all(parent).expect("create patched xgrammar dir");
+        }
+        let mut deps: Vec<&Path> = vec![patch_src.as_path(), patch_tool.as_path(), build_rs.as_path()];
+        deps.extend(patch_files.iter().map(PathBuf::as_path));
+        if !is_newer(&patched_out, &deps) {
+            let mut cmd = Command::new("python3");
+            cmd.arg("-I").arg(&patch_tool).arg(&patch_src);
+            for pf in &patch_files {
+                cmd.arg(pf);
+            }
+            cmd.arg(&patched_out).arg("--path").arg(&rel);
+            run(&mut cmd);
+        }
+        patched_srcs.push(patch_src);
+        patched_outs.push(patched_out);
     }
 
     let mut xgr_srcs = Vec::new();
@@ -200,13 +231,13 @@ fn build_constraint_for_host_plugin(manifest: &Path, out: &Path, ctx: &CompileCt
         entries.sort();
         for p in entries {
             match p.extension().and_then(|e| e.to_str()) {
-                Some("cc") if rel != "include/xgrammar" && p != patch_src => xgr_srcs.push(p),
+                Some("cc") if rel != "include/xgrammar" && !patched_srcs.contains(&p) => xgr_srcs.push(p),
                 Some("h" | "hpp") => xgr_hdrs.push(p),
                 _ => {}
             }
         }
     }
-    xgr_srcs.push(patched_out.clone());
+    xgr_srcs.extend(patched_outs.iter().cloned());
     let mut common_deps: Vec<&Path> = vec![&build_rs];
     common_deps.extend(xgr_hdrs.iter().map(PathBuf::as_path));
 
@@ -229,7 +260,7 @@ fn build_constraint_for_host_plugin(manifest: &Path, out: &Path, ctx: &CompileCt
             let mut deps = common_deps.clone();
             deps.push(src.as_path());
             if !is_newer(&obj, &deps) {
-                to_compile.push((src.clone(), obj.clone(), *src == patched_out));
+                to_compile.push((src.clone(), obj.clone(), patched_outs.contains(src)));
             }
             xgr_objs.push(obj);
         }

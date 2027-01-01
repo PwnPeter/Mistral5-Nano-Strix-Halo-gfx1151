@@ -2,8 +2,10 @@ Mistral 5 Nano 95B on AMD Strix Halo (gfx1151) — 100% Native Weights
 Copyright (c) 2026 PwnPeter
 
 All custom gfx1151 HIP/C++ and Rust kernel optimizations, native grouped-strand
-encoding, hybrid Pixtral vision streaming, container packaging, benchmarks,
-visual assets, and documentation in this repository are Copyright (c) 2026 PwnPeter.
+encoding, bounded CPU CopySuffix & live PromptViews speculative decoding,
+spare-row 2nd-choice DFlash-2 packing, hybrid Pixtral vision streaming, container
+packaging, benchmarks, visual assets, and documentation in this repository are
+Copyright (c) 2026-2027 PwnPeter.
 
 Under the Apache License, Version 2.0 (Sections 4(c) and 4(d)), any
 redistribution or derivative work MUST retain this NOTICE file and preserve
@@ -22,8 +24,8 @@ Copyright 2026 jaedync
 
 This product includes software developed as part of the Crucible project
 (https://github.com/jaedync/crucible-strix-halo, Apache License 2.0, including
-upstream PRs #596, #603, #612, #626, #630, #641, #665, #670, and #671 through
-commit 3b81e60 / 02759f63).
+upstream PRs #596, #603, #612, #626, #630, #641, #665, #670, #671, #682, #689,
+#707, #718, #720, #721, #723, and #724 through commit 2c663757).
 
 ExLlamaV3
 ---------
@@ -80,9 +82,10 @@ The structured output support of this product includes XGrammar v0.2.9
 (https://github.com/mlc-ai/xgrammar, commit 8f9a1279fdbed47739bd75b4099d1d059a1ce3e0),
 Copyright (c) 2024 by XGrammar Contributors, under the Apache License, Version 2.0. Its
 license and notice are in third_party/xgrammar/. The files there are the upstream files.
-The build modifies one of them (cpp/json_schema_converter.cc) with the patch file
-third_party/patches/xgrammar/0001-bounded-string-control-characters.patch (see
-third_party/README.md). XGrammar includes PicoJSON (Copyright 2009-2010 Cybozu Labs, Inc.,
+The build modifies vendored XGrammar sources under build/patched/ with the
+patch files third_party/patches/xgrammar/0001..0011 (Apache License 2.0,
+backported from upstream mlc-ai/xgrammar and crucible-strix-halo #682/#689/#707/#718;
+see third_party/README.md). XGrammar includes PicoJSON (Copyright 2009-2010 Cybozu Labs, Inc.,
 Copyright 2011-2014 Kazuho Oku, BSD-2-Clause, license in the header of
 third_party/xgrammar/3rdparty/picojson/picojson.h) and DLPack (Apache License, Version 2.0,
 third_party/xgrammar/3rdparty/dlpack/LICENSE).

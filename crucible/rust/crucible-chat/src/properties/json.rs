@@ -109,6 +109,17 @@ proptest! {
     }
 
     #[test]
+    fn the_compact_length_is_the_length_of_the_compact_text(a in tree(), at in 0usize..5) {
+        prop_assert_eq!(compact_len(&a).unwrap(), dumps_compact(&a).unwrap().len());
+        // The first number that JSON cannot hold gives the error.
+        let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(Value::Float);
+        let mut items = vec![a.clone(), a];
+        items.extend(bad.iter().cycle().skip(at).take(2).cloned());
+        let list = Value::List(items);
+        prop_assert_eq!(compact_len(&list).unwrap_err(), dumps_compact(&list).unwrap_err());
+    }
+
+    #[test]
     fn surrogate_collision_in_nested_keys(high in 0xd800u32..0xdc00, low in 0xdc00u32..0xe000,
         occupied in prop::sample::select(sur::candidates().collect::<Vec<_>>()), offset in 0..sur::BLOCK) {
         let _scope = sur::Scope::request();

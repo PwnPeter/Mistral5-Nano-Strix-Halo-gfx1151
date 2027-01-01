@@ -5,6 +5,7 @@
 #pragma once
 
 #include "dflash2_pack.h"
+#include "dflash2_spare_row.h"
 #include "kernels/gdp.h"
 #include "kernels/huffman.h"
 #include "kernels/wave7.h"
@@ -151,11 +152,6 @@ struct BatchSlotDesc {
   const float* prior = nullptr;
   const int* t1_mtp_dev = nullptr;
   const float* t1_mtp_prob_dev = nullptr;
-};
-
-struct DraftLinearOut {
-  int count = 0;                             // Number of drafted tokens (0..15)
-  int tokens[dflash::kBlockRows - 1] = {};   // Drafted token IDs
 };
 
 struct GpuTreePlanParams {

@@ -1053,8 +1053,24 @@ class ConstraintService {
     if (worker_.joinable()) worker_.join();
   }
 
-  CompileStatus Compile(const ConstraintSpec& spec) {
+  CompileStatus Compile(const ConstraintSpec& spec) { return Compile(ConstraintVocab::GrammarKey(spec)); }
+
+  std::shared_ptr<Constraint> Open(const ConstraintSpec& spec, int think_end, int think_start = -1) {
+    return Open(ConstraintVocab::GrammarKey(spec), spec, think_end, think_start);
+  }
+
+  // Single-pass compile+open for the serve factory: computes GrammarKey once per constrained request (#724).
+  std::shared_ptr<Constraint> CompileAndOpen(const ConstraintSpec& spec, int think_end, int think_start = -1) {
     const auto key = ConstraintVocab::GrammarKey(spec);
+    const auto status = Compile(key);
+    if (status.state == CompileState::kRefused) throw ConstraintError(status.message);
+    if (status.state == CompileState::kCompiling) throw ConstraintError(kPendingMessage);
+    // Ready now; an eviction between the two calls is pending again (the next open compiles it again).
+    return Open(key, spec, think_end, think_start);
+  }
+
+ private:
+  CompileStatus Compile(const ConstraintVocab::Key& key) {
     std::lock_guard lock(mutex_);
     if (vocab_ && vocab_->Find(key)) return {CompileState::kReady, ""};
     if (const auto refused = refused_index_.find(key); refused != refused_index_.end())
@@ -1069,8 +1085,8 @@ class ConstraintService {
     return {CompileState::kCompiling, ""};
   }
 
-  std::shared_ptr<Constraint> Open(const ConstraintSpec& spec, int think_end, int think_start = -1) {
-    const auto key = ConstraintVocab::GrammarKey(spec);
+  std::shared_ptr<Constraint> Open(const ConstraintVocab::Key& key, const ConstraintSpec& spec, int think_end,
+                                   int think_start = -1) {
     std::shared_ptr<ConstraintVocab> vocab;
     {
       std::lock_guard lock(mutex_);
@@ -1084,8 +1100,6 @@ class ConstraintService {
     constraint->counts.cache_hit = 1;
     return constraint;
   }
-
- private:
   void Work() {
     for (;;) {
       ConstraintVocab::Key key;
@@ -1144,11 +1158,7 @@ std::shared_ptr<Constraint> OpenCompiledConstraint(ConstraintService& service, c
 }
 ConstraintFactory ServeConstraintFactory(std::shared_ptr<ConstraintService> service, int think_end, int think_start) {
   return [service = std::move(service), think_end, think_start](const ConstraintSpec& spec) {
-    const auto status = service->Compile(spec);
-    if (status.state == CompileState::kRefused) throw ConstraintError(status.message);
-    if (status.state == CompileState::kCompiling) throw ConstraintError(kPendingMessage);
-    // Ready now; an eviction between the two calls is pending again (the next open compiles it again).
-    return service->Open(spec, think_end, think_start);
+    return service->CompileAndOpen(spec, think_end, think_start);
   };
 }
 

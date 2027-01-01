@@ -264,6 +264,7 @@ class NemoSession final : public ffi::SessionBackend {
     std::vector<int> output;  // the emitted tokens, for the check of Append
     PrefixCache::Resident cache;
     std::optional<LookupIndex> lookup;
+    CopySuffixGuard copy_suffix;
     prompt_views::NemoSlotViews views;
     SpecStats stats;
     std::shared_ptr<Constraint> grammar;
@@ -921,6 +922,7 @@ class NemoSession final : public ffi::SessionBackend {
     s.encoded_images.assign(s.images.size(), {});
     s.stats = {};
     s.lookup.reset();
+    s.copy_suffix.Reset();
     s.views.Reset();
     // Prefill emits the first token. A copy needs room for a draft and a correction.
     if (r.lookup && r.max_tokens>=3 && r.ids.size()+size_t(r.max_tokens)>size_t(r.lookup_min)+2) {
@@ -1373,6 +1375,7 @@ class NemoSession final : public ffi::SessionBackend {
     s.admit_order = 0;
     s.spilled_pages = 0;
     s.lookup.reset();
+    s.copy_suffix.Reset();
     s.views.Reset();
     s.grammar.reset();
     s.dead_end = false;
@@ -1579,10 +1582,13 @@ class NemoSession final : public ffi::SessionBackend {
             ? (ids.size() == 1 ? model_.DFlashMaxSpec() : BatchDFlashDepth(int(ids.size()), model_.DecodeRows()))
             : (ids.size() == 1 ? kTreeDepth : BatchDraftDepth(int(ids.size()), exact_batch, model_.DecodeRows()));
         const int depth = verify ? std::min({s.request.spec,remaining-1,slot_depth}) : 0;
-        if (verify && s.lookup && remaining>1) {
-          const int max_copy = std::min({limit, s.request.lookup, remaining - 1});
-          matches[i] = s.lookup->Draft(max_copy);
-          s.views.DraftInto(matches[i], s.output, size_t(s.request.lookup_min), size_t(max_copy), bool(s.grammar));
+        if (verify && s.lookup && remaining>1 && s.copy_suffix.ShouldProbe(s.request.spec > 0)) {
+          const int max_copy = std::min({limit, s.request.lookup, remaining - 1, LookupIndex::kCopySuffixMaxDraft});
+          const int min_m = s.copy_suffix.EffectiveMinMatch(s.request.lookup_min, s.request.spec > 0);
+          matches[i] = s.lookup->CopySuffixDraft(max_copy, min_m);
+          std::array<int, 64> view_tail;
+          const size_t tail_n = s.lookup->OutputTail(size_t(s.progress.completion_tokens), view_tail);
+          s.views.DraftInto(matches[i], {view_tail.data(), tail_n}, size_t(min_m), size_t(max_copy), bool(s.grammar));
           if (spec_stats_) ++s.stats.probes;
         }
         rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
@@ -1600,6 +1606,7 @@ class NemoSession final : public ffi::SessionBackend {
         const int from=s.cursor;
         const int kept=Accept(s,events[i],offset,input,fork,paged_ ? &committed[i] : nullptr);
         s.views.ObserveAccepted(size_t(std::max(0, kept - 1)));
+        s.copy_suffix.Observe(int(rows[i].lookup.size()), std::max(0, kept - 1), s.request.spec > 0);
         NoteRoute(s,from,rows[i].route.NonNative());
         if (model_.HasDFlash() && s.dflash_lineage.valid) {
           s.dflash_lineage.routes = s.routes;

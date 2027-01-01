@@ -162,6 +162,7 @@ target_compile_options(draft_overlap_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME draft_overlap_test COMMAND draft_overlap_test)
 
 add_executable(draft_quant_host_test tests/draft_quant_host_test.cpp)
+target_link_libraries(draft_quant_host_test PRIVATE Threads::Threads)
 target_compile_options(draft_quant_host_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME draft_quant_host_test COMMAND draft_quant_host_test)
 
@@ -368,27 +369,44 @@ target_compile_options(deepseekv41_parity_driver PRIVATE -O2 -UNDEBUG)
 # 2. Pure host C++20 static library: crucible_constraint (vendored xgrammar)
 # ---------------------------------------------------------------------------
 set(XGR_DIR "${CMAKE_SOURCE_DIR}/third_party/xgrammar")
-set(XGR_PATCH_SRC "${XGR_DIR}/cpp/json_schema_converter.cc")
-set(XGR_PATCH_FILE "${CMAKE_SOURCE_DIR}/third_party/patches/xgrammar/0001-bounded-string-control-characters.patch")
-set(XGR_PATCHED_OUT "${CMAKE_BINARY_DIR}/patched/third_party/xgrammar/cpp/json_schema_converter.cc")
-
-add_custom_command(
-  OUTPUT "${XGR_PATCHED_OUT}"
-  COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
-          "${XGR_PATCH_SRC}" "${XGR_PATCH_FILE}" "${XGR_PATCHED_OUT}"
-          --path "third_party/xgrammar/cpp/json_schema_converter.cc"
-  DEPENDS "${XGR_PATCH_SRC}" "${XGR_PATCH_FILE}" "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
-  COMMENT "Patching vendored xgrammar json_schema_converter.cc"
-)
-
 file(GLOB XGR_ALL_SRCS CONFIGURE_DEPENDS
   "${XGR_DIR}/cpp/*.cc"
   "${XGR_DIR}/cpp/support/*.cc"
   "${XGR_DIR}/cpp/converter_ext/*.cc"
 )
-list(REMOVE_ITEM XGR_ALL_SRCS "${XGR_PATCH_SRC}")
+# The patches of one source apply in the order of the arguments.
+function(patch_xgrammar source)
+  set(rel "third_party/xgrammar/cpp/${source}")
+  set(input "${CMAKE_SOURCE_DIR}/${rel}")
+  list(TRANSFORM ARGN PREPEND "${CMAKE_SOURCE_DIR}/third_party/patches/xgrammar/" OUTPUT_VARIABLE diffs)
+  set(output "${CMAKE_BINARY_DIR}/patched/${rel}")
+  add_custom_command(
+    OUTPUT "${output}"
+    COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
+            "${input}" ${diffs} "${output}" --path "${rel}"
+    DEPENDS "${input}" ${diffs} "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
+    COMMENT "Patching vendored xgrammar ${source}"
+    VERBATIM
+  )
+  set_source_files_properties("${output}" PROPERTIES
+    COMPILE_OPTIONS "-fmacro-prefix-map=${CMAKE_BINARY_DIR}/patched/="
+  )
+  list(REMOVE_ITEM XGR_ALL_SRCS "${input}")
+  list(APPEND XGR_ALL_SRCS "${output}")
+  set(XGR_ALL_SRCS "${XGR_ALL_SRCS}" PARENT_SCOPE)
+endfunction()
+patch_xgrammar(json_schema_converter.cc 0001-bounded-string-control-characters.patch
+  0010-optional-property-separator.patch)
+patch_xgrammar(grammar_matcher.cc 0002-single-leaf-replay.patch 0007-accepted-mask-in-output.patch
+  0008-configuration-mask-cache.patch)
+patch_xgrammar(grammar_functor.cc 0003-xml-bounded-repeat-functor.patch)
+patch_xgrammar(compiled_grammar.cc 0004-xml-bounded-repeat-bitsets.patch)
+patch_xgrammar(grammar_parser.cc 0005-repeat-bound-overflow.patch)
+patch_xgrammar(grammar_compiler.cc 0006-compile-dfa-and-parser-reuse.patch)
+patch_xgrammar(tokenizer_info.cc 0009-trie-subtree-prefix.patch)
+patch_xgrammar(structural_tag.cc 0011-shared-tag-prefix.patch)
 
-add_library(crucible_xgr_core STATIC ${XGR_ALL_SRCS} "${XGR_PATCHED_OUT}")
+add_library(crucible_xgr_core STATIC ${XGR_ALL_SRCS})
 set_target_properties(crucible_xgr_core PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_definitions(crucible_xgr_core PRIVATE
   XGRAMMAR_ENABLE_CPPTRACE=0
@@ -402,9 +420,6 @@ target_include_directories(crucible_xgr_core PRIVATE
 target_include_directories(crucible_xgr_core SYSTEM PRIVATE
   "${XGR_DIR}/3rdparty/picojson"
   "${XGR_DIR}/3rdparty/dlpack/include"
-)
-set_source_files_properties("${XGR_PATCHED_OUT}" PROPERTIES
-  COMPILE_OPTIONS "-fmacro-prefix-map=${CMAKE_BINARY_DIR}/patched/="
 )
 
 add_library(crucible_constraint_xgr OBJECT engine/runtime/constraint_xgr.cc)
@@ -1349,6 +1364,26 @@ add_executable(nemochonk_w18_long_ctx_test tests/nemochonk/test_w18_long_ctx.cc)
 target_compile_options(nemochonk_w18_long_ctx_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME nemochonk_w18_long_ctx_test COMMAND nemochonk_w18_long_ctx_test)
 
+add_executable(constraint_backport_test
+  tests/constraint_backport_test.cpp
+  $<TARGET_OBJECTS:crucible_constraint_xgr>
+)
+target_include_directories(constraint_backport_test PRIVATE "${XGR_DIR}/include")
+target_include_directories(constraint_backport_test SYSTEM PRIVATE
+  "${XGR_DIR}/cpp"
+  "${XGR_DIR}/3rdparty/picojson"
+  "${XGR_DIR}/3rdparty/dlpack/include"
+)
+target_link_libraries(constraint_backport_test PRIVATE crucible_constraint crucible_xgr_core Threads::Threads)
+target_compile_options(constraint_backport_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME constraint_backport_test COMMAND constraint_backport_test)
+
+add_executable(sampling_test tests/sampling_test.cpp)
+target_include_directories(sampling_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(sampling_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(sampling_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME sampling_test COMMAND sampling_test)
+
 # Offline EXL3 full-k54 trunk calibration tools (opt-in targets; engine has no rocBLAS dependency).
 add_executable(nemochonk_trunk_pack EXCLUDE_FROM_ALL tools/nemochonk_trunk_pack.cc)
 target_compile_options(nemochonk_trunk_pack PRIVATE -O2)
@@ -1451,6 +1486,10 @@ endforeach()
 add_executable(nemochonk_lookup_test tests/nemochonk/test_lookup.cc)
 target_compile_definitions(nemochonk_lookup_test PRIVATE NEMO_LOOKUP_HOST_TEST)
 add_test(NAME nemochonk_lookup_test COMMAND nemochonk_lookup_test)
+
+add_executable(nemochonk_w19_transfers_test tests/nemochonk/test_w19_transfers.cc)
+target_link_libraries(nemochonk_w19_transfers_test PRIVATE crucible_constraint Threads::Threads)
+add_test(NAME nemochonk_w19_transfers_test COMMAND nemochonk_w19_transfers_test)
 
 add_test(NAME nemochonk_lookup_stats_test COMMAND nemochonk_session_test --lookup-stats)
 set_tests_properties(nemochonk_lookup_stats_test PROPERTIES ENVIRONMENT "CRUCIBLE_SPEC_STATS=1"

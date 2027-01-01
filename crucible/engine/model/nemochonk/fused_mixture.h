@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "../../gfx1151/common.h"
+
 namespace crucible::nemochonk::gpu {
-__device__ __forceinline__ float WaveMax(float value) {
-#pragma unroll
-  for (int d=16;d;d/=2) value=fmaxf(value,__shfl_xor(value,d,32));
-  return value;
-}
+__device__ __forceinline__ float WaveMax(float value) { return crucible::WaveMax(value); }
 
 // All waves see the same winning wave. Only that wave replaces its
 // nominee. First-set-bit at both levels breaks ties by smallest ID.

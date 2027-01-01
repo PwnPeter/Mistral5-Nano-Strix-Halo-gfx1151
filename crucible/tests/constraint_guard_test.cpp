@@ -274,6 +274,40 @@ void Busy() {
   assert(busy >= 3);
   std::printf("PASS: a full compile queue refuses at once (%d of %d)\n", busy, int(kCompileQueue) + 4);
 }
+
+// The serve factory hashes ConstraintSpec once via CompileAndOpen and handles pending/ready/refused states (#724).
+void ServeFactory() {
+  auto service = StartConstraintService([] { return MakeConstraintVocab(CharTokens(), kStop); });
+  const auto open = ServeConstraintFactory(service);
+  const auto refusal = [&](const ConstraintSpec& spec) -> std::string {
+    try {
+      open(spec);
+    } catch (const ConstraintError& error) {
+      return error.what();
+    }
+    return "";
+  };
+  const ConstraintSpec good{"json_schema", R"({"type":"string","pattern":"b+"})", false};
+  const ConstraintSpec bad{"json_schema", "{not json", false};
+  assert(refusal(good) == kPendingMessage && refusal(bad) == kPendingMessage);
+  auto await = [&](const ConstraintSpec& spec) {
+    for (;;) {
+      const auto st = CompileConstraint(*service, spec);
+      if (st.state != CompileState::kCompiling) return st;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+  assert(await(good).state == CompileState::kReady);
+  for (int turn = 0; turn < 2; ++turn) {
+    const auto constraint = open(good);
+    assert(constraint->counts.cache_hit == 1);
+    for (const char ch : std::string("\"bb\"")) assert(constraint->Accept(Id(ch)));
+    assert(constraint->Accept(kStop) && constraint->Terminated());
+  }
+  assert(await(bad).state == CompileState::kRefused);
+  assert(refusal(bad) == HelperMessage(HelperStatus::kSchema));
+  std::puts("PASS: the serve factory answers as a compile and then an open");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -282,6 +316,7 @@ int main(int argc, char** argv) {
   Nested40000(*vocab);
   RoundTrip(*vocab);
   Restart(*vocab);
+  ServeFactory();
   // The slow cases take one deadline each; CONSTRAINT_GUARD_FAST=1 skips them in an edit loop.
   if (!std::getenv("CONSTRAINT_GUARD_FAST")) {
     Deadline(*vocab);
