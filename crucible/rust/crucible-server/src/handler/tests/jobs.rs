@@ -2,6 +2,7 @@
 use super::*;
 use crucible_chat::deepseekv41::DSML;
 use crucible_chat::nemochonk::{ARGS, END_THINK, SPECIALS, THINK, TOOL_CALLS};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const NATIVE: [(u32, &str); 6] = [
     (2, ""),
@@ -32,6 +33,7 @@ pub(super) struct Seen {
     pub text: String,
     pub request: Request,
     pub options: Dict,
+    pub cancelled: Arc<AtomicBool>,
 }
 
 pub(super) type Submissions = Arc<Mutex<Vec<Seen>>>;
@@ -47,7 +49,24 @@ pub(super) struct Jobs {
     /// --streams
     pub streams: i64,
     pub think_end: Option<i64>,
+    /// The backend has continue_job, and its client leaves while the handler prepares the continuation.
+    pub leaves: Option<Arc<Recorder>>,
     seen: Submissions,
+}
+
+struct Tracked(JobRef, Arc<AtomicBool>);
+
+impl Job for Tracked {
+    fn next_event(&self, timeout: f64) -> Res<Option<Value>> {
+        self.0.next_event(timeout)
+    }
+    fn cancel(&self) {
+        self.1.store(true, Ordering::SeqCst);
+        self.0.cancel();
+    }
+    fn bounded_at(&self) -> Value {
+        self.0.bounded_at()
+    }
 }
 
 struct Bounded(JobRef, i64);
@@ -56,7 +75,9 @@ impl Job for Bounded {
     fn next_event(&self, timeout: f64) -> Res<Option<Value>> {
         self.0.next_event(timeout)
     }
-    fn cancel(&self) {}
+    fn cancel(&self) {
+        self.0.cancel();
+    }
     fn bounded_at(&self) -> Value {
         Value::Int(self.1)
     }
@@ -92,6 +113,7 @@ impl Jobs {
             bounds: false,
             streams: 1,
             think_end: None,
+            leaves: None,
             seen,
         }
     }
@@ -146,6 +168,9 @@ impl Tokenizer for Jobs {
         Ok(Some(vec![self.id("<|im_"), self.id("end|>")]))
     }
     fn think_close_ids(&self) -> Res<Vec<i64>> {
+        if let Some(record) = &self.leaves {
+            record.0.lock().unwrap().left = true;
+        }
         Ok(self.close.iter().map(|p| self.id(p)).collect())
     }
     fn flag(&self, name: &str) -> bool {
@@ -184,12 +209,35 @@ impl Backend for Jobs {
     fn constraint_ready(&self) -> bool {
         self.constrained
     }
+    fn has_continue_job(&self) -> bool {
+        self.leaves.is_some()
+    }
+    fn continue_job(&self, first: &JobRef, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        let next = self.submit(ids, request, options)?;
+        first.cancel();
+        Ok(next)
+    }
+    fn continue_job_checked(
+        &self,
+        first: &JobRef,
+        ids: &[i64],
+        request: &Request,
+        options: &Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Res<JobRef> {
+        if gone() {
+            return Err(Fail::Gone("BrokenPipeError"));
+        }
+        self.continue_job(first, ids, request, options)
+    }
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        let cancelled = Arc::new(AtomicBool::new(false));
         self.seen.lock().unwrap().push(Seen {
             ids: ids.to_vec(),
             text: self.decode(ids)?,
             request: request.clone(),
             options: options.clone(),
+            cancelled: cancelled.clone(),
         });
         let turn = self.turns.lock().unwrap().pop_front().expect("one job more than the script has");
         match turn {
@@ -197,7 +245,7 @@ impl Backend for Jobs {
             Turn::Broken(pieces) => {
                 let mut events = self.events(&pieces);
                 events.push_back(Value::Dict(dict! {"event" => "error", "error" => "constraint_replay: broken"}));
-                Ok(Arc::new(Events(Mutex::new(events))))
+                Ok(Arc::new(Tracked(Arc::new(Events(Mutex::new(events))), cancelled)))
             }
             Turn::Reply(mut pieces, mut reason) => {
                 let cap = match options.get("think_cap") {
@@ -215,7 +263,7 @@ impl Backend for Jobs {
                 let mut events = self.events(&pieces);
                 events.push_back(Value::Dict(dict! {"event" => "done", "finish_reason" => reason,
                 "prompt_tokens" => ids.len(), "completion_tokens" => pieces.len()}));
-                let job: JobRef = Arc::new(Events(Mutex::new(events)));
+                let job: JobRef = Arc::new(Tracked(Arc::new(Events(Mutex::new(events))), cancelled));
                 Ok(match cap {
                     Some(cap) => Arc::new(Bounded(job, cap)),
                     None => job,
