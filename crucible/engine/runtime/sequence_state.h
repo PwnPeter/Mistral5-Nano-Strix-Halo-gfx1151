@@ -5,6 +5,7 @@
 #include <map>
 #include <vector>
 
+#include "../gfx1151/hip_checks.h"
 #include "../model/flashnext/model.h"
 #include "../model/flashnext/multimodal.h"
 #include "../exl3/plans.h"
@@ -190,7 +191,7 @@ struct SequenceState {
 #else
       const hipError_t error = hipMemset(pointers[i], 0, bytes[i]);
 #endif
-      if (error != hipSuccess) throw std::runtime_error(std::string("MTP cache initialization failed: ") + hipGetErrorString(error));
+      CheckHipDevice(error, "MTP cache initialization failed", "hipMemset");
     }
     qc.emplace(kLayers, QsaCache{static_cast<__half*>(pointers[0]), static_cast<__half*>(pointers[1]),
                                static_cast<float*>(pointers[2]), static_cast<QsaPoolElem*>(pointers[3]),

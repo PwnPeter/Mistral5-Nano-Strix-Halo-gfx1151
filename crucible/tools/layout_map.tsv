@@ -655,6 +655,7 @@ engine/ffi/muse_glimmer_backend.cc	engine/ffi/muse_glimmer_backend.cc	ffi	Host p
 engine/ffi/muse_glimmer_ffi.hip	engine/ffi/muse_glimmer_ffi.hip	ffi	Real gfx1151 HIP plugin backend for libcrucible_muse_glimmer.so (linear + batched tree DFlash 2).	CMake target crucible_plugin_muse_glimmer.
 engine/gfx1151/limits.h	engine/gfx1151/limits.h	gfx1151	Model-neutral row, stream and launch limits and the EXL3 Hadamard norm.	New file; tests/test_layering.py.
 engine/gfx1151/graph.h	engine/gfx1151/graph.h	gfx1151	HIP graph instantiation with ROCm 10.2 null-stream query barrier submit.	Tests: tests/paged_slabs_raii_host_test.hip.
+engine/gfx1151/hip_checks.h	engine/gfx1151/hip_checks.h	gfx1151	HIP device errors, stream fences and graph cleanup.	tests/raii_cleanup_test.cpp.
 engine/gfx1151/heap_align.h	engine/gfx1151/heap_align.h	gfx1151	2 MiB huge-page alignment guard for session/dynamic GPU allocations on gfx1151 UMA (MIT gufo #2725).	Tests: tests/nemochonk/test_w18_long_ctx.cc.
 engine/model/nemochonk/long_ctx_arbiter.h	engine/model/nemochonk/long_ctx_arbiter.h	model/nemochonk	Long-context DFlash-2/MTP hybrid handoff and Wave 18 decode feature flags.	Tests: tests/nemochonk/test_w18_long_ctx.cc.
 engine/exl3/lin_view.h	engine/exl3/lin_view.h	exl3	Device pointer view of one loaded linear weight (Lin).	New file, from model/flashnext/model.h.

@@ -20,6 +20,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include "../../gfx1151/graph.h"
+#include "../../gfx1151/hip_checks.h"
 #endif
 
 #include <algorithm>
@@ -312,9 +313,7 @@ void LaunchMaskSiblings16(float* scores, int context, int pos, int row_offset, i
 #ifdef __HIPCC__
 
 inline void CheckHip(hipError_t err, const char* what) {
-  if (err != hipSuccess) {
-    throw std::runtime_error(std::string("nemochonk dflash2 HIP error in ") + what + ": " + hipGetErrorString(err));
-  }
+  CheckHipDevice(err, "nemochonk dflash2 HIP error", what);
 }
 
 struct DevBuf {
@@ -356,7 +355,7 @@ struct DevBuf {
   }
   void Reset() noexcept {
     if (ptr) {
-      (void)hipFree(ptr);
+      HIP_OK_CLEANUP(hipFree(ptr));
       ptr = nullptr;
       bytes = 0;
     }
@@ -1322,19 +1321,10 @@ class GpuRuntime {
     const int gidx = (run_tree ? 4 : 0) + (narrow ? 2 : 0) + (skip_row0 ? 1 : 0);
     hipGraphExec_t& exec = graphs_[size_t(gidx)];
     if (!exec) {
-      hipGraph_t graph = nullptr;
-      CheckHip(hipStreamBeginCapture(draft_stream_, hipStreamCaptureModeThreadLocal), "hipStreamBeginCapture");
-      try {
-        emit_sequence(draft_stream_);
-      } catch (...) {
-        hipGraph_t aborted = nullptr;
-        (void)hipStreamEndCapture(draft_stream_, &aborted);
-        if (aborted) (void)hipGraphDestroy(aborted);
-        throw;
-      }
-      CheckHip(hipStreamEndCapture(draft_stream_, &graph), "hipStreamEndCapture");
+      crucible::HipGraphCapture capture(draft_stream_);
+      emit_sequence(draft_stream_);
+      hipGraph_t graph = capture.Finish();
       CheckHip(crucible::InstantiateGraph(&exec, graph), "hipGraphInstantiate");
-      (void)hipGraphDestroy(graph);
     }
 
     // Order draft_stream_ after default stream (Target / CommitContext / MTP-1) via zero-sync device event.
@@ -1423,7 +1413,7 @@ class GpuRuntime {
  private:
   void DestroyGraphExecsOnly() noexcept {
     for (auto& g : graphs_) {
-      if (g) (void)hipGraphExecDestroy(g);
+      if (g) HIP_OK_CLEANUP(hipGraphExecDestroy(g));
       g = nullptr;
     }
   }
@@ -1431,11 +1421,11 @@ class GpuRuntime {
   void DestroyGraphs() noexcept {
     DestroyGraphExecsOnly();
     if (sync_event_) {
-      (void)hipEventDestroy(sync_event_);
+      HIP_OK_CLEANUP(hipEventDestroy(sync_event_));
       sync_event_ = nullptr;
     }
     if (draft_stream_) {
-      (void)hipStreamDestroy(draft_stream_);
+      HIP_OK_CLEANUP(hipStreamDestroy(draft_stream_));
       draft_stream_ = nullptr;
     }
     graph_emb_ = nullptr;
