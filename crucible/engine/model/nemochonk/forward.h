@@ -560,26 +560,36 @@ class Network final : public Model {
   void LoadDFlash(const std::string& dir, bool tree) override {
     Require(!dir.empty(), "NemoChonk: empty --dflash directory");
     Require(w_.DraftOverlaySha256().empty(), "NemoChonk: --dflash cannot be combined with --draft-overlay");
-    auto loaded = LoadNemoDFlashDir(dir);
 #ifdef __HIPCC__
-    // A native decode pass keeps the FP32 input row of a mixer. The other layers get only rounded rows.
-    for (int t = 0; native_ && t < loaded.geom.num_taps; ++t) {
-      const auto layer = size_t(loaded.geom.tap_sublayer_ids[size_t(t)]);
-      Require(layer == kPattern.size() || kPattern[layer] == 'M' || kPattern[layer] == '*',
-              "NemoChonk: the drafter reads a layer that native decode does not keep");
+    {
+      // Keep dense drafter weights in native BF16 on the GPU path to cut load RAM spike (~6.5 -> ~1.8 GiB)
+      // and avoid evicting OS page cache holding streamed vision weights.
+      auto loaded = LoadNemoDFlashDir(dir, /*allow_synthetic_target=*/false, /*global_window_override=*/0,
+                                      /*keep_bf16=*/true);
+      // A native decode pass keeps the FP32 input row of a mixer. The other layers get only rounded rows.
+      for (int t = 0; native_ && t < loaded.geom.num_taps; ++t) {
+        const auto layer = size_t(loaded.geom.tap_sublayer_ids[size_t(t)]);
+        Require(layer == kPattern.size() || kPattern[layer] == 'M' || kPattern[layer] == '*',
+                "NemoChonk: the drafter reads a layer that native decode does not keep");
+      }
+      dflash_geom_ = loaded.geom;
+      dflash_tree_ = tree;
+      dflash_active_ = true;
+      dflash_gpu_ = std::make_unique<dflash2_gpu::GpuRuntime>();
+      dflash_gpu_->Init(loaded, PassRows(), exact_, tree);
     }
+#ifdef __GLIBC__
+    if (wave14::trim_heap && native_) (void)malloc_trim(0);
 #endif
-    dflash_geom_ = loaded.geom;
-    dflash_tree_ = tree;
-    dflash_active_ = true;
-#ifdef __HIPCC__
-    dflash_gpu_ = std::make_unique<dflash2_gpu::GpuRuntime>();
-    dflash_gpu_->Init(loaded, PassRows(), exact_, tree);
     BuildDFlashQ2Screen();
     for (int i = 0; i < kMaxSlots; ++i) {
       if (slots_[i]) dflash_gpu_->EnsureSlot(i);
     }
 #else
+    auto loaded = LoadNemoDFlashDir(dir);
+    dflash_geom_ = loaded.geom;
+    dflash_tree_ = tree;
+    dflash_active_ = true;
     dflash_host_ = std::move(loaded);
     for (int i = 0; i < kMaxSlots; ++i) {
       if (slots_[i]) slots_[i]->dflash_cpu = std::make_unique<NemoDFlashCpuState>(dflash_geom_);

@@ -59,7 +59,7 @@ RUN cmake -S /src -B /build -G Ninja -DGPU_ARCH=gfx1151 -DROCM_PATH=/opt/rocm/co
 FROM engine-build AS gpu-tests
 ARG SOURCE_ID=""
 LABEL org.opencontainers.image.title="mistral5-nano-gfx1151-tests" \
-      org.opencontainers.image.version="1.6.0" \
+      org.opencontainers.image.version="1.7.0" \
       org.opencontainers.image.revision="${SOURCE_ID}"
 ARG BUILD_JOBS=4
 RUN ninja -C /build -j "${BUILD_JOBS}" nemochonk_gpu_tests nemochonk_dflash2_gpu nemochonk_native_model_gpu nemochonk_kld_long_gpu nemochonk_rollback_gpu
@@ -81,8 +81,8 @@ RUN CRUCIBLE_GIT_SHA="${SOURCE_ID}" CRUCIBLE_STATIC_CODECS=1 NEMOCHONK_PREFILL_1
 FROM ${BASE_IMAGE}
 ARG SOURCE_ID=""
 LABEL org.opencontainers.image.title="mistral5-nano-gfx1151" \
-      org.opencontainers.image.version="1.6.0" \
-      org.opencontainers.image.description="100%-native Mistral 5 Nano 95B A7B engine for AMD Strix Halo (gfx1151) with zero-latency MTP/DFlash-2 hybrid, CPU CopySuffix & live PromptViews, spare-row DFlash-2, 0-LDS-wait DPP/permlanex16 reductions, XGrammar DFA cache, and Pixtral vision" \
+      org.opencontainers.image.version="1.7.0" \
+      org.opencontainers.image.description="100%-native Mistral 5 Nano 95B A7B engine for AMD Strix Halo (gfx1151) with zero-latency MTP/DFlash-2 hybrid, direct BF16 DFlash-2 loader (24 s boot), 128-probe CopySuffix & live PromptViews, spare-row DFlash-2, 0-LDS-wait DPP/permlanex16 reductions, XGrammar DFA cache, and Pixtral vision" \
       org.opencontainers.image.revision="${SOURCE_ID}"
 COPY --from=engine-build /build/lib/libcrucible_nemochonk.so /opt/crucible/lib/crucible/libcrucible_nemochonk.so
 COPY --from=server-build /src/rust/target/release/crucible /opt/crucible/bin/crucible

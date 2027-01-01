@@ -1267,6 +1267,7 @@ class KvPagePool {
       const TreeNode& existing = nodes_[it->second];
       if (!existing.alive || existing.parent != parent ||
           !std::equal(existing.tokens.begin(), existing.tokens.end(), block.begin())) return false;
+      RestartUse(it->second);
       parent = it->second;
       if (out_page_id) *out_page_id = existing.page_id;
       if (already_present) *already_present = true;
@@ -1274,6 +1275,7 @@ class KvPagePool {
     }
 
     RestartColdAge(parent);
+    RestartUse(parent);  // Before the pin, which would give the parent alone a new use.
     // Only cold leaves can be evicted. Pinning the parent protects the entire ancestor chain.
     const bool pin_parent = parent != kInvalidTreeNode && AllocatableFreePages() == 0;
     if (pin_parent) PinTreeNodeActive(parent, /*promote=*/false);
@@ -1299,6 +1301,7 @@ class KvPagePool {
   bool ReleaseSequence(uint64_t seq_id, bool keep_in_cache = true) {
     const auto it = sequences_.find(seq_id);
     if (it == sequences_.end()) return false;
+    ++use_clock_;
     // Release from tip toward root so children detach cleanly before parents if keep_in_cache is false.
     const auto page_ids = std::move(it->second.page_ids);
     sequences_.erase(it);
@@ -1375,15 +1378,16 @@ class KvPagePool {
         return out;
       }
     }
+    LeafGap gap;
     uint32_t node_id = kInvalidTreeNode;
     if (!probation_leaves_.empty()) {
       node_id = probation_leaves_.front();
-      probation_leaves_.pop_front();
+      gap = RemoveFromEvictionList(node_id);
       out.from_probation = true;
       ++stats_.probation_evictions;
     } else if (!protected_leaves_.empty()) {
       node_id = protected_leaves_.front();
-      protected_leaves_.pop_front();
+      gap = RemoveFromEvictionList(node_id);
       out.from_probation = false;
       ++stats_.protected_evictions;
     } else {
@@ -1391,10 +1395,9 @@ class KvPagePool {
     }
 
     TreeNode& node = nodes_[node_id];
-    node.in_eviction_list = EvictionTier::None;
     const int32_t page_id = node.page_id;
     const PageKey key = node.key;
-    out.evicted_gdp_checkpoint = DetachColdLeafNode(node_id);
+    out.evicted_gdp_checkpoint = DetachColdLeafNode(node_id, gap);
 
     PageDesc& page = pages_[static_cast<size_t>(page_id)];
     page.tree_node = kInvalidTreeNode;
@@ -1581,43 +1584,32 @@ class KvPagePool {
     std::vector<uint32_t> segment_expired(segments_.size(), 0);
     for (uint32_t pid = 0; pid < counts_.total_pages; ++pid) {
       const PageDesc& p = pages_[pid];
-      if (p.state != PageState::ColdCached && (p.expired || p.cold_since_s >= 0.0)) {
+      if (p.state != PageState::ColdCached && (p.expired || p.cold_since_s >= 0.0))
         throw std::logic_error("page outside ColdCached has a cold age");
-      }
-      if (p.expired) {
-        ++seen_expired;
-        ++segment_expired[pid / pages_per_segment_];
-      }
-      if (p.active_ref != computed_refs[pid]) {
+      if (p.expired) { ++seen_expired; ++segment_expired[pid / pages_per_segment_]; }
+      if (p.active_ref != computed_refs[pid])
         throw std::logic_error("active_ref does not equal exact active sequence count");
-      }
       switch (p.state) {
         case PageState::Free:
           ++seen_free;
-          if (p.active_ref != 0 || p.tree_node != kInvalidTreeNode) {
+          if (p.active_ref != 0 || p.tree_node != kInvalidTreeNode)
             throw std::logic_error("Free page still has active_ref or tree_node");
-          }
           break;
         case PageState::Active:
           ++seen_active;
-          if (p.active_ref == 0) {
-            throw std::logic_error("Active page has active_ref == 0");
-          }
+          if (p.active_ref == 0) throw std::logic_error("Active page has active_ref == 0");
           break;
         case PageState::ColdCached:
           ++seen_cold;
-          if (p.active_ref != 0 || p.tree_node == kInvalidTreeNode) {
+          if (p.active_ref != 0 || p.tree_node == kInvalidTreeNode)
             throw std::logic_error("ColdCached page has active_ref != 0 or missing tree_node");
-          }
           break;
         case PageState::Spilling:
           ++seen_spilling;
-          if (p.active_ref != 0 || p.tree_node != kInvalidTreeNode) {
+          if (p.active_ref != 0 || p.tree_node != kInvalidTreeNode)
             throw std::logic_error("Spilling page has active_ref != 0 or tree_node");
-          }
-          if (!spilling_.contains(static_cast<int32_t>(pid))) {
+          if (!spilling_.contains(static_cast<int32_t>(pid)))
             throw std::logic_error("Spilling page missing from spilling map");
-          }
           break;
       }
     }
@@ -1683,53 +1675,47 @@ class KvPagePool {
       if (!n.alive) continue;
       ++alive_nodes;
       const PageDesc& p = pages_[static_cast<size_t>(n.page_id)];
-      if (p.tree_node != nid) {
-        throw std::logic_error("tree node and page descriptor back-pointer mismatch");
-      }
-      if (p.state != PageState::Active && p.state != PageState::ColdCached) {
+      if (p.tree_node != nid) throw std::logic_error("tree node and page descriptor back-pointer mismatch");
+      if (p.state != PageState::Active && p.state != PageState::ColdCached)
         throw std::logic_error("alive tree node points to Free or Spilling page");
-      }
       if (n.parent != kInvalidTreeNode) {
-        // Eviction of an expired page takes its descendants, so they must be expired too.
         const PageDesc& up = pages_[static_cast<size_t>(nodes_[n.parent].page_id)];
-        if ((up.expired && !p.expired) || (up.cold_since_s >= 0.0 && (p.cold_since_s < 0.0 || p.cold_since_s > up.cold_since_s))) {
+        if ((up.expired && !p.expired) || (up.cold_since_s >= 0.0 && (p.cold_since_s < 0.0 || p.cold_since_s > up.cold_since_s)))
           throw std::logic_error("prefix page is older than its descendant");
-        }
+        if (p.state == PageState::ColdCached && up.state == PageState::ColdCached &&
+            nodes_[n.parent].last_use < n.last_use)
+          throw std::logic_error("prefix page last_use is older than its descendant");
       }
       if (n.gdp_checkpoint.has_value()) {
         ++gdp_count;
         gdp_bytes = KvSaturatingAdd(gdp_bytes, n.gdp_checkpoint->bytes);
       }
-      const bool should_be_leaf = (p.state == PageState::ColdCached && n.children.empty());
-      if (should_be_leaf) {
+      if (p.state == PageState::ColdCached && n.children.empty()) {
         if (n.proven) {
-          if (n.in_eviction_list != EvictionTier::Protected) {
-            throw std::logic_error("proven cold leaf missing from protected eviction list");
-          }
+          if (n.in_eviction_list != EvictionTier::Protected) throw std::logic_error("proven cold leaf missing from protected eviction list");
           ++expected_protected;
         } else {
-          if (n.in_eviction_list != EvictionTier::Probation) {
-            throw std::logic_error("unproven cold leaf missing from probation eviction list");
-          }
+          if (n.in_eviction_list != EvictionTier::Probation) throw std::logic_error("unproven cold leaf missing from probation eviction list");
           ++expected_probation;
         }
       } else if (n.in_eviction_list != EvictionTier::None) {
         throw std::logic_error("non-cold-leaf node present in eviction list");
       }
     }
-
-    if (alive_nodes != hash_index_.size()) {
-      throw std::logic_error("alive prefix-tree node count disagrees with hash_index");
-    }
-    if (probation_leaves_.size() != expected_probation || protected_leaves_.size() != expected_protected) {
+    if (alive_nodes != hash_index_.size()) throw std::logic_error("alive prefix-tree node count disagrees with hash_index");
+    if (probation_leaves_.size() != expected_probation || protected_leaves_.size() != expected_protected)
       throw std::logic_error("eviction list size disagrees with cold leaf scan");
+    for (const auto* leaves : {&probation_leaves_, &protected_leaves_}) {
+      uint64_t last = 0;
+      for (uint32_t id : *leaves) {
+        if (nodes_[id].last_use < last) throw std::logic_error("eviction list is not in the order of last use");
+        last = nodes_[id].last_use;
+      }
     }
-    if (counts_.cold_cached_pages > 0 && probation_leaves_.empty() && protected_leaves_.empty()) {
+    if (counts_.cold_cached_pages > 0 && probation_leaves_.empty() && protected_leaves_.empty())
       throw std::logic_error("ColdCached pages exist with zero evictable cold leaves");
-    }
-    if (gdp_count != gdp_checkpoint_count_ || gdp_bytes != gdp_checkpoint_bytes_) {
+    if (gdp_count != gdp_checkpoint_count_ || gdp_bytes != gdp_checkpoint_bytes_)
       throw std::logic_error("GDP checkpoint accounting mismatch");
-    }
   }
 
   static constexpr size_t PagesForTokens(size_t token_count) noexcept {
@@ -1759,6 +1745,7 @@ class KvPagePool {
     std::array<int32_t, kKvPageTokens> tokens{};
     std::vector<uint32_t> children;
     std::optional<GdpCheckpointMeta> gdp_checkpoint;
+    uint64_t last_use = 0;    // use_clock_ when its page became cold. No ancestor has a lower value.
     EvictionTier in_eviction_list = EvictionTier::None;
     std::list<uint32_t>::iterator list_it{};
   };
@@ -1783,30 +1770,40 @@ class KvPagePool {
     uint32_t partial_tokens = 0;
   };
 
-  void RemoveFromEvictionList(uint32_t node_id) noexcept {
+  struct LeafGap {
+    EvictionTier tier = EvictionTier::None;
+    std::list<uint32_t>::iterator at{};
+  };
+  LeafGap RemoveFromEvictionList(uint32_t node_id) noexcept {
     TreeNode& node = nodes_[node_id];
-    if (node.in_eviction_list == EvictionTier::Probation) {
-      probation_leaves_.erase(node.list_it);
-    } else if (node.in_eviction_list == EvictionTier::Protected) {
-      protected_leaves_.erase(node.list_it);
-    }
+    LeafGap gap{node.in_eviction_list, {}};
+    if (node.in_eviction_list == EvictionTier::Probation) gap.at = probation_leaves_.erase(node.list_it);
+    else if (node.in_eviction_list == EvictionTier::Protected) gap.at = protected_leaves_.erase(node.list_it);
     node.in_eviction_list = EvictionTier::None;
+    return gap;
   }
-
-  void AddToEvictionListIfColdLeaf(uint32_t node_id) {
+  void RestartUse(uint32_t node_id) {
+    if (node_id == kInvalidTreeNode || nodes_[node_id].last_use == use_clock_) return;
+    RemoveFromEvictionList(node_id);
+    for (uint32_t up = node_id; up != kInvalidTreeNode && nodes_[up].last_use < use_clock_; up = nodes_[up].parent)
+      nodes_[up].last_use = use_clock_;
+    AddToEvictionListIfColdLeaf(node_id);
+  }
+  void AddToEvictionListIfColdLeaf(uint32_t node_id) { AddToEvictionListIfColdLeaf(node_id, LeafGap{}); }
+  void AddToEvictionListIfColdLeaf(uint32_t node_id, LeafGap near) {
     TreeNode& node = nodes_[node_id];
     if (!node.alive || node.in_eviction_list != EvictionTier::None) return;
-    const PageDesc& page = pages_[static_cast<size_t>(node.page_id)];
-    if (page.state != PageState::ColdCached || !node.children.empty()) return;
-    if (node.proven) {
-      protected_leaves_.push_back(node_id);
-      node.list_it = std::prev(protected_leaves_.end());
-      node.in_eviction_list = EvictionTier::Protected;
-    } else {
-      probation_leaves_.push_back(node_id);
-      node.list_it = std::prev(probation_leaves_.end());
-      node.in_eviction_list = EvictionTier::Probation;
+    if (pages_[static_cast<size_t>(node.page_id)].state != PageState::ColdCached || !node.children.empty()) return;
+    const EvictionTier tier = node.proven ? EvictionTier::Protected : EvictionTier::Probation;
+    auto& leaves = node.proven ? protected_leaves_ : probation_leaves_;
+    auto at = leaves.end();
+    if (!leaves.empty() && nodes_[leaves.back()].last_use > node.last_use) {
+      at = near.tier == tier ? near.at : leaves.begin();
+      while (at != leaves.begin() && nodes_[*std::prev(at)].last_use >= node.last_use) --at;
+      while (at != leaves.end() && nodes_[*at].last_use < node.last_use) ++at;
     }
+    node.list_it = leaves.insert(at, node_id);
+    node.in_eviction_list = tier;
   }
 
   void QueueWriteThrough(uint32_t node_id) {
@@ -1823,10 +1820,8 @@ class KvPagePool {
     ++stats_.probation_promotions;
     QueueWriteThrough(node_id);
     if (node.in_eviction_list == EvictionTier::Probation) {
-      probation_leaves_.erase(node.list_it);
-      protected_leaves_.push_back(node_id);
-      node.list_it = std::prev(protected_leaves_.end());
-      node.in_eviction_list = EvictionTier::Protected;
+      RemoveFromEvictionList(node_id);
+      AddToEvictionListIfColdLeaf(node_id);
     }
   }
 
@@ -1894,9 +1889,9 @@ class KvPagePool {
     if (page.state != PageState::ColdCached) return;
 
     const bool is_protected = node.proven;
-    RemoveFromEvictionList(node_id);
+    const LeafGap gap = RemoveFromEvictionList(node_id);
     const PageKey key = node.key;
-    const auto evicted_ckpt = DetachColdLeafNode(node_id);
+    const auto evicted_ckpt = DetachColdLeafNode(node_id, gap);
     page.tree_node = kInvalidTreeNode;
     page.partial_len = 0;
     ++stats_.cold_evictions;
@@ -2068,7 +2063,8 @@ class KvPagePool {
     return dedup_count;
   }
 
-  std::optional<GdpCheckpointMeta> DetachColdLeafNode(uint32_t node_id) {
+  // `gap`: the place that the node had in its eviction list. Its parent is as old or newer, so it goes near there.
+  std::optional<GdpCheckpointMeta> DetachColdLeafNode(uint32_t node_id, LeafGap gap) {
     TreeNode& node = nodes_[node_id];
     const uint32_t parent_id = node.parent;
     std::optional<GdpCheckpointMeta> evicted_gdp = node.gdp_checkpoint;
@@ -2094,7 +2090,7 @@ class KvPagePool {
         *it = parent.children.back();
         parent.children.pop_back();
       }
-      AddToEvictionListIfColdLeaf(parent_id);
+      AddToEvictionListIfColdLeaf(parent_id, gap);
     }
     return evicted_gdp;
   }
@@ -2161,11 +2157,11 @@ class KvPagePool {
         ++counts_.cold_cached_pages;
         --seg.pages_active;
         ++seg.pages_cold;
+        nodes_[page.tree_node].last_use = use_clock_;
         AddToEvictionListIfColdLeaf(page.tree_node);
       } else {
         const uint32_t node_id = page.tree_node;
-        RemoveFromEvictionList(node_id);
-        DetachColdLeafNode(node_id);
+        DetachColdLeafNode(node_id, RemoveFromEvictionList(node_id));
         page.state = PageState::Free;
         page.tree_node = kInvalidTreeNode;
         page.partial_len = 0;
@@ -2241,6 +2237,7 @@ class KvPagePool {
   std::vector<GdpCheckpointMeta> evicted_gdp_checkpoints_;
 
   uint64_t mapping_nonce_ = 0;
+  uint64_t use_clock_ = 0;  // the number of released sequences
   std::unordered_map<uint64_t, ActiveSequence> sequences_;
 };
 

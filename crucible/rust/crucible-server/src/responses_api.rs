@@ -903,6 +903,32 @@ impl ResponsesSink {
         item
     }
 
+    /// Chat collects each channel in one string. Restore the same item boundaries as the stream before
+    /// assigning the final status, so a token limit marks the channel that was actually cut.
+    fn leading_items(message: &Value, out: &OutView) -> (Vec<Value>, usize) {
+        let mut items = Vec::new();
+        // The original thoughts, so that the items have the text of the stream and the sites fit.
+        let original = out.reasoning.as_deref().filter(|thought| !thought.is_empty());
+        let Some(thought) = original.or_else(|| text_of(message, "reasoning_content")) else { return (items, 0) };
+        let text = text_of(message, "content").unwrap_or("");
+        let (mut content_at, mut thought_at) = (0, 0);
+        for &(next_text, next_thought) in &out.reasoning_sites {
+            let next_text = next_text.min(text.len());
+            let next_thought = next_thought.min(thought.len());
+            if thought_at < next_thought {
+                items.push(Value::Dict(reasoning_item(Some(&thought[thought_at..next_thought]), "completed", None)));
+            }
+            if content_at < next_text {
+                items.push(Value::Dict(message_item(Some(&text[content_at..next_text]), "completed", None)));
+            }
+            (content_at, thought_at) = (next_text, next_thought);
+        }
+        if thought_at < thought.len() {
+            items.push(Value::Dict(reasoning_item(Some(&thought[thought_at..]), "completed", None)));
+        }
+        (items, content_at)
+    }
+
     /// ResponsesSink.response
     fn response(&self, status: &str, output: Vec<Value>, counts: Option<&Value>, max_tokens_truncated: bool) -> Value {
         let (request, body) = (&self.request, &self.body);
@@ -1094,6 +1120,10 @@ fn text_of<'a>(d: &'a Value, key: &str) -> Option<&'a str> {
     d.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
+fn is_malformed_call(arguments: &str) -> bool {
+    crucible_chat::pyjson::loads(arguments).is_err()
+}
+
 impl Sink for ResponsesSink {
     /// ResponsesSink.chunk
     fn chunk(&mut self, wire: &mut Wire, body: &Dict, _out: &OutView) -> Res<()> {
@@ -1148,7 +1178,15 @@ impl Sink for ResponsesSink {
         self.start(wire)?;
         let max_tokens_truncated = out.max_tokens_truncated.unwrap_or(self.reason.as_str() == Some("length"));
         let incomplete = max_tokens_truncated || out.streamed_tool_fallback || self.reason.as_str() == Some("length");
-        self.close_item(wire, incomplete)?;
+        let whole_calls = self.reason.as_str() == Some("tool_calls");
+        // The limit can come right after a whole call. A client must still see that it can run the call.
+        let item_incomplete = self.open.is_some_and(|i| {
+            let state = &self.states[i];
+            let malformed = state.kind == Kind::FunctionCall && is_malformed_call(&state.text);
+            let cut = incomplete && !(state.kind == Kind::FunctionCall && whole_calls);
+            malformed || cut
+        });
+        self.close_item(wire, item_incomplete)?;
         let (status, event) =
             if incomplete { ("incomplete", "response.incomplete") } else { ("completed", "response.completed") };
         let response = self.response(status, self.items.clone(), Some(&self.counts), max_tokens_truncated);
@@ -1159,11 +1197,8 @@ impl Sink for ResponsesSink {
     fn reply(&mut self, body: &Value, out: &OutView) -> Value {
         let choice = or_null(body.get("choices").and_then(Value::as_list).and_then(|c| c.first()));
         let message = or_null(choice.get("message"));
-        let mut output = vec![];
-        if let Some(text) = text_of(&message, "reasoning_content") {
-            output.push(Value::Dict(reasoning_item(Some(text), "completed", None)));
-        }
-        for part in out.parts(&message) {
+        let (mut output, from) = Self::leading_items(&message, out);
+        for part in out.parts_from(&message, from) {
             output.push(Value::Dict(match part {
                 Part::Text(text) => message_item(Some(text), "completed", None),
                 Part::Call(call) => {
@@ -1179,10 +1214,21 @@ impl Sink for ResponsesSink {
         }
         let reason = or_null(choice.get("finish_reason"));
         let max_tokens_truncated = out.max_tokens_truncated.unwrap_or(reason.as_str() == Some("length"));
-        let status = if max_tokens_truncated || reason.as_str() == Some("length") { "incomplete" } else { "completed" };
-        if status == "incomplete" {
-            if let Some(Value::Dict(last)) = output.last_mut() {
-                last.insert("status".into(), Value::str(status));
+        let incomplete = max_tokens_truncated || out.streamed_tool_fallback || reason.as_str() == Some("length");
+        let whole_calls = reason.as_str() == Some("tool_calls");
+        let status = if incomplete { "incomplete" } else { "completed" };
+        let last_index = output.len().saturating_sub(1);
+        for (i, item) in output.iter_mut().enumerate() {
+            if let Value::Dict(dict) = item {
+                let kind = match dict.get("type").and_then(Value::as_str) {
+                    Some("reasoning") => Kind::Reasoning,
+                    Some("function_call") => Kind::FunctionCall,
+                    _ => Kind::Message,
+                };
+                let malformed = kind == Kind::FunctionCall
+                    && dict.get("arguments").and_then(Value::as_str).is_some_and(is_malformed_call);
+                let cut = i == last_index && incomplete && !(kind == Kind::FunctionCall && whole_calls);
+                dict.insert("status".into(), Value::str(if malformed || cut { "incomplete" } else { "completed" }));
             }
         }
         self.response(status, output, Some(&or_null(body.get("usage"))), max_tokens_truncated)
@@ -2314,5 +2360,54 @@ mod tests {
         assert_eq!(err.status, 400);
         assert_eq!(err.param.as_deref(), Some("tool_choice.namespace"));
         assert!(!err.message.contains("canary"));
+    }
+
+    #[test]
+    fn responses_reply_aligns_interleaved_thoughts_whitespace_and_whole_calls() {
+        let req = Request::new("chat", "m", 16, 0);
+        let api_body = body("{}");
+        let seq = Arc::new(AtomicI64::new(0));
+        let mut sink = ResponsesSink::new(&req, &api_body, seq);
+
+        // 1. Thought after prose preserves exact item order and marks the cut thought incomplete.
+        let chat = json(
+            r#"{"choices":[{"message":{"role":"assistant","content":"prose1prose2","reasoning_content":"t1t2"},"finish_reason":"length"}],"usage":{}}"#,
+        );
+        let out = OutView {
+            prompt_count: 4,
+            reasoning_sites: vec![(6, 2)],
+            reasoning: Some("t1t2".into()),
+            max_tokens_truncated: Some(true),
+            ..Default::default()
+        };
+        let reply = sink.reply(&chat, &out);
+        let items = reply.get("output").and_then(Value::as_list).unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].get("type").and_then(Value::as_str), Some("reasoning"));
+        assert_eq!(items[1].get("type").and_then(Value::as_str), Some("message"));
+        assert_eq!(items[2].get("type").and_then(Value::as_str), Some("reasoning"));
+        assert_eq!(items[3].get("type").and_then(Value::as_str), Some("message"));
+        assert_eq!(items[3].get("status").and_then(Value::as_str), Some("incomplete"));
+
+        // 2. Outer whitespace in `out.reasoning` is preserved verbatim even if Chat stripped `reasoning_content`.
+        let ws_chat = json(
+            r#"{"choices":[{"message":{"role":"assistant","content":"ok","reasoning_content":"Plan"},"finish_reason":"stop"}],"usage":{}}"#,
+        );
+        let ws_out = OutView { prompt_count: 4, reasoning: Some(" Plan\n\n".into()), ..Default::default() };
+        let ws_reply = sink.reply(&ws_chat, &ws_out);
+        let ws_items = ws_reply.get("output").and_then(Value::as_list).unwrap();
+        let ws_text = ws_items[0].get("content").and_then(Value::as_list).unwrap()[0].get("text").and_then(Value::as_str);
+        assert_eq!(ws_text, Some(" Plan\n\n"));
+
+        // 3. A whole accepted function call right at max_output_tokens stays "completed" even while response is "incomplete".
+        let call_chat = json(
+            r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.py\"}"}}]},"finish_reason":"tool_calls"}],"usage":{}}"#,
+        );
+        let call_out = OutView { prompt_count: 4, max_tokens_truncated: Some(true), ..Default::default() };
+        let call_reply = sink.reply(&call_chat, &call_out);
+        assert_eq!(call_reply.get("status").and_then(Value::as_str), Some("incomplete"));
+        let call_items = call_reply.get("output").and_then(Value::as_list).unwrap();
+        assert_eq!(call_items.len(), 1);
+        assert_eq!(call_items[0].get("status").and_then(Value::as_str), Some("completed"));
     }
 }

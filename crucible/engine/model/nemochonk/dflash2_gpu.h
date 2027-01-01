@@ -609,59 +609,76 @@ class GpuRuntime {
     const LinearStorage dense_mode = ResolveDFlashBitsMode(exact);
 
     pack_bad_.Alloc(sizeof(int));
+    pack_bad_.Zero();
+    bool packed_g64 = false, packed_bf16_tiled = false;
+    const size_t max_stage_elems = std::max<size_t>({
+        size_t(geom_.hidden) * size_t(geom_.FeatureWidth()),
+        size_t(geom_.hidden) * size_t(geom_.QDim() + 2 * geom_.KvDim()),
+        size_t(geom_.hidden) * size_t(2 * geom_.intermediate),
+        size_t(geom_.hidden) * size_t(geom_.ConvProjOut()),
+    });
     DevBuf stage_bf16;
+    if (!exact && dense_mode != LinearStorage::kBf16 && max_stage_elems > 0)
+      stage_bf16.Alloc(max_stage_elems * sizeof(uint16_t));
+    std::vector<uint16_t> host_bf16_scratch, gate_up_interleaved_buf;
 
     auto upload_bf16_vec = [](DevBuf& dst, const std::vector<float>& src) {
       std::vector<uint16_t> b(src.size());
       for (size_t i = 0; i < src.size(); ++i) b[i] = NemoDFlashF32ToBf16(src[i]);
       dst.Upload(b.data(), b.size() * sizeof(uint16_t));
     };
-
-    auto upload_dense_raw = [&](OwnedGpuLinear& dst, int in_dim, int out_dim, const std::vector<float>& dense,
-                                bool quantize_body) {
-      dst.ref = {};
-      dst.ref.in_dim = in_dim;
-      dst.ref.out_dim = out_dim;
-      const size_t elems = size_t(out_dim) * size_t(in_dim);
-      std::vector<uint16_t> b(elems);
-      for (size_t i = 0; i < elems; ++i) b[i] = NemoDFlashF32ToBf16(dense[i]);
-      const bool can_tile = quantize_body && !exact && (in_dim % 64) == 0 && (out_dim % 16) == 0;
-      if (!can_tile || dense_mode == LinearStorage::kBf16) {
-        dst.ref.storage = LinearStorage::kBf16;
-        dst.data.Upload(b.data(), elems * sizeof(uint16_t));
-        dst.ref.data = dst.data.ptr;
-        return;
-      }
-      stage_bf16.Upload(b.data(), elems * sizeof(uint16_t));
+    auto finish_staged = [&](OwnedGpuLinear& dst, int in_dim, int out_dim, size_t elems) {
       if (dense_mode == LinearStorage::kBf16Tiled) {
         dst.data.Alloc(elems * sizeof(uint16_t));
         LaunchPackBf16Tiled(stage_bf16.As<uint16_t>(), dst.data.As<uint16_t>(), out_dim, in_dim, nullptr);
         dst.ref.storage = LinearStorage::kBf16Tiled;
         dst.ref.data = dst.data.ptr;
+        packed_bf16_tiled = true;
         return;
       }
       const bool four = (dense_mode == LinearStorage::kQ4G64);
       const size_t stored = four ? size_t((out_dim + 63) & ~63) * size_t(in_dim) : elems;
       dst.data.Alloc(four ? stored / 2 : stored);
       dst.scales.Alloc((stored / 64) * sizeof(uint16_t));
-      pack_bad_.Zero();
       LaunchPackG64Tiled(stage_bf16.As<uint16_t>(), dst.data.As<uint8_t>(), dst.scales.As<uint16_t>(), out_dim,
                          in_dim, four, pack_bad_.As<int>(), nullptr);
-      int bad = 0;
-      CheckHip(hipMemcpy(&bad, pack_bad_.ptr, sizeof(int), hipMemcpyDeviceToHost), "pack_bad check");
-      if (bad != 0) throw std::runtime_error("nemochonk dflash2: non-finite weight during tiled G64 pack");
+      packed_g64 = true;
       dst.ref.storage = dense_mode;
       dst.ref.data = dst.data.ptr;
       dst.ref.scales = dst.scales.As<uint16_t>();
     };
-
-    auto upload_linear = [&](OwnedGpuLinear& dst, const NemoDFlashHostLinear& src, bool quantize_body) {
+    auto upload_dense_bf16 = [&](OwnedGpuLinear& dst, int in_dim, int out_dim, const uint16_t* bf16, bool quant_body) {
+      dst.ref = {.in_dim = in_dim, .out_dim = out_dim};
+      const size_t elems = size_t(out_dim) * size_t(in_dim);
+      if (!quant_body || exact || (in_dim % 64) != 0 || (out_dim % 16) != 0 || dense_mode == LinearStorage::kBf16) {
+        dst.ref.storage = LinearStorage::kBf16;
+        dst.data.Upload(bf16, elems * sizeof(uint16_t));
+        dst.ref.data = dst.data.ptr;
+        return;
+      }
+      stage_bf16.Upload(bf16, elems * sizeof(uint16_t));
+      finish_staged(dst, in_dim, out_dim, elems);
+    };
+    auto upload_slices = [&](OwnedGpuLinear& dst, int in_dim, int out_dim,
+                             std::initializer_list<const NemoDFlashHostLinear*> slices) {
+      dst.ref = {.in_dim = in_dim, .out_dim = out_dim};
+      const size_t elems = size_t(out_dim) * size_t(in_dim);
+      const bool tile = !exact && (in_dim % 64) == 0 && (out_dim % 16) == 0 && dense_mode != LinearStorage::kBf16;
+      DevBuf* tgt = tile ? &stage_bf16 : &dst.data;
+      if (tgt->bytes < elems * sizeof(uint16_t)) tgt->Alloc(elems * sizeof(uint16_t));
+      size_t off = 0;
+      for (const NemoDFlashHostLinear* s : slices) {
+        const size_t n = size_t(s->out_dim) * size_t(s->in_dim);
+        if (n > 0) CheckHip(hipMemcpy(tgt->As<uint16_t>() + off, NemoDFlashLinearBf16Ptr(*s, host_bf16_scratch),
+                                      n * sizeof(uint16_t), hipMemcpyHostToDevice), "hipMemcpy H2D slice");
+        off += n;
+      }
+      if (tile) finish_staged(dst, in_dim, out_dim, elems);
+      else { dst.ref.storage = LinearStorage::kBf16; dst.ref.data = dst.data.ptr; }
+    };
+    auto upload_linear = [&](OwnedGpuLinear& dst, const NemoDFlashHostLinear& src, bool quant_body) {
       if (src.IsExl3()) {
-        dst.ref = {};
-        dst.ref.in_dim = src.in_dim;
-        dst.ref.out_dim = src.out_dim;
-        dst.ref.storage = LinearStorage::kExl3;
-        dst.ref.exl3_k = src.k;
+        dst.ref = {.storage = LinearStorage::kExl3, .in_dim = src.in_dim, .out_dim = src.out_dim, .exl3_k = src.k};
         dst.data.Upload(src.tiles.data(), src.tiles.size() * sizeof(uint32_t));
         dst.scales.Upload(src.suh.data(), src.suh.size() * sizeof(uint16_t));
         dst.svh.Upload(src.svh.data(), src.svh.size() * sizeof(uint16_t));
@@ -670,7 +687,7 @@ class GpuRuntime {
         dst.ref.svh = dst.svh.As<uint16_t>();
         return;
       }
-      upload_dense_raw(dst, src.in_dim, src.out_dim, src.dense, quantize_body);
+      upload_dense_bf16(dst, src.in_dim, src.out_dim, NemoDFlashLinearBf16Ptr(src, host_bf16_scratch), quant_body);
     };
 
     auto make_sub_row_view = [](const GpuLinearRef& parent, int row_offset, int out_rows) -> GpuLinearRef {
@@ -680,18 +697,13 @@ class GpuRuntime {
       if (parent.storage == LinearStorage::kBf16) {
         v.data = reinterpret_cast<const uint16_t*>(parent.data) + size_t(row_offset) * in_d;
       } else if (parent.storage == LinearStorage::kBf16Tiled) {
-        const size_t tile_off = size_t(row_offset / 16) * (in_d / 16) * 256u;
-        v.data = reinterpret_cast<const uint16_t*>(parent.data) + tile_off;
+        v.data = reinterpret_cast<const uint16_t*>(parent.data) + size_t(row_offset / 16) * (in_d / 16) * 256u;
       } else if (parent.storage == LinearStorage::kQ4G64) {
-        const size_t code_off = size_t(row_offset / 64) * (in_d / 64) * 2048u;
-        const size_t scale_off = size_t(row_offset / 64) * (in_d / 64) * 64u;
-        v.data = reinterpret_cast<const uint8_t*>(parent.data) + code_off;
-        v.scales = parent.scales + scale_off;
+        v.data = reinterpret_cast<const uint8_t*>(parent.data) + size_t(row_offset / 64) * (in_d / 64) * 2048u;
+        v.scales = parent.scales + size_t(row_offset / 64) * (in_d / 64) * 64u;
       } else if (parent.storage == LinearStorage::kQ8G64) {
-        const size_t code_off = size_t(row_offset / 16) * (in_d / 16) * 32u * 8u;
-        const size_t scale_off = size_t(row_offset / 16) * (in_d / 64) * 16u;
-        v.data = reinterpret_cast<const uint8_t*>(parent.data) + code_off;
-        v.scales = parent.scales + scale_off;
+        v.data = reinterpret_cast<const uint8_t*>(parent.data) + size_t(row_offset / 16) * (in_d / 16) * 32u * 8u;
+        v.scales = parent.scales + size_t(row_offset / 16) * (in_d / 64) * 16u;
       }
       return v;
     };
@@ -703,14 +715,9 @@ class GpuRuntime {
     sel_pred_.Upload(hw.sel_pred.data(), hw.sel_pred.size() * sizeof(uint16_t));
     sel_succ_.Upload(hw.sel_succ.data(), hw.sel_succ.size() * sizeof(uint16_t));
 
-    wref_ = {};
-    wref_.geom = geom_;
-    wref_.fc = fc_.ref;
-    wref_.hidden_norm = hidden_norm_.As<uint16_t>();
-    wref_.norm = norm_.As<uint16_t>();
-    wref_.sel_hidden_proj = sel_hidden_proj_.ref;
-    wref_.sel_pred = sel_pred_.As<uint16_t>();
-    wref_.sel_succ = sel_succ_.As<uint16_t>();
+    wref_ = {.geom = geom_, .fc = fc_.ref, .hidden_norm = hidden_norm_.As<uint16_t>(), .norm = norm_.As<uint16_t>(),
+             .sel_hidden_proj = sel_hidden_proj_.ref, .sel_pred = sel_pred_.As<uint16_t>(),
+             .sel_succ = sel_succ_.As<uint16_t>()};
 
     layers_.resize(size_t(geom_.layers));
     for (int l = 0; l < geom_.layers; ++l) {
@@ -735,15 +742,10 @@ class GpuRuntime {
       lr.attn_conv_proj = dst.attn_conv_proj.ref;
       lr.mlp_conv_proj = dst.mlp_conv_proj.ref;
 
-      // Fuse [Q, K, V] at load time for all dense/G64 checkpoints (5 -> 1 launch/layer; KV is zero-copy slice!).
       if (!src.q_proj.IsExl3() && !src.k_proj.IsExl3() && !src.v_proj.IsExl3() &&
           (geom_.QDim() % 64) == 0 && (geom_.KvDim() % 16) == 0) {
-        std::vector<float> cat;
-        cat.reserve(src.q_proj.dense.size() + src.k_proj.dense.size() + src.v_proj.dense.size());
-        cat.insert(cat.end(), src.q_proj.dense.begin(), src.q_proj.dense.end());
-        cat.insert(cat.end(), src.k_proj.dense.begin(), src.k_proj.dense.end());
-        cat.insert(cat.end(), src.v_proj.dense.begin(), src.v_proj.dense.end());
-        upload_dense_raw(dst.qkv_proj, geom_.hidden, geom_.QDim() + 2 * geom_.KvDim(), cat, true);
+        upload_slices(dst.qkv_proj, geom_.hidden, geom_.QDim() + 2 * geom_.KvDim(),
+                      {&src.q_proj, &src.k_proj, &src.v_proj});
         lr.fused_qkv = true;
         lr.qkv_proj = dst.qkv_proj.ref;
         lr.kv_proj = make_sub_row_view(dst.qkv_proj.ref, geom_.QDim(), 2 * geom_.KvDim());
@@ -760,25 +762,16 @@ class GpuRuntime {
       upload_linear(dst.o_proj, src.o_proj, true);
       lr.o_proj = dst.o_proj.ref;
 
-      // Fuse [Gate, Up] at load time; interleave 32-ch [gate32, up32] blocks for Wave 16 Q4BlockSwiGLUKernel!
       if (!src.gate_proj.IsExl3() && !src.up_proj.IsExl3() && (geom_.intermediate % 16) == 0) {
         const bool interleave = wave16::fused_swiglu && !exact && dense_mode == LinearStorage::kQ4G64 &&
                                 (geom_.intermediate % 32) == 0;
-        std::vector<float> cat;
-        cat.reserve(src.gate_proj.dense.size() + src.up_proj.dense.size());
         if (interleave) {
-          const size_t row_elems = size_t(geom_.hidden);
-          for (int b = 0; b < geom_.intermediate; b += 32) {
-            const auto g0 = src.gate_proj.dense.begin() + ptrdiff_t(size_t(b) * row_elems);
-            const auto u0 = src.up_proj.dense.begin() + ptrdiff_t(size_t(b) * row_elems);
-            cat.insert(cat.end(), g0, g0 + ptrdiff_t(32u * row_elems));
-            cat.insert(cat.end(), u0, u0 + ptrdiff_t(32u * row_elems));
-          }
+          NemoDFlashInterleaveGateUpBf16(src.gate_proj, src.up_proj, geom_.intermediate, geom_.hidden,
+                                         gate_up_interleaved_buf);
+          upload_dense_bf16(dst.gate_up_proj, geom_.hidden, 2 * geom_.intermediate, gate_up_interleaved_buf.data(), true);
         } else {
-          cat.insert(cat.end(), src.gate_proj.dense.begin(), src.gate_proj.dense.end());
-          cat.insert(cat.end(), src.up_proj.dense.begin(), src.up_proj.dense.end());
+          upload_slices(dst.gate_up_proj, geom_.hidden, 2 * geom_.intermediate, {&src.gate_proj, &src.up_proj});
         }
-        upload_dense_raw(dst.gate_up_proj, geom_.hidden, 2 * geom_.intermediate, cat, true);
         lr.fused_gate_up = true;
         lr.gate_up_interleaved = interleave;
         lr.gate_up_proj = dst.gate_up_proj.ref;
@@ -792,6 +785,13 @@ class GpuRuntime {
 
       upload_linear(dst.down_proj, src.down_proj, true);
       lr.down_proj = dst.down_proj.ref;
+    }
+    if (packed_g64) {
+      int bad = 0;
+      CheckHip(hipMemcpy(&bad, pack_bad_.ptr, sizeof(int), hipMemcpyDeviceToHost), "pack_bad check");
+      if (bad != 0) throw std::runtime_error("nemochonk dflash2: non-finite weight during tiled G64 pack");
+    } else if (packed_bf16_tiled) {
+      CheckHip(hipStreamSynchronize(nullptr), "pack_bf16_tiled sync");
     }
     stage_bf16.Reset();
 

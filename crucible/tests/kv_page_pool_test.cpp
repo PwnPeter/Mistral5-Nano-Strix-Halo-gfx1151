@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <random>
 #include <set>
@@ -1021,7 +1022,7 @@ void TestRandomizedStateMachineFuzzer() {
           req.images.push_back({off, end, 112, 112, MakeDigest(static_cast<uint8_t>(rng() % 4))});
         }
         const size_t max_cap_tokens = static_cast<size_t>(cfg.total_pages) * kKvPageTokens;
-        const size_t goal = std::min(max_cap_tokens, len + 1 + (rng() % 192));
+        const size_t goal = std::min<size_t>(max_cap_tokens, len + 1 + (rng() % 192));
         auto res = ctrl.Submit(std::move(req), clk);
         if (res.status == AdmitStatus::Admitted || res.status == AdmitStatus::Queued) {
           known_reqs.push_back(next_req_id - 1);
@@ -1877,6 +1878,51 @@ static void TestCheckpointHeadroom() {
   CHECK(budget.PendingBytes() == 0);
 }
 
+// Whole-conversation eviction via LeafGap + last_use: evicting the tip of an older conversation keeps its
+// parent ahead of newer conversations instead of alternating across conversations.
+static void TestWholeConversationAndEqualAgeEviction() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 16;
+  KvPagePool pool(cfg);
+  std::map<int32_t, uint64_t> owner;
+  // Two multi-page probation conversations released in order 1, then 2.
+  for (uint64_t id : {1ULL, 2ULL}) {
+    CHECK(pool.OpenSequence(id, kLocalTenant, MakeTokens(int32_t(id) * 1000, 3 * kKvPageTokens), {}, {}, id));
+    for (int block = 0; block < 3; ++block) owner[pool.GetPageTableView(id).page_ids[block]] = id;
+    CHECK(pool.ReleaseSequence(id));
+  }
+  std::vector<uint64_t> order;
+  while (pool.ColdLeafCount()) {
+    const auto evicted = pool.EvictOneColdLeaf({}, false);
+    CHECK(evicted.evicted && evicted.from_probation);
+    order.push_back(owner.at(evicted.page_id));
+    pool.CheckInvariants();
+  }
+  CHECK((order == std::vector<uint64_t>{1, 1, 1, 2, 2, 2}));
+
+  // Reloaded equal-age conversations followed by a newer conversation evict one whole conversation at a time.
+  owner.clear();
+  for (uint64_t id : {10ULL, 20ULL}) {
+    const auto tokens = MakeTokens(int32_t(id) * 1000, 3 * kKvPageTokens);
+    for (size_t blocks = 1; blocks <= 3; ++blocks) {
+      int32_t page = kInvalidPageId;
+      CHECK(pool.ReloadColdPage(kLocalTenant, std::span(tokens).first(blocks * kKvPageTokens), {}, {}, page));
+      owner[page] = id;
+    }
+  }
+  CHECK(pool.OpenSequence(30, kLocalTenant, MakeTokens(30000, kKvPageTokens), {}, {}, 30));
+  owner[pool.GetPageTableView(30).page_ids[0]] = 30;
+  CHECK(pool.ReleaseSequence(30));
+  order.clear();
+  while (pool.ColdLeafCount()) {
+    const auto evicted = pool.EvictOneColdLeaf({}, false);
+    CHECK(evicted.evicted);
+    order.push_back(owner.at(evicted.page_id));
+    pool.CheckInvariants();
+  }
+  CHECK((order == std::vector<uint64_t>{10, 10, 10, 20, 20, 20, 30}));
+}
+
 int main() {
   TestCheckpointHeadroom();
   TestInterleavedCheckpointAccounting();
@@ -1885,6 +1931,7 @@ int main() {
   TestTenantAndMultimodalIsolation();
   TestTenantChainSharesPromptAndIsolatesReply();
   TestProbationBeforeProtectedLruEviction();
+  TestWholeConversationAndEqualAgeEviction();
   TestSpillBudgetAndPoolSaturation();
   TestStrictFifoAndAntiStarvation();
   TestDeadlockFreedom16ConcurrentGrowingSequences();

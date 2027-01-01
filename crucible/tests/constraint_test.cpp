@@ -1011,6 +1011,106 @@ void HelperAndParentHeapReclaimed() {
 #endif
   std::puts("PASS: helper and parent release transient grammar compile heap");
 }
+struct EndsOnStop final : GrammarState {
+  bool Accept(int token) override {
+    if (Terminated()) return false;
+    tokens_.push_back(token);
+    return true;
+  }
+  void Rollback(int n) override { tokens_.resize(tokens_.size() - size_t(n)); }
+  void FillMask(std::span<uint32_t> words) override {
+    if (!Terminated()) std::fill(words.begin(), words.end(), ~0u);
+  }
+  bool Terminated() const override { return !tokens_.empty() && tokens_.back() == 2; }
+  std::vector<int> tokens_;
+};
+
+struct MaskOnlyGrammar final : GrammarState {
+  explicit MaskOnlyGrammar(std::vector<uint32_t> legal) : legal_(std::move(legal)) {}
+  bool Accept(int token) override { return MaskAllows(legal_, token); }
+  void Rollback(int) override {}
+  void FillMask(std::span<uint32_t> words) override {
+    const size_t n = std::min(words.size(), legal_.size());
+    std::copy_n(legal_.begin(), n, words.begin());
+  }
+  bool Terminated() const override { return false; }
+  std::vector<uint32_t> legal_;
+};
+
+void ImplicitThoughtBounds() {
+  static constexpr int kVocab = 100, kStopId = 2, kText = 5, kCall = 9, kThinkOpen = 34, kThinkClose = 35;
+  const auto open = [](int think_end, int think_start) {
+    auto c = std::make_unique<Constraint>(std::make_unique<EndsOnStop>(), kVocab, kStopId, true, think_end, think_start);
+    c->OnlyCalls(kCall, [] { return std::make_unique<EndsOnStop>(); });
+    return c;
+  };
+  const auto agrees = [](Constraint& c) {
+    const auto mask = Mask(c);
+    assert(mask.size() == 4 && mask.back() >> (kVocab % 32) == 0);
+    for (int t = 0; t < kVocab; ++t) assert(MaskAllows(mask, t) == c.Allows(t));
+  };
+  for (const int outside : {-1, kVocab, 4096}) {
+    auto in_call = open(outside, -1);
+    assert(in_call->Accept(kCall));
+    agrees(*in_call);
+    auto in_prose = open(kThinkClose, outside);
+    assert(in_prose->Accept(outside < 0 ? kThinkClose : kText) && in_prose->Armed());
+    agrees(*in_prose);
+  }
+  auto c = open(kThinkClose, kThinkOpen);
+  for (const int id : {kThinkOpen, kCall, kText, kStopId}) assert(c->Accept(id));
+  assert(c->Terminated() && !c->Accept(kThinkClose));
+  agrees(*c);
+  c->Rollback(1);
+  assert(!c->Terminated() && c->Allows(kThinkClose));
+  std::puts("PASS: an implicit constraint keeps think tokens in the vocabulary, and the stop token ends a thought call");
+}
+
+void ImplicitCallsWithRequiredAnswer() {
+  static constexpr int kVocab = 100, kStopId = 2, kText = 5, kCall = 9, kThinkOpen = 34, kThinkClose = 35;
+  auto text = std::make_shared<std::vector<uint32_t>>((kVocab + 31) / 32, 0u);
+  (*text)[kText / 32] |= 1u << (kText % 32);
+  const auto open = [&](int think_start) {
+    auto c = std::make_unique<Constraint>(std::make_unique<EndsOnStop>(), kVocab, kStopId, true, kThinkClose, think_start,
+                                          0, text);
+    c->OnlyCalls(kCall, [] { return std::make_unique<EndsOnStop>(); });
+    return c;
+  };
+  const auto agrees = [](Constraint& c) {
+    const auto mask = Mask(c);
+    for (int t = 0; t < kVocab; ++t) {
+      const bool legal = MaskAllows(mask, t);
+      assert(c.Allows(t) == legal && c.WalkDrafts(std::vector<int>{t}) == int(legal));
+    }
+  };
+  auto c = open(-1);
+  agrees(*c);
+  assert(!c->Accept(kCall) && !c->Armed() && c->counts.tokens == 0);
+  for (const int id : {kText, kThinkClose, kText}) {
+    assert(c->Accept(id));
+    agrees(*c);
+  }
+  auto pending = open(kThinkOpen);
+  assert(pending->Accept(kThinkOpen));
+  agrees(*pending);
+  std::puts("PASS: a required answer refuses the call start of an implicit constraint in each phase");
+}
+
+void ImplicitGrammarWithoutCalls() {
+  static constexpr int kVocab = 100, kStopId = 2, kText = 5, kCall = 9, kThinkOpen = 34, kThinkClose = 35;
+  const auto grammar = [] { return std::make_unique<MaskOnlyGrammar>(std::vector<uint32_t>{1u << kText, 0u, 0u, 0u}); };
+  Constraint c(grammar(), kVocab, kStopId, true, kThinkClose, kThinkOpen);
+  c.OnlyCalls(kCall, grammar);
+  assert(c.Accept(kThinkOpen) && c.Free());
+  std::vector<float> row(kVocab, 0.f);
+  row[kCall] = 9.f;
+  assert(ChooseGreedy(c, kCall, [&] { return std::span<const float>(row); }) == kCall && !c.DeadEnd());
+  assert(c.Free() && c.counts.tokens == 0);
+  for (const int id : {kText, kCall, kThinkClose}) assert(c.Allows(id) && c.WalkDrafts(std::vector<int>{id}) == 1);
+  c.Rollback(1);
+  assert(c.Free() && c.Accept(kThinkClose) && c.Armed() && !c.Allows(kCall) && c.Allows(kText));
+  std::puts("PASS: a thought holds the call start as text when the grammar has no calls");
+}
 }  // namespace
 
 int main() {
@@ -1036,6 +1136,9 @@ int main() {
   LazyDraw();
   ChooseKeyedFiltered(*vocab);
   MaskedKeyedDrawBitExactProperty();
+  ImplicitThoughtBounds();
+  ImplicitCallsWithRequiredAnswer();
+  ImplicitGrammarWithoutCalls();
   Real();
   Hy4Real();
   HelperAndParentHeapReclaimed();

@@ -1597,6 +1597,61 @@ int main(int argc, char** argv) {
         }
       }
     }
+    // 5. Direct native BF16 load path (keep_bf16=true) and 32-row Gate+Up interleaver bit-exactness!
+    {
+      NemoDFlashGeometry g_bf;
+      g_bf.hidden = 64;
+      g_bf.intermediate = 64;
+      g_bf.q_heads = 2;
+      g_bf.kv_heads = 1;
+      g_bf.head_dim = 32;
+      g_bf.layers = 2;
+      g_bf.num_taps = 2;
+      g_bf.target_layer_ids = {0, 1};
+      CHECK(g_bf.ResolveTapSublayers());
+      g_bf.vocab = 128;
+      g_bf.selector_rank = 16;
+      g_bf.selector_top_k = 8;
+      g_bf.mask_token_id = 127;
+      g_bf.block_size = 8;
+      g_bf.conv_taps = 2;
+      g_bf.conv_group_size = 16;
+      g_bf.sliding_window = 16;
+      g_bf.global_window = 32;
+      g_bf.layer_is_full = {false, true};
+      g_bf.layer_no_rope = {false, false};
+      g_bf.rms_norm_eps = 1e-6f;
+      g_bf.rope_theta = 1e6f;
+      g_bf.max_context = 256;
+      std::mt19937 rng_bf(4242);
+      const fs::path st_bf = tmp / "direct_bf16.safetensors";
+      WriteSafetensors(st_bf, BuildSyntheticPack(g_bf, /*exl3_body=*/false, /*exl3_conv_proj=*/false, 4, rng_bf));
+
+      const auto w_f32 = LoadNemoDFlashWeights(st_bf.string(), g_bf, /*allow_synthetic_target=*/true, /*keep_bf16=*/false);
+      const auto w_bf16 = LoadNemoDFlashWeights(st_bf.string(), g_bf, /*allow_synthetic_target=*/true, /*keep_bf16=*/true);
+      auto check_lin = [](const NemoDFlashHostLinear& a, const NemoDFlashHostLinear& b) {
+        CHECK(!a.IsDenseBf16() && b.IsDenseBf16() && b.dense.empty());
+        CHECK(a.dense.size() == b.dense_bf16.size());
+        std::vector<uint16_t> scratch;
+        const uint16_t* pa = NemoDFlashLinearBf16Ptr(a, scratch);
+        const uint16_t* pb = NemoDFlashLinearBf16Ptr(b, scratch);
+        CHECK(pb == b.dense_bf16.data());
+        for (size_t i = 0; i < b.dense_bf16.size(); ++i) CHECK(pa[i] == pb[i]);
+      };
+      check_lin(w_f32.fc, w_bf16.fc);
+      check_lin(w_f32.sel_hidden_proj, w_bf16.sel_hidden_proj);
+      for (int l = 0; l < g_bf.layers; ++l) {
+        check_lin(w_f32.layers[size_t(l)].q_proj, w_bf16.layers[size_t(l)].q_proj);
+        check_lin(w_f32.layers[size_t(l)].gate_proj, w_bf16.layers[size_t(l)].gate_proj);
+        check_lin(w_f32.layers[size_t(l)].up_proj, w_bf16.layers[size_t(l)].up_proj);
+        std::vector<uint16_t> inter_f32, inter_bf16;
+        NemoDFlashInterleaveGateUpBf16(w_f32.layers[size_t(l)].gate_proj, w_f32.layers[size_t(l)].up_proj,
+                                       g_bf.intermediate, g_bf.hidden, inter_f32);
+        NemoDFlashInterleaveGateUpBf16(w_bf16.layers[size_t(l)].gate_proj, w_bf16.layers[size_t(l)].up_proj,
+                                       g_bf.intermediate, g_bf.hidden, inter_bf16);
+        CHECK(inter_f32 == inter_bf16);
+      }
+    }
   }
 
   fs::remove_all(tmp, ec);

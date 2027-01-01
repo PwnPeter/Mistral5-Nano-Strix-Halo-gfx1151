@@ -591,46 +591,42 @@ pub fn dumps_compact(value: &Value) -> Result<String, JsonError> {
     dumps_with(value, &DumpOptions::compact())
 }
 
-/// The byte length of dumps_compact(value) without building the string (#723).
+/// The first capacity of the stack of a walk over a value: most tool schemas need no more.
+pub(crate) const WALK_CAPACITY: usize = 64;
+
+/// The byte length of dumps_compact(value) without building the string (#723, #725).
+/// The walk keeps its own stack, so a deep value cannot overflow the stack of the thread.
 pub fn compact_len(value: &Value) -> Result<usize, JsonError> {
-    let list = |len: usize| if len == 0 { 2 } else { 1 + len };
-    Ok(match value {
-        Value::Null => 4,
-        Value::Bool(true) => 4,
-        Value::Bool(false) => 5,
-        Value::Int(n) => {
-            let mut abs = n.unsigned_abs();
-            let mut digits = 1 + usize::from(*n < 0);
-            while abs >= 10 {
-                abs /= 10;
-                digits += 1;
+    let list = |items: usize| 2 + items.saturating_sub(1);
+    let mut bytes = 0;
+    // The next value is at the end, so the first number that JSON cannot hold gives the error.
+    let mut pending = Vec::with_capacity(WALK_CAPACITY);
+    pending.push(value);
+    while let Some(value) = pending.pop() {
+        bytes += match value {
+            Value::Null | Value::Bool(true) => 4,
+            Value::Bool(false) => 5,
+            Value::Int(i) => usize::from(*i < 0) + 1 + i.unsigned_abs().checked_ilog10().unwrap_or(0) as usize,
+            Value::Big(digits) => digits.len(),
+            Value::Float(f) if !f.is_finite() => {
+                return Err(JsonError(format!(
+                    "Out of range float values are not JSON compliant: {}",
+                    float_repr(*f)
+                )));
             }
-            digits
-        }
-        Value::Big(digits) => digits.len(),
-        Value::Float(f) if !f.is_finite() => {
-            return Err(JsonError(format!(
-                "Out of range float values are not JSON compliant: {}",
-                float_repr(*f)
-            )));
-        }
-        Value::Float(f) => float_repr(*f).len(),
-        Value::Str(text) => string_len(text),
-        Value::List(items) => {
-            let mut bytes = list(items.len());
-            for item in items {
-                bytes += compact_len(item)?;
+            Value::Float(f) => float_repr(*f).len(),
+            Value::Str(text) => string_len(text),
+            Value::List(items) => {
+                pending.extend(items.iter().rev());
+                list(items.len())
             }
-            bytes
-        }
-        Value::Dict(map) => {
-            let mut bytes = list(map.len());
-            for (key, item) in map.iter() {
-                bytes += string_len(key) + 1 + compact_len(item)?;
+            Value::Dict(map) => {
+                pending.extend(map.values().rev());
+                list(map.len()) + map.keys().map(|key| string_len(key) + 1).sum::<usize>()
             }
-            bytes
-        }
-    })
+        };
+    }
+    Ok(bytes)
 }
 
 /// The bytes that write_string writes for text without ensure_ascii (#723).
@@ -829,6 +825,7 @@ pub fn float_repr(f: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::properties::with_small_stack;
 
     #[test]
     fn float_repr_matches_python() {
@@ -914,5 +911,17 @@ mod tests {
         let _scope = crate::surrogates::Scope::request();
         assert!(loads(r#""\ud800""#).is_err());
         assert!(loads_with(r#""\ud800""#, BODY).is_err());
+    }
+
+    /// The deepest value that the parser reads needs no more stack than a flat one. A recursive walk overflows this one.
+    #[test]
+    fn the_compact_length_of_the_deepest_value_needs_a_small_stack() {
+        let nested = |open: &str, close: &str| {
+            let text = format!("{}1.5{}", open.repeat(MAX_DEPTH), close.repeat(MAX_DEPTH));
+            (loads(&text).unwrap(), text.len())
+        };
+        for (value, bytes) in [nested("[", "]"), nested(r#"{"é":"#, "}")] {
+            assert_eq!(with_small_stack(|| compact_len(&value)), Ok(bytes));
+        }
     }
 }

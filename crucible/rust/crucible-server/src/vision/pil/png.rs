@@ -523,7 +523,7 @@ impl<'a> PngFile<'a> {
                 let chunk = png.read(fp)?;
                 if !matches!(&chunk.cid, b"IDAT" | b"DDAT" | b"fdAT") {
                     png.queue.push(chunk);
-                    return Ok(vec![]);
+                    return Ok(&[]);
                 }
                 if &chunk.cid == b"fdAT" {
                     match png.call(fp, chunk)? {
@@ -536,7 +536,7 @@ impl<'a> PngFile<'a> {
             }
             let count = (read_bytes as i64).min(idat);
             idat -= count;
-            Ok(fp.read(count.max(0) as usize).to_vec())
+            Ok(fp.read(count.max(0) as usize))
         });
         let err_code = result?;
         self.load_end(idat)?;

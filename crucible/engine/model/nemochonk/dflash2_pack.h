@@ -50,13 +50,15 @@ struct NemoDFlashPackSummary {
 struct NemoDFlashHostLinear {
   int in_dim = 0;
   int out_dim = 0;
-  int k = 0;  // 0 = dense FP32 [out_dim, in_dim], otherwise EXL3 mul1 width code
+  int k = 0;  // 0 = dense [out_dim, in_dim] (FP32 in dense or native BF16 in dense_bf16), else EXL3 mul1 width code
   std::vector<float> dense;
+  std::vector<uint16_t> dense_bf16;
   std::vector<uint32_t> tiles;  // Crucible column-block-major order [B, A, TileDwords(k)]
   std::vector<uint16_t> suh;    // FP16 [in_dim]
   std::vector<uint16_t> svh;    // FP16 [out_dim]
 
   bool IsExl3() const noexcept { return k != 0; }
+  bool IsDenseBf16() const noexcept { return k == 0 && !dense_bf16.empty(); }
 };
 
 struct NemoDFlashHostLayerWeights {
@@ -295,7 +297,8 @@ inline std::vector<uint16_t> ReadFloatAsBf16(const NemoDFlashSafetensorsHeader& 
 }
 
 inline NemoDFlashHostLinear ReadLinear(const NemoDFlashSafetensorsHeader& h, std::ifstream& f,
-                                       const std::string& prefix, int in_dim, int out_dim) {
+                                       const std::string& prefix, int in_dim, int out_dim,
+                                       bool keep_bf16 = false) {
   NemoDFlashHostLinear lin;
   if (h.tensors.find(prefix + ".trellis") != h.tensors.end()) {
     const NemoDFlashExl3Meta m = ValidateExl3(h, f, prefix, in_dim, out_dim);
@@ -327,19 +330,21 @@ inline NemoDFlashHostLinear ReadLinear(const NemoDFlashSafetensorsHeader& h, std
     lin.in_dim = in_dim;
     lin.out_dim = out_dim;
     lin.k = 0;
-    lin.dense = ReadFloatF32(h, f, prefix + ".weight");
+    if (keep_bf16) {
+      lin.dense_bf16 = ReadFloatAsBf16(h, f, prefix + ".weight");
+    } else {
+      lin.dense = ReadFloatF32(h, f, prefix + ".weight");
+    }
   }
   return lin;
 }
 
 }  // namespace dflash2_pack_detail
 
-inline NemoDFlashPackSummary ValidateNemoDFlashPack(const std::string& path, const NemoDFlashGeometry& g,
-                                                    bool allow_synthetic_target = false) {
+inline NemoDFlashPackSummary ValidateNemoDFlashPackFromHeader(const NemoDFlashSafetensorsHeader& h, std::ifstream& f,
+                                                              const NemoDFlashGeometry& g,
+                                                              bool allow_synthetic_target = false) {
   if (!g.IsValid(allow_synthetic_target)) throw std::invalid_argument("nemochonk dflash2: invalid geometry");
-  const NemoDFlashSafetensorsHeader h = ReadNemoDFlashSafetensorsHeader(path);
-  std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("nemochonk dflash2: cannot open " + path);
 
   const int64_t D = g.hidden, R = g.selector_rank, V = g.vocab, F = g.FeatureWidth();
   const int64_t Q = g.QDim(), KV = g.KvDim(), I = g.intermediate, HD = g.head_dim, NC = g.ConvProjOut();
@@ -393,21 +398,31 @@ inline NemoDFlashPackSummary ValidateNemoDFlashPack(const std::string& path, con
   return sum;
 }
 
-inline NemoDFlashHostWeights LoadNemoDFlashWeights(const std::string& path, const NemoDFlashGeometry& g,
-                                                   bool allow_synthetic_target = false) {
-  const NemoDFlashPackSummary sum = ValidateNemoDFlashPack(path, g, allow_synthetic_target);
+inline NemoDFlashPackSummary ValidateNemoDFlashPack(const std::string& path, const NemoDFlashGeometry& g,
+                                                    bool allow_synthetic_target = false) {
+  if (!g.IsValid(allow_synthetic_target)) throw std::invalid_argument("nemochonk dflash2: invalid geometry");
   const NemoDFlashSafetensorsHeader h = ReadNemoDFlashSafetensorsHeader(path);
   std::ifstream f(path, std::ios::binary);
   if (!f) throw std::runtime_error("nemochonk dflash2: cannot open " + path);
+  return ValidateNemoDFlashPackFromHeader(h, f, g, allow_synthetic_target);
+}
+
+inline NemoDFlashHostWeights LoadNemoDFlashWeights(const std::string& path, const NemoDFlashGeometry& g,
+                                                   bool allow_synthetic_target = false, bool keep_bf16 = false) {
+  if (!g.IsValid(allow_synthetic_target)) throw std::invalid_argument("nemochonk dflash2: invalid geometry");
+  const NemoDFlashSafetensorsHeader h = ReadNemoDFlashSafetensorsHeader(path);
+  std::ifstream f(path, std::ios::binary);
+  if (!f) throw std::runtime_error("nemochonk dflash2: cannot open " + path);
+  const NemoDFlashPackSummary sum = ValidateNemoDFlashPackFromHeader(h, f, g, allow_synthetic_target);
 
   NemoDFlashHostWeights w;
   w.geom = g;
   w.format = sum.format;
   w.sel_hidden_proj = dflash2_pack_detail::ReadLinear(h, f, "candidate_selector.hidden_projection", g.hidden,
-                                                      g.selector_rank);
+                                                      g.selector_rank, keep_bf16);
   w.sel_pred = dflash2_pack_detail::ReadFloatAsBf16(h, f, "candidate_selector.predecessor_codebook");
   w.sel_succ = dflash2_pack_detail::ReadFloatAsBf16(h, f, "candidate_selector.successor_codebook");
-  w.fc = dflash2_pack_detail::ReadLinear(h, f, "fc", g.FeatureWidth(), g.hidden);
+  w.fc = dflash2_pack_detail::ReadLinear(h, f, "fc", g.FeatureWidth(), g.hidden, keep_bf16);
   w.hidden_norm = dflash2_pack_detail::ReadFloatF32(h, f, "hidden_norm.weight");
   w.norm = dflash2_pack_detail::ReadFloatF32(h, f, "norm.weight");
   w.layers.resize(size_t(g.layers));
@@ -417,21 +432,21 @@ inline NemoDFlashHostWeights LoadNemoDFlashWeights(const std::string& path, cons
     auto& L = w.layers[size_t(l)];
     L.attn_conv_base = dflash2_pack_detail::ReadFloatAsBf16(h, f, p + "attention_conv.base_kernel");
     L.attn_conv_proj = dflash2_pack_detail::ReadLinear(h, f, p + "attention_conv.kernel_projection", g.hidden,
-                                                       g.ConvProjOut());
+                                                       g.ConvProjOut(), keep_bf16);
     L.input_norm = dflash2_pack_detail::ReadFloatF32(h, f, p + "input_layernorm.weight");
     L.mlp_conv_base = dflash2_pack_detail::ReadFloatAsBf16(h, f, p + "mlp_conv.base_kernel");
     L.mlp_conv_proj = dflash2_pack_detail::ReadLinear(h, f, p + "mlp_conv.kernel_projection", g.hidden,
-                                                     g.ConvProjOut());
+                                                     g.ConvProjOut(), keep_bf16);
     L.post_attn_norm = dflash2_pack_detail::ReadFloatF32(h, f, p + "post_attention_layernorm.weight");
     L.q_norm = dflash2_pack_detail::ReadFloatF32(h, f, p + "self_attn.q_norm.weight");
     L.k_norm = dflash2_pack_detail::ReadFloatF32(h, f, p + "self_attn.k_norm.weight");
-    L.q_proj = dflash2_pack_detail::ReadLinear(h, f, p + "self_attn.q_proj", g.hidden, g.QDim());
-    L.k_proj = dflash2_pack_detail::ReadLinear(h, f, p + "self_attn.k_proj", g.hidden, g.KvDim());
-    L.v_proj = dflash2_pack_detail::ReadLinear(h, f, p + "self_attn.v_proj", g.hidden, g.KvDim());
-    L.o_proj = dflash2_pack_detail::ReadLinear(h, f, p + "self_attn.o_proj", g.QDim(), g.hidden);
-    L.gate_proj = dflash2_pack_detail::ReadLinear(h, f, p + "mlp.gate_proj", g.hidden, g.intermediate);
-    L.up_proj = dflash2_pack_detail::ReadLinear(h, f, p + "mlp.up_proj", g.hidden, g.intermediate);
-    L.down_proj = dflash2_pack_detail::ReadLinear(h, f, p + "mlp.down_proj", g.intermediate, g.hidden);
+    L.q_proj = dflash2_pack_detail::ReadLinear(h, f, p + "self_attn.q_proj", g.hidden, g.QDim(), keep_bf16);
+    L.k_proj = dflash2_pack_detail::ReadLinear(h, f, p + "self_attn.k_proj", g.hidden, g.KvDim(), keep_bf16);
+    L.v_proj = dflash2_pack_detail::ReadLinear(h, f, p + "self_attn.v_proj", g.hidden, g.KvDim(), keep_bf16);
+    L.o_proj = dflash2_pack_detail::ReadLinear(h, f, p + "self_attn.o_proj", g.QDim(), g.hidden, keep_bf16);
+    L.gate_proj = dflash2_pack_detail::ReadLinear(h, f, p + "mlp.gate_proj", g.hidden, g.intermediate, keep_bf16);
+    L.up_proj = dflash2_pack_detail::ReadLinear(h, f, p + "mlp.up_proj", g.hidden, g.intermediate, keep_bf16);
+    L.down_proj = dflash2_pack_detail::ReadLinear(h, f, p + "mlp.down_proj", g.intermediate, g.hidden, keep_bf16);
   }
   return w;
 }
@@ -465,11 +480,39 @@ inline uint64_t NemoDFlashReservationBytes(const std::string& dir, int slots = 1
   return uint64_t(sz) + kNemoDFlashWorkspaceBytes + taps + uint64_t(n_slots) * g.RingKvBytesPerSlot();
 }
 
+inline const uint16_t* NemoDFlashLinearBf16Ptr(const NemoDFlashHostLinear& src, std::vector<uint16_t>& scratch) {
+  if (src.IsDenseBf16()) return src.dense_bf16.data();
+  scratch.resize(src.dense.size());
+  for (size_t i = 0; i < src.dense.size(); ++i) scratch[i] = NemoDFlashF32ToBf16(src.dense[i]);
+  return scratch.data();
+}
+
+inline void NemoDFlashInterleaveGateUpBf16(const NemoDFlashHostLinear& gate, const NemoDFlashHostLinear& up,
+                                           int intermediate, int hidden, std::vector<uint16_t>& out) {
+  const size_t row_elems = size_t(hidden), chunk_elems = 32u * row_elems;
+  out.resize(2u * size_t(intermediate) * row_elems);
+  const bool g_bf16 = gate.IsDenseBf16(), u_bf16 = up.IsDenseBf16();
+  for (int b = 0; b < intermediate; b += 32) {
+    uint16_t* dst_g = out.data() + size_t(2 * b) * row_elems;
+    uint16_t* dst_u = dst_g + chunk_elems;
+    const size_t off = size_t(b) * row_elems;
+    if (g_bf16 && u_bf16) {
+      std::memcpy(dst_g, gate.dense_bf16.data() + off, chunk_elems * sizeof(uint16_t));
+      std::memcpy(dst_u, up.dense_bf16.data() + off, chunk_elems * sizeof(uint16_t));
+    } else {
+      for (size_t k = 0; k < chunk_elems; ++k) {
+        dst_g[k] = g_bf16 ? gate.dense_bf16[off + k] : NemoDFlashF32ToBf16(gate.dense[off + k]);
+        dst_u[k] = u_bf16 ? up.dense_bf16[off + k] : NemoDFlashF32ToBf16(up.dense[off + k]);
+      }
+    }
+  }
+}
+
 inline NemoDFlashHostWeights LoadNemoDFlashDir(const std::string& dir, bool allow_synthetic_target = false,
-                                               int global_window_override = 0) {
+                                               int global_window_override = 0, bool keep_bf16 = false) {
   const NemoDFlashGeometry g =
       ParseNemoDFlashConfigJson(dir + "/config.json", allow_synthetic_target, global_window_override);
-  return LoadNemoDFlashWeights(dir + "/model.safetensors", g, allow_synthetic_target);
+  return LoadNemoDFlashWeights(dir + "/model.safetensors", g, allow_synthetic_target, keep_bf16);
 }
 
 }  // namespace crucible::nemochonk

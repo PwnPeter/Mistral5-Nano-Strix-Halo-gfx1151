@@ -1582,15 +1582,11 @@ class NemoSession final : public ffi::SessionBackend {
             ? (ids.size() == 1 ? model_.DFlashMaxSpec() : BatchDFlashDepth(int(ids.size()), model_.DecodeRows()))
             : (ids.size() == 1 ? kTreeDepth : BatchDraftDepth(int(ids.size()), exact_batch, model_.DecodeRows()));
         const int depth = verify ? std::min({s.request.spec,remaining-1,slot_depth}) : 0;
-        if (verify && s.lookup && remaining>1 && s.copy_suffix.ShouldProbe(s.request.spec > 0)) {
-          const int max_copy = std::min({limit, s.request.lookup, remaining - 1, LookupIndex::kCopySuffixMaxDraft});
-          const int min_m = s.copy_suffix.EffectiveMinMatch(s.request.lookup_min, s.request.spec > 0);
-          matches[i] = s.lookup->CopySuffixDraft(max_copy, min_m);
-          std::array<int, 64> view_tail;
-          const size_t tail_n = s.lookup->OutputTail(size_t(s.progress.completion_tokens), view_tail);
-          s.views.DraftInto(matches[i], {view_tail.data(), tail_n}, size_t(min_m), size_t(max_copy), bool(s.grammar));
-          if (spec_stats_) ++s.stats.probes;
-        }
+        if (verify && s.lookup && remaining>1 &&
+            s.views.DraftFromSlot(matches[i], *s.lookup, s.copy_suffix,
+                                  std::min({limit, s.request.lookup, remaining - 1, LookupIndex::kCopySuffixMaxDraft}),
+                                  s.request.lookup_min, s.request.spec > 0, size_t(s.progress.completion_tokens),
+                                  bool(s.grammar)) && spec_stats_) ++s.stats.probes;
         rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
                    draft_ && (s.request.spec || s.cache.live),matches[i],route,
                    s.phase.phase == sampling::Phase::Thinking || (hybrid_ && s.dflash_phase.thinking)};

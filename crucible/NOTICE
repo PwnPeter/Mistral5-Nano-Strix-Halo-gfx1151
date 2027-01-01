@@ -3,8 +3,9 @@ Copyright 2026 jaedync
 
 This product includes software developed as part of the Crucible project
 (https://github.com/jaedync/crucible-strix-halo, Apache License 2.0, including
-upstream PRs #596, #603, #612, #626, #630, #641, #665, #670, and #671 through
-commit 3b81e60 / 02759f63).
+upstream PRs #596, #603, #612, #626, #630, #641, #665, #670, #671, #682, #689,
+#707, #718, #720, #721, #723, #724, #725, #726, #727, and #728 through commit
+855ac5b4).
 
 ExLlamaV3
 ---------

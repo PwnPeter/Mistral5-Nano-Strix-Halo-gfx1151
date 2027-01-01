@@ -3,6 +3,13 @@
 use super::zlib::{crc32, decompress_bounded, Bounded, Inflater};
 use super::*;
 
+mod canvas;
+mod input;
+
+fn sample_bytes(size: usize) -> Vec<u8> {
+    (0..size).map(|i| (i * 167 + i / 251 * 13 + 5) as u8).collect()
+}
+
 #[test]
 fn crc32_is_the_zlib_value() {
     assert_eq!(crc32(0, b"123456789"), 0xCBF4_3926);

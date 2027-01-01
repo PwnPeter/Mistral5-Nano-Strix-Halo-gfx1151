@@ -443,7 +443,13 @@ class LookupIndex {
   }
 
   static constexpr int kCopySuffixMaxDraft = 7;
-  static constexpr int kCopySuffixProbeLimit = 32;
+  static constexpr int kCopySuffixProbeLimit = 128;
+  static constexpr int kCopySuffixMaxComparisons = 4096;
+
+  struct CopySuffixMatch {
+    std::vector<int> tokens;
+    int match_len = 0;
+  };
 
   std::vector<int> Draft(int depth, int max_match = 32) const {
     if (depth <= 0 || LiveSize() <= size_t(min_)) return {};
@@ -456,16 +462,24 @@ class LookupIndex {
     return out;
   }
 
-  // Bounded-probe (< 20 us even on 100K+ repetitive prompts) CPU CopySuffix drafter (K <= 7).
+  // Bounded-probe & bounded-comparison (< 20 us even on 100K+ repetitive prompts) CPU CopySuffix drafter (K <= 7).
   // Strictly per-request isolated; only committed tokens exist in the ring.
-  std::vector<int> CopySuffixDraft(int max_draft, int min_match, int max_probes = kCopySuffixProbeLimit,
-                                   int max_match = kMatchLimit) const {
+  CopySuffixMatch CopySuffixDraftWithMatch(int max_draft, int min_match,
+                                           int max_probes = kCopySuffixProbeLimit,
+                                           int max_match = kMatchLimit,
+                                           int max_comparisons = kCopySuffixMaxComparisons) const {
     const int depth = std::min(max_draft, kCopySuffixMaxDraft);
     const int need = std::max(min_match, min_);
     if (depth <= 0 || max_probes <= 0 || LiveSize() <= size_t(need)) return {};
-    const auto match = Find(std::max(max_match, need), -1, max_probes, need, false);
+    const auto match = Find(std::max(max_match, need), -1, max_probes, need, false, max_comparisons);
     if (match.end < 0 || match.length < need) return {};
-    return Copy(match, depth);
+    return {Copy(match, depth), match.length};
+  }
+
+  std::vector<int> CopySuffixDraft(int max_draft, int min_match, int max_probes = kCopySuffixProbeLimit,
+                                   int max_match = kMatchLimit,
+                                   int max_comparisons = kCopySuffixMaxComparisons) const {
+    return CopySuffixDraftWithMatch(max_draft, min_match, max_probes, max_match, max_comparisons).tokens;
   }
 
   // Zero-allocation copy of the latest `min(out.size(), generated, LiveSize())` committed tokens.
@@ -752,7 +766,8 @@ class LookupIndex {
     return {};
   }
 
-  Match Find(int max_match, int first, int probes, int req_min, bool use_short) const {
+  Match Find(int max_match, int first, int probes, int req_min, bool use_short,
+             int max_comparisons = 0) const {
     if (ring_.empty()) return {};
     const int anchor = use_short ? kShortAnchor : min_;
     if (LiveSize() <= size_t(anchor)) return {};
@@ -765,16 +780,17 @@ class LookupIndex {
     const int64_t min_valid_end = int64_t(window_start_ + size_t(anchor));
     const bool full_scan = (probes >= int(LiveSize()));
     int hops_left = full_scan ? int(LiveSize()) : std::max(probes * 4, 64);
+    int cmp_left = max_comparisons > 0 ? max_comparisons : std::numeric_limits<int>::max();
     Match best;
     // Newest first. Check the entire suffix within the live window even on a hash hit.
-    for (int64_t end = buckets[b]; end >= min_valid_end && probes > 0 && hops_left-- > 0;
+    for (int64_t end = buckets[b]; end >= min_valid_end && probes > 0 && hops_left-- > 0 && cmp_left > 0;
          end = prev[size_t(end) & mask_]) {
       if (tag[size_t(end) & mask_] != want_tag) continue;
       --probes;
       if (first >= 0 && ring_[size_t(end) & mask_] != first) continue;
       const int avail = int(std::min<size_t>(size_t(max_match), size_t(end) - window_start_));
       int length = 0;
-      while (length < avail &&
+      while (length < avail && cmp_left-- > 0 &&
              ring_[(size_t(end) - size_t(length) - 1) & mask_] ==
                  ring_[(total_len_ - size_t(length) - 1) & mask_]) {
         ++length;

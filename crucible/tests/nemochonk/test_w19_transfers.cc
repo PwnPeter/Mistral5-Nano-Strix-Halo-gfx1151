@@ -336,6 +336,113 @@ void TestUpstream724RuntimeContracts() {
   std::puts("PASS: #724 ConstraintVocab + TryReloadGdpCheckpoint contracts");
 }
 
+// 5. Long-range CopySuffix probe window (kCopySuffixProbeLimit=128 + kCopySuffixMaxComparisons=4096)
+//    and true match_len arbitration with PromptViews (including resume bypass during raw cooldown).
+void TestCopySuffixLongRangeAndViewsArbitration() {
+  using crucible::CopySuffixGuard;
+  using crucible::LookupIndex;
+  using namespace crucible::prompt_views;
+
+  // Build a 100K prompt where a common 5-gram anchor repeats 80 times after an early 20-token
+  // needle block: probe limit 32 missed it, probe limit 128 finds it within < 20 us!
+  constexpr size_t kPromptLen = 100000;
+  std::vector<int> prompt(kPromptLen);
+  for (size_t i = 0; i < kPromptLen; ++i) prompt[i] = 2000 + int(i % 997);
+  const std::array<int, 5> anchor{301, 302, 303, 304, 305};
+  // Early long-range target block at offset 500: 12 unique prefix tokens + 5-token anchor + 7 continuation tokens.
+  for (int k = 0; k < 12; ++k) prompt[500 + size_t(k)] = 700 + k;
+  std::copy(anchor.begin(), anchor.end(), prompt.begin() + 512);
+  for (int k = 0; k < 7; ++k) prompt[517 + size_t(k)] = 800 + k;
+  // Insert 80 later colliding occurrences of the exact same 5-token anchor with distinct prefixes.
+  for (int c = 0; c < 80; ++c) {
+    const size_t pos = 5000 + size_t(c) * 1100;
+    prompt[pos - 1] = 4000 + c;
+    std::copy(anchor.begin(), anchor.end(), prompt.begin() + ptrdiff_t(pos));
+    prompt[pos + 5] = 5000 + c;
+  }
+
+  LookupIndex idx(5, kPromptLen + 256, LookupIndex::Mode::PrimaryOnly);
+  idx.Append(prompt);
+  std::vector<int> query;
+  for (int k = 0; k < 12; ++k) query.push_back(700 + k);
+  query.insert(query.end(), anchor.begin(), anchor.end());
+  idx.Append(query);
+
+  // Old 32-probe cap stops at the later 5-token collisions; new 128-probe cap finds the full 17-token block!
+  const auto narrow = idx.CopySuffixDraftWithMatch(7, 5, 32);
+  Check(narrow.match_len == 5, "32-probe window should only see short recent collision");
+  const auto wide = idx.CopySuffixDraftWithMatch(7, 5);
+  Check(wide.match_len == 17 && wide.tokens.size() == 7, "128-probe window must find 17-token early needle");
+  for (int k = 0; k < 7; ++k) Check(wide.tokens[size_t(k)] == 800 + k, "wide probe continuation mismatch");
+
+  // Latency proof on the 80-collision 100K prompt (< 20 us median).
+  std::vector<double> us;
+  us.reserve(512);
+  for (int iter = 0; iter < 512; ++iter) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto res = idx.CopySuffixDraftWithMatch(7, 5);
+    const auto t1 = std::chrono::steady_clock::now();
+    Check(res.match_len == 17, "consistent match_len");
+    us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+  }
+  std::sort(us.begin(), us.end());
+  Check(us[us.size() / 2] < 20.0, "128-probe median latency exceeded 20 us budget on 100K colliding prompt");
+
+  // True match_len arbitration: when raw CopySuffix finds a 17-token verbatim match, passing
+  // context_match=17 prevents a shorter 10-token virtual view match from overwriting it.
+  NemoSlotViews views;
+  auto vocab = std::make_shared<TekkenViewVocab>();
+  vocab->pieces.resize(TekkenViewVocab::kSpecials + 256);
+  for (uint32_t b = 0; b < 256; ++b) {
+    std::string s(1, char(b));
+    const uint32_t id = TekkenViewVocab::kSpecials + b;
+    vocab->pieces[id] = s;
+    vocab->rank_by_bytes[s] = id;
+  }
+  const auto enc = [](std::string_view text) {
+    std::vector<int> ids;
+    for (unsigned char c : text) ids.push_back(int(TekkenViewVocab::kSpecials + c));
+    return ids;
+  };
+  const std::string doc =
+      "File:\n"
+      "10| int add(int a, int b) {\n"
+      "11|   return a + b;\n"
+      "12| }\n"
+      "13| int sub(int a, int b) {\n";
+  const std::vector<int> vprompt = enc(doc);
+  views.Start(vprompt, vocab);
+  views.lookup.WaitForTest();
+
+  const std::vector<int> tail_ids = enc("int add(int a, int b) {\n  return");
+  std::vector<int> chosen{901, 902, 903, 904, 905, 906, 907};
+  // Stronger raw match (context_match=40 > 32-char view match) must keep chosen intact.
+  views.DraftInto(chosen, tail_ids, 6, 7, false, 40);
+  Check(chosen[0] == 901, "stronger 40-token raw match must not be overwritten by shorter view match");
+  // Without raw match (context_match=0), DraftInto picks the bare-code view continuation (" a + b;").
+  chosen.clear();
+  views.DraftInto(chosen, tail_ids, 6, 7, false, 0);
+  Check(chosen.size() == 7 && chosen[0] == int(TekkenViewVocab::kSpecials + ' ') &&
+            chosen[1] == int(TekkenViewVocab::kSpecials + 'a'),
+        "view match must trigger when stronger");
+  views.ObserveAccepted(chosen.size());
+  Check(views.HasResume(), "accepted view draft must arm resume");
+
+  // During raw CopySuffix cooldown, DraftFromSlot must still allow active PromptViews resume to run.
+  CopySuffixGuard guard;
+  guard.Observe(5, 0, true);  // arms 1-step cooldown on raw copy
+  LookupIndex raw(5, 1024, LookupIndex::Mode::PrimaryOnly);
+  raw.Append(vprompt);
+  raw.Append(tail_ids);
+  std::vector<int> resumed;
+  Check(views.DraftFromSlot(resumed, raw, guard, 7, 6, true, tail_ids.size(), false),
+        "DraftFromSlot must run while PromptViews HasResume is active even during raw cooldown");
+  Check(resumed.size() == 7 && resumed[0] == int(TekkenViewVocab::kSpecials + ' '),
+        "resumed PromptViews draft must return continuation during raw cooldown");
+
+  std::puts("PASS: CopySuffix 128-probe 100K long-range hit (< 20 us) + true match_len PromptViews arbitration");
+}
+
 }  // namespace
 
 int main() {
@@ -344,7 +451,8 @@ int main() {
     TestOutputTailAndLivePromptViews();
     TestSpareRowDFlash2();
     TestUpstream724RuntimeContracts();
-    std::puts("PASS: All Wave 19 transfer & runtime contract tests passed (0 skipped)");
+    TestCopySuffixLongRangeAndViewsArbitration();
+    std::puts("PASS: All transfer & runtime contract tests passed (0 skipped)");
     return 0;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL: %s\n", e.what());

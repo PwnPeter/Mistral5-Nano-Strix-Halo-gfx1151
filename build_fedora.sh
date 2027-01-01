@@ -4,7 +4,7 @@
 #   --plan   checks the source and prints the commands, without running them
 #   --tests  also builds $TAG-tests with the GPU kernel tests and exact 262K PPL gate
 #   --sums   writes SHA256SUMS after an intended change under crucible/ or tests/live/
-# environment: CONTAINER_ENGINE (podman|docker, default podman), TAG (default localhost/mistral5-nano-gfx1151:v1.6.0), BUILD_JOBS (default 4)
+# environment: CONTAINER_ENGINE (podman|docker, default podman), TAG (default localhost/mistral5-nano-gfx1151:v1.7.0), BUILD_JOBS (default 4)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 CONTAINER_ENGINE=${CONTAINER_ENGINE:-podman}
@@ -12,7 +12,7 @@ if [[ "$CONTAINER_ENGINE" != "podman" && "$CONTAINER_ENGINE" != "docker" ]]; the
   echo "CONTAINER_ENGINE must be podman or docker" >&2
   exit 2
 fi
-TAG=${TAG:-localhost/mistral5-nano-gfx1151:v1.6.0}
+TAG=${TAG:-localhost/mistral5-nano-gfx1151:v1.7.0}
 BUILD_JOBS=${BUILD_JOBS:-4}
 if ! [[ "$BUILD_JOBS" =~ ^[1-9][0-9]?$ ]]; then
   echo "BUILD_JOBS must be a positive integer (1..99)" >&2

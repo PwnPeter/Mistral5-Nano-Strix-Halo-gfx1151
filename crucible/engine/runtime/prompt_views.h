@@ -435,6 +435,7 @@ class ViewLookup {
     built_ = false;
   }
   bool Built() const noexcept { return built_; }
+  bool HasResume() const noexcept { return resume_.has_value(); }
 
   void Build(std::span<const int> prompt, ViewTokenizer tokenizer) {
     resume_.reset();
@@ -636,17 +637,41 @@ struct NemoSlotViews {
     if (vocab && !prompt.empty()) lookup.Build(prompt, TekkenViewVocab::MakeTokenizer(vocab));
   }
 
+  bool HasResume() const noexcept { return lookup.HasResume(); }
+
   void DraftInto(std::vector<int>& out, std::span<const int> output, std::size_t min_match,
-                 std::size_t depth, bool json_hint = false) {
+                 std::size_t depth, bool json_hint = false,
+                 std::size_t context_match = std::numeric_limits<std::size_t>::max()) {
     pending.reset();
     proposed = 0;
     if (depth == 0 || output.empty() || !lookup.Built()) return;
-    auto copy = lookup.Find(output, {}, min_match, out.size(), depth, json_hint);
+    const std::size_t raw_match =
+        context_match == std::numeric_limits<std::size_t>::max() ? out.size() : context_match;
+    auto copy = lookup.Find(output, {}, min_match, raw_match, depth, json_hint);
     if (!copy.tokens.empty()) {
       pending = ViewResume{copy.json, copy.start};
       proposed = copy.tokens.size();
       out = std::move(copy.tokens);
     }
+  }
+
+  template <class Lookup, class Guard>
+  bool DraftFromSlot(std::vector<int>& out, Lookup& raw, Guard& guard, int max_copy, int lookup_min,
+                     bool has_neural, std::size_t completion_tokens, bool json_hint) {
+    const bool probe_raw = guard.ShouldProbe(has_neural);
+    if (!probe_raw && !HasResume()) return false;
+    const int min_m = guard.EffectiveMinMatch(lookup_min, has_neural);
+    int raw_match_len = 0;
+    if (probe_raw) {
+      auto copy = raw.CopySuffixDraftWithMatch(max_copy, min_m);
+      out = std::move(copy.tokens);
+      raw_match_len = copy.match_len;
+    }
+    std::array<int, 64> view_tail;
+    const std::size_t tail_n = raw.OutputTail(completion_tokens, view_tail);
+    DraftInto(out, {view_tail.data(), tail_n}, std::size_t(min_m), std::size_t(max_copy), json_hint,
+              std::size_t(raw_match_len));
+    return true;
   }
 
   void ObserveAccepted(std::size_t accepted) noexcept {
