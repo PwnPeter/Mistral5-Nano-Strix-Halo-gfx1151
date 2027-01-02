@@ -207,13 +207,57 @@ class Constraint {
   }
   // The legal prefix of a draft chain; the state is the same after the call.
   int WalkDrafts(std::span<const int> drafts) {
+    const size_t limit = std::min(drafts.size(), size_t(kConstraintRollback));
     int legal = 0;
-    for (const int token : drafts) {
-      if (!Accept(token)) break;
+    for (size_t i = 0; i < limit; ++i) {
+      if (!Accept(drafts[i])) break;
       ++legal;
     }
     Rollback(legal);
     return legal;
+  }
+  // If exactly one vocabulary token is currently legal while armed, returns it; otherwise nullopt.
+  // Reuses probe_mask_ (zero per-step heap allocations) and exits on the second set bit.
+  std::optional<int> ForcedToken() {
+    if (!Armed() || Terminated()) return std::nullopt;
+    FillMask(probe_mask_);
+    int forced = -1;
+    for (size_t w = 0; w < probe_mask_.size(); ++w) {
+      const uint32_t bits = probe_mask_[w];
+      if (!bits) continue;
+      if (forced >= 0 || (bits & (bits - 1u)) != 0u) return std::nullopt;
+      const int tok = int(w * 32 + size_t(__builtin_ctz(bits)));
+      if (tok >= vocab_) return std::nullopt;
+      forced = tok;
+    }
+    return forced >= 0 ? std::optional<int>(forced) : std::nullopt;
+  }
+  // Appends up to `max_tokens` uniquely forced tokens after hypothetical `prefix` into `out`.
+  // Always rolls back every provisional transition (including on exceptions) and stays within kConstraintRollback.
+  int ProposeForced(int max_tokens, std::vector<int>& out, std::span<const int> prefix = {}) {
+    if (max_tokens <= 0 || prefix.size() >= size_t(kConstraintRollback)) return 0;
+    const int room = std::min(max_tokens, kConstraintRollback - int(prefix.size()));
+    struct RollbackGuard {
+      Constraint& self;
+      int accepted = 0;
+      ~RollbackGuard() {
+        if (accepted > 0) self.Rollback(accepted);
+      }
+    } guard{*this};
+    for (const int tok : prefix) {
+      if (!Accept(tok)) return 0;
+      ++guard.accepted;
+    }
+    int added = 0;
+    while (added < room && Armed() && !Terminated()) {
+      const auto tok = ForcedToken();
+      if (!tok || *tok == stop_ || !Accept(*tok)) break;
+      ++guard.accepted;
+      out.push_back(*tok);
+      ++added;
+      if (Terminated()) break;
+    }
+    return added;
   }
   // The legal tokens now, as 32-bit words.
   void FillMask(std::vector<uint32_t>& words) {
@@ -295,6 +339,7 @@ class Constraint {
   bool dead_end_ = false;
   double last_fill_us_ = -1.0;
   std::vector<uint8_t> history_;
+  std::vector<uint32_t> probe_mask_;
 };
 
 // Builds the request's constraint (compile, cache). Throws ConstraintError with a fixed message.
@@ -577,6 +622,15 @@ inline int CutDrafts(Constraint& c, std::vector<int>& drafts) {
   drafts.resize(size_t(legal));
   c.counts.cut_drafts += cut;
   return cut;
+}
+
+// Rank-free legal-prefix callback for linear neural draft chains (used via DecodeRow::trim_drafts).
+inline int TrimConstraintDrafts(void* ctx, std::span<const int> drafts) {
+  if (!ctx || drafts.empty()) return int(drafts.size());
+  auto& c = *static_cast<Constraint*>(ctx);
+  const int legal = c.WalkDrafts(drafts);
+  c.counts.cut_drafts += int(drafts.size()) - legal;
+  return legal;
 }
 
 // The verified tokens of one proposal of a constrained request (input: the last token, then the drafts): row r's

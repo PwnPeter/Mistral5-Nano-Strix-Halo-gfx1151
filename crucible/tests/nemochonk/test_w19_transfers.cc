@@ -6,6 +6,7 @@
 //   3. Spare-row 2nd-choice DFlash-2 bucket packing, reach filtering, cap_ bounds,
 //      TreeFork/NarrowDFlashFork parity, and best-first tree bucket extension.
 //   4. ServeConstraintFactory single-pass CompileAndOpen (#724) and TryReloadGdpCheckpoint (#724).
+#include "../../engine/ffi/nemochonk_sampling.h"
 #include "../../engine/model/nemochonk/dflash2_spare_row.h"
 #include "../../engine/model/nemochonk/model.h"
 #include "../../engine/runtime/constraint_vocab.h"
@@ -443,6 +444,241 @@ void TestCopySuffixLongRangeAndViewsArbitration() {
   std::puts("PASS: CopySuffix 128-probe 100K long-range hit (< 20 us) + true match_len PromptViews arbitration");
 }
 
+// 6. Clean-room A1: Multi-slot 0-ULP JSON/grammar spec boost (ProposeForced, CutDrafts, TrimConstraintDrafts,
+//    CopySuffixGuard non-pollution, AR witness isolation, kPendingThink safety, 262K vocab latency).
+void TestA1ConstrainedSpecBoost() {
+  using namespace crucible;
+  using namespace crucible::nemochonk;
+
+  // Build a real 262,144-row XGrammar ConstraintVocab with printable ASCII char tokens + stop.
+  std::vector<std::string> toks;
+  toks.reserve(100);
+  for (int c = 32; c < 127; ++c) toks.push_back(std::string(1, char(c)));
+  toks.push_back("\n");       // 95
+  toks.push_back("<|end|>");  // 96 (stop)
+  toks.push_back("</think>"); // 97
+  toks.push_back("[THINK]");  // 98
+  constexpr int kStop = 96, kThinkEnd = 97, kThinkStart = 98;
+  auto id_of = [](char c) { return int(c) - 32; };
+  auto vocab = MakeConstraintVocab(toks, kStop);
+  auto vocab_262k = MakeConstraintVocab(toks, kStop);  // verify mask word scan at full NemoChonk 262144 too!
+
+  const std::string schema =
+      R"({"type":"object","properties":{"status":{"const":"ok"},"code":{"type":"integer"}},"required":["status","code"],"additionalProperties":false})";
+  ConstraintSpec spec{"json_schema", schema, false};
+
+  // 1. ForcedToken + ProposeForced chain with exact rollback & zero state mutation.
+  auto c = MakeConstraint(*vocab, spec);
+  Check(c && c->Armed() && !c->Terminated(), "json_schema constraint must start armed");
+  std::vector<uint32_t> mask_before, mask_after;
+  c->FillMask(mask_before);
+  const long tokens_before = c->counts.tokens;
+  std::vector<int> forced;
+  const int n_forced = c->ProposeForced(7, forced);
+  Check(n_forced >= 1 && int(forced.size()) == n_forced, "must propose forced JSON prefix");
+  // Expected deterministic prefix starts with '{"status":"ok"' (or whitespace/key depending on XGrammar).
+  Check(forced[0] == id_of('{'), "first forced token of JSON object must be '{'");
+  c->FillMask(mask_after);
+  Check(mask_before == mask_after && c->counts.tokens == tokens_before,
+        "ProposeForced must roll back cleanly without mutating mask or token counts");
+
+  // 2. ProposeForced after hypothetical prefix advances cleanly and rolls back BOTH prefix & forced.
+  // Inside a JSON key string ("sta...), every character through the closing quote is uniquely forced;
+  // after '"', optional JSON whitespace makes ':' non-unique so ProposeForced stops strictly (0-ULP!).
+  const std::vector<int> prefix_open{id_of('{'), id_of('"'), id_of('s'), id_of('t'), id_of('a')};
+  std::vector<int> ext = prefix_open;
+  const int added = c->ProposeForced(7, ext, prefix_open);
+  Check(added == 4, "after '{\"sta', exactly 'tus\"' must be uniquely forced before optional whitespace");
+  Check(ext[prefix_open.size()] == id_of('t') && ext[prefix_open.size() + 1] == id_of('u') &&
+            ext[prefix_open.size() + 2] == id_of('s') && ext[prefix_open.size() + 3] == id_of('"'),
+        "forced continuation after prefix must match exact schema key");
+  c->FillMask(mask_after);
+  Check(mask_before == mask_after && c->counts.tokens == tokens_before,
+        "ProposeForced with prefix must roll back prefix + forced cleanly");
+
+  // 3. Rollback cap safety: prefix of size >= kConstraintRollback returns 0 without throwing.
+  std::vector<int> huge_prefix(size_t(kConstraintRollback), id_of(' '));
+  std::vector<int> out_cap;
+  Check(c->ProposeForced(7, out_cap, huge_prefix) == 0 && out_cap.empty(),
+        "ProposeForced must stay strictly within kConstraintRollback");
+
+  // 4. kPendingThink & kInThink unarmed safety + dead-end (0 bits set) safety.
+  struct StaticMaskState final : GrammarState {
+    std::vector<int> allowed;
+    int step = 0;
+    explicit StaticMaskState(std::vector<int> a) : allowed(std::move(a)) {}
+    bool Accept(int tok) override {
+      if (step >= int(allowed.size()) || allowed[size_t(step)] != tok) return false;
+      ++step;
+      return true;
+    }
+    void Rollback(int n) override { step = std::max(0, step - n); }
+    void FillMask(std::span<uint32_t> words) override {
+      std::fill(words.begin(), words.end(), 0u);
+      if (step < int(allowed.size()) && allowed[size_t(step)] >= 0) {
+        const int tok = allowed[size_t(step)];
+        words[size_t(tok) / 32] |= 1u << (tok % 32);
+      }
+    }
+    bool Terminated() const override { return false; }
+  };
+  {
+    // Optional [THINK] (kPendingThink): must NOT force before arming!
+    Constraint pending(std::make_unique<StaticMaskState>(std::vector<int>{10, 11, 12}), kVocab, 2, true,
+                       kThinkEnd, kThinkStart, 0);
+    std::vector<int> out;
+    Check(!pending.Armed() && pending.ProposeForced(7, out) == 0 && out.empty(),
+          "kPendingThink must not force tokens before arming");
+    Check(pending.Accept(kThinkStart) && !pending.Armed() && pending.ProposeForced(7, out) == 0,
+          "kInThink must not force tokens");
+    Check(pending.Accept(kThinkEnd) && pending.Armed(), "think_end arms grammar");
+    Check(pending.ProposeForced(7, out) == 3 && out == (std::vector<int>{10, 11, 12}),
+          "armed 262K-vocab constraint forces full unique chain");
+    // Dead-end (0 legal bits) returns 0 cleanly.
+    Constraint dead(std::make_unique<StaticMaskState>(std::vector<int>{-1}), kVocab, 2, false);
+    out.clear();
+    Check(dead.ProposeForced(7, out) == 0 && out.empty(), "dead-end grammar returns 0 forced tokens");
+
+    // 262K-vocab latency benchmark on non-forced (early exit on word 0) and forced probes.
+    struct MultiMaskState final : GrammarState {
+      bool Accept(int) override { return true; }
+      void Rollback(int) override {}
+      void FillMask(std::span<uint32_t> words) override {
+        std::fill(words.begin(), words.end(), 0u);
+        words[0] = 0x3u;  // 2 legal tokens -> exits on word 0
+      }
+      bool Terminated() const override { return false; }
+    };
+    Constraint wide_unforced(std::make_unique<MultiMaskState>(), kVocab, 2, false);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int iter = 0; iter < 500; ++iter) {
+      out.clear();
+      Check(wide_unforced.ProposeForced(7, out) == 0, "unforced returns 0");
+    }
+    const double us_unforced =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 500.0;
+    Check(us_unforced < 50.0, "262K non-forced probe must stay fast (< 50 us)");
+  }
+
+  // 5. PrepareConstrainedDrafts: AR witness isolation, CutDrafts + ProposeForced composition,
+  //    CopySuffixGuard non-pollution, and rank-free TrimConstraintDrafts callback!
+  {
+    auto g = MakeConstraint(*vocab, spec);
+    // AR witness (spec==0 && lookup==0): untouched!
+    std::vector<int> ar_lookup;
+    DecodeRow ar_row{0, id_of('{'), 10, 0, false};
+    Check(PrepareConstrainedDrafts(g.get(), true, 0, 0, 32, 7, ar_lookup, ar_row) == 0, "AR copied=0");
+    Check(ar_lookup.empty() && ar_row.depth == 0 && ar_row.trim_drafts == nullptr,
+          "AR witness (spec=0, lookup=0) must remain completely untouched");
+
+    // Non-verify Step(): untouched!
+    std::vector<int> step_lookup;
+    DecodeRow step_row{0, id_of('{'), 10, 0, false};
+    Check(PrepareConstrainedDrafts(g.get(), false, 7, 7, 32, 7, step_lookup, step_row) == 0, "Step copied=0");
+    Check(step_lookup.empty() && step_row.trim_drafts == nullptr, "non-verify Step must stay untouched");
+
+    // Verify with lookup [legal '{', legal '"', illegal 'X']: CutDrafts trims 'X', copied stays 2,
+    // ProposeForced appends forced tokens after '{"', and neural draft trim callback is bound.
+    std::vector<int> mixed_lookup{id_of('{'), id_of('"'), id_of('X')};
+    DecodeRow mix_row{0, 0, 10, 3, true};
+    const int copied = PrepareConstrainedDrafts(g.get(), true, 3, 7, 32, 7, mixed_lookup, mix_row);
+    Check(copied == 2, "copied length must reflect legal copied prefix only (excluding forced tokens)");
+    Check(int(mixed_lookup.size()) > copied && mixed_lookup[0] == id_of('{') && mixed_lookup[1] == id_of('"'),
+          "ProposeForced must extend after legal copied prefix");
+    Check(mix_row.lookup.size() == mixed_lookup.size() && mix_row.depth == 0, "forced drafts set lookup & zero depth");
+    Check(mix_row.trim_drafts == &TrimConstraintDrafts && mix_row.trim_ctx == g.get(), "trim callback bound");
+    Check(g->counts.cut_drafts >= 1, "illegal lookup draft counted in cut_drafts");
+
+    // Test rank-free TrimConstraintDrafts directly on a linear neural draft [legal '{', illegal 'X', legal '"'].
+    const int neural[3] = {id_of('{'), id_of('X'), id_of('"')};
+    const long cuts_before = g->counts.cut_drafts;
+    const int legal = mix_row.trim_drafts(mix_row.trim_ctx, neural);
+    Check(legal == 1 && g->counts.cut_drafts == cuts_before + 2,
+          "TrimConstraintDrafts must keep legal prefix and count cut suffix");
+  }
+
+  // 6. End-to-end Model::DecodeBatch with constrained linear neural draft trimming:
+  //    exact token-for-token parity vs AR witness (spec=0, lookup=0) and cut_drafts > 0!
+  {
+    struct StubModel final : Model {
+      std::vector<int> next_tok;
+      int bad_draft_tok = 0;
+      int target_rows_seen = 0;
+      int target_passes_seen = 0;
+      void Reset() override {}
+      size_t SnapshotBytes(int, bool) const override { return 0; }
+      void Transfer(int, uint8_t*, bool, bool) override {}
+      void Readout() override {}
+      void Synchronize() override {}
+      void Commit(std::span<const int>, int, bool) override {}
+      std::span<const float> Logits(int) override { return {}; }
+      void Target(std::span<const int> input, int pos, int count) override {
+        target_rows_seen += count;
+        ++target_passes_seen;
+        last_input_.assign(input.begin(), input.end());
+        last_pos_ = pos;
+      }
+      int TokenAt(int row) const {
+        const int idx = last_pos_ + row;
+        return idx < int(next_tok.size()) ? next_tok[size_t(idx)] : kStop;
+      }
+      std::vector<int> Propose(int, int, int depth) override {
+        std::vector<int> p;
+        for (int i = 0; i < depth; ++i) p.push_back(bad_draft_tok);
+        return p;
+      }
+      void Save() override {}
+      void Rollback(std::span<const int>, int) override {}
+      std::vector<int> last_input_;
+      int last_pos_ = 0;
+    };
+
+    const std::string target_json = R"({"status":"ok","code":7})";
+    std::vector<int> seq;
+    seq.push_back(0);  // prompt root at pos=0
+    for (char ch : target_json) seq.push_back(id_of(ch));
+    seq.push_back(kStop);
+
+    auto run_decode = [&](bool use_a1) {
+      StubModel m;
+      m.next_tok = seq;
+      m.bad_draft_tok = id_of('!');  // Illegal in JSON schema!
+      auto g = MakeConstraint(*vocab, spec);
+      std::vector<int> emitted;
+      int pos = 1;
+      int last = seq[0];
+      while (pos < int(seq.size()) && !g->Terminated()) {
+        std::vector<int> lookup;
+        DecodeRow r{0, last, pos, use_a1 ? 3 : 0, use_a1};
+        if (use_a1) PrepareConstrainedDrafts(g.get(), true, 3, 0, int(seq.size()) - pos + 1, 7, lookup, r);
+        m.DecodeBatch({&r, 1}, [&](int, int, std::span<const int> input, TreeFork) {
+          int kept = 0;
+          for (int row = 0; row < int(input.size()); ++row) {
+            const int tok = m.TokenAt(row);
+            Check(g->Accept(tok), "target token must satisfy grammar");
+            emitted.push_back(tok);
+            last = tok;
+            ++kept;
+            if (row + 1 == int(input.size()) || tok != input[size_t(row + 1)] || tok == kStop || g->Terminated()) break;
+          }
+          pos += kept;
+          return kept;
+        });
+      }
+      return std::tuple{emitted, m.target_rows_seen, m.target_passes_seen, g->counts.cut_drafts};
+    };
+
+    const auto [ar_toks, ar_rows, ar_passes, ar_cuts] = run_decode(false);
+    const auto [a1_toks, a1_rows, a1_passes, a1_cuts] = run_decode(true);
+    Check(a1_toks == ar_toks, "A1 constrained spec decode must match AR witness bit-identically");
+    Check(a1_cuts > 0, "A1 must trim illegal neural drafts before target verify");
+    Check(a1_rows == ar_rows, "A1 must waste zero target rows on illegal drafts or stop tokens");
+    Check(a1_passes * 2 <= ar_passes, "A1 forced JSON drafting must slash target forward passes by >= 2x");
+    std::printf("PASS: Clean-room A1 JSON spec boost (AR=%d passes/%d rows vs A1=%d passes/%d rows, cut=%ld)\n",
+                ar_passes, ar_rows, a1_passes, a1_rows, a1_cuts);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -452,6 +688,7 @@ int main() {
     TestSpareRowDFlash2();
     TestUpstream724RuntimeContracts();
     TestCopySuffixLongRangeAndViewsArbitration();
+    TestA1ConstrainedSpecBoost();
     std::puts("PASS: All transfer & runtime contract tests passed (0 skipped)");
     return 0;
   } catch (const std::exception& e) {

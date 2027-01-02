@@ -2,6 +2,7 @@
 #pragma once
 #include "../model/nemochonk/model.h"
 #include "../model/nemochonk/schema.h"
+#include "../runtime/constraint.h"
 #include "../runtime/sampling_penalty.h"
 #include <bit>
 
@@ -154,5 +155,27 @@ inline std::optional<int> PacketDraw(const Packet& p, const sampling::Options& o
   if (adjusted<peak) return std::nullopt;
   if (race.wide) return WideDraw(std::move(candidates),peak,p.tail,race,o,position);
   return sampling::FromCandidates(std::move(candidates),o).KeyedSample(o.seed,position);
+}
+
+// Grammar-aware draft trimming, uniquely-forced token drafting, and neural draft filter binding.
+// Strictly gated on verify && (req_spec > 0 || req_lookup > 0) so AR witnesses stay untouched.
+// Returns legal copied prefix length so forced tokens never credit CopySuffixGuard or PromptViews.
+inline int PrepareConstrainedDrafts(Constraint* grammar, bool verify, int req_spec, int req_lookup, int remaining,
+                                    int row_limit, std::vector<int>& lookup_out, DecodeRow& row) {
+  int copied = int(lookup_out.size());
+  if (!grammar || !verify || (req_spec <= 0 && req_lookup <= 0) || remaining <= 1) return copied;
+  if (!lookup_out.empty()) {
+    CutDrafts(*grammar, lookup_out);
+    copied = int(lookup_out.size());
+  }
+  const int cap = std::min({row_limit, std::max(req_spec, req_lookup), remaining - 1, kLookupRows - 1});
+  if (grammar->Armed() && !grammar->Terminated() && int(lookup_out.size()) < cap) {
+    grammar->ProposeForced(cap - int(lookup_out.size()), lookup_out, lookup_out);
+  }
+  row.lookup = lookup_out;
+  if (!lookup_out.empty()) row.depth = 0;
+  row.trim_drafts = &TrimConstraintDrafts;
+  row.trim_ctx = grammar;
+  return copied;
 }
 }  // namespace crucible::nemochonk

@@ -110,6 +110,9 @@ struct DecodeRow {
   int tail_batch = 0;      // C2 and C3 histories are independent of each other and C4.
   float tail_ema = kDraftRateStart;
   bool use_mtp_draft = false;  // Only for a thinking turn with both caches live.
+  // Optional rank-free legal-prefix filter for linear neural draft chains (null for unconstrained).
+  int (*trim_drafts)(void* ctx, std::span<const int> drafts) = nullptr;
+  void* trim_ctx = nullptr;
 };
 
 // Price only MTP rows. Lookups own at most one row, unavailable slots
@@ -312,8 +315,12 @@ class Model {
         const int depth=std::min(r.depth,3);
         auto proposal = Propose(r.token,r.pos,depth);
         if (proposal.empty() || int(proposal.size())>depth) throw std::runtime_error("invalid MTP proposal length");
+        if (r.trim_drafts) {
+          const int legal = std::clamp(r.trim_drafts(r.trim_ctx, proposal), 0, int(proposal.size()));
+          proposal.resize(size_t(legal));
+        }
         input.insert(input.end(),proposal.begin(),proposal.end());
-        Save();
+        if (input.size() > 1) Save();
       }
       auto verify=[&] {
         RouteDumpBufferScope dump_scope(*this, RouteDumpEnabled() && input.size() > 1);

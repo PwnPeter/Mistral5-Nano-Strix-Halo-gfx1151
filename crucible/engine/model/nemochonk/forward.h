@@ -2292,7 +2292,7 @@ class Network final : public Model {
   void BuildDFlashQ2Screen();
   void LaunchDmtpStep0(int token, int pos);
   void DraftDFlash2One(int slot_idx, int anchor_token, int pos, int max_d, int route_k, bool allow_tree,
-                       bool run_dmtp, std::vector<int>& out_input, DFlashTreeFork& out_fork);
+                       bool run_dmtp, std::vector<int>& out_input, DFlashTreeFork& out_fork, bool allow_alts = true);
   // True batched multi-slot DFlash2 drafting (C = 2..8): reads drafter & ScreenHead weights ONCE across all C slots!
   void DraftDFlash2Batch(const std::vector<dflash2_gpu::BatchSlotDesc>& descs, int route_k,
                          std::vector<dflash2_gpu::DraftLinearOut>& out_slots, bool ragged_batch = false);

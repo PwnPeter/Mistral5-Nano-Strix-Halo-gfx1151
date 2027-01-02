@@ -198,12 +198,19 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
         const int lane = order[i];
         const auto& row = rows[size_t(lane)];
         const float ema = (row.tail_batch == active && !row.budgeted) ? row.tail_ema : row.c4_ema;
-        int at = i;
+        int at = i, raw_n = 0;
+        float raw_leads[3]{};
         for (int j = 0; j < 3 && i < count[j]; ++j) {
           if (!(steps[at].lead >= 0) || unsigned(steps[at].token) >= kVocab) break;
-          cand_toks[size_t(lane)][size_t(j)] = steps[at].token;
-          planner.Add(size_t(lane), LogisticLeadAccept(steps[at].lead, j, ema));
+          cand_toks[size_t(lane)][size_t(raw_n)] = steps[at].token;
+          raw_leads[raw_n++] = steps[at].lead;
           at += count[j];
+        }
+        if (row.trim_drafts && raw_n > 0) {
+          raw_n = std::clamp(row.trim_drafts(row.trim_ctx, {cand_toks[size_t(lane)].data(), size_t(raw_n)}), 0, raw_n);
+        }
+        for (int j = 0; j < raw_n; ++j) {
+          planner.Add(size_t(lane), LogisticLeadAccept(raw_leads[j], j, ema));
         }
       }
       const auto chosen = planner.Choose();
@@ -231,6 +238,11 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
         if (action!=DraftAction::Continue) break;
         at+=count[j];
       }
+      const auto& row = rows[order[i]];
+      if (row.trim_drafts && w.count > 1) {
+        const int legal = std::clamp(row.trim_drafts(row.trim_ctx, {w.input + 1, size_t(w.count - 1)}), 0, w.count - 1);
+        w.count = 1 + legal;
+      }
     }
     return;
   }
@@ -251,6 +263,14 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
     for (int i=0;i<p.count;++i) {
       auto& w=windows[order[i]];
       w.input[w.count++]=p.tokens[i];
+    }
+  }
+  for (int i = 0; i < count[0]; ++i) {
+    const auto& row = rows[order[i]];
+    auto& w = windows[order[i]];
+    if (row.trim_drafts && w.count > 1) {
+      const int legal = std::clamp(row.trim_drafts(row.trim_ctx, {w.input + 1, size_t(w.count - 1)}), 0, w.count - 1);
+      w.count = 1 + legal;
     }
   }
 }
@@ -404,7 +424,7 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
       for (int step=0;step<r.depth;++step) rank(step,step==1 ? 2 : 1);
       Buffer::Fetch(&chain,&a->chain,sizeof(chain));
     }
-    const auto window=PlanTree2(r.token,[&](int step,int) {
+    auto window=PlanTree2(r.token,[&](int step,int) {
           if (lazy) {
             rank(step,1);
             Buffer::Fetch(&chain.choices[step],&a->chain.choices[step],sizeof(DraftPair));
@@ -416,8 +436,13 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
             Buffer::Fetch(&chain,&a->chain,sizeof(chain));
           }
           return std::pair{chain.choices[1],chain.choices[kTreeDepth]};
-        },r.depth,std::min(cap_-r.pos,TreeRows(r.depth)),true,
+        },r.depth,std::min(cap_-r.pos,TreeRows(r.depth)),r.trim_drafts == nullptr,
         native_ ? (!wave7::budget && TuneNemoRows() ? .65f : kNativeBar) : 1);
+    if (r.trim_drafts && !window.fork.Branched() && window.count > 1) {
+      const int legal = std::clamp(
+          r.trim_drafts(r.trim_ctx, {window.tokens.data() + 1, size_t(window.count - 1)}), 0, window.count - 1);
+      window.count = 1 + legal;
+    }
     if (route_dump_.Enabled()) {
       struct RestoreDump {
         Network& n;
@@ -588,7 +613,8 @@ inline void Network::LaunchDmtpStep0(int token, int pos) {
 }
 
 inline void Network::DraftDFlash2One(int slot_idx, int anchor_token, int pos, int max_d, int route_k, bool allow_tree,
-                                     bool run_dmtp, std::vector<int>& out_input, DFlashTreeFork& out_fork) {
+                                     bool run_dmtp, std::vector<int>& out_input, DFlashTreeFork& out_fork,
+                                     bool allow_alts) {
   const auto& g = dflash_geom_;
   const auto& w = dflash_gpu_->Weights();
   const auto& ws = dflash_gpu_->Ws();
@@ -638,7 +664,7 @@ inline void Network::DraftDFlash2One(int slot_idx, int anchor_token, int pos, in
       out_input.assign(tree.tokens.begin(), tree.tokens.begin() + tree.count);
       out_fork = tree.fork;
     } else {
-      dflash2_gpu::ApplyLinearWithSpareAlts(anchor_token, max_d, lin_out, /*allow_alts=*/true, out_input, out_fork);
+      dflash2_gpu::ApplyLinearWithSpareAlts(anchor_token, max_d, lin_out, allow_alts, out_input, out_fork);
     }
     return;
   }
@@ -673,7 +699,7 @@ inline void Network::DraftDFlash2One(int slot_idx, int anchor_token, int pos, in
                                   ws.sel_linear_out, nullptr);
     dflash2_gpu::DraftLinearOut lin_out{};
     Buffer::Fetch(&lin_out, ws.sel_linear_out, sizeof(lin_out));
-    dflash2_gpu::ApplyLinearWithSpareAlts(anchor_token, max_d, lin_out, !exact_, out_input, out_fork);
+    dflash2_gpu::ApplyLinearWithSpareAlts(anchor_token, max_d, lin_out, allow_alts && !exact_, out_input, out_fork);
   }
 }
 
@@ -821,7 +847,13 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
         ran_dmtp = wave16::dmtp_seed && hybrid_on && r.mtp && !exact_ && metadata_.Data() && have_prior &&
                    FuseDecode(1) && dflash_gpu_->DmtpMode() != 0;
         if (ran_dmtp) LaunchDmtpStep0(r.token, r.pos);
-        DraftDFlash2One(r.slot, r.token, r.pos, planned_d, r.route.top_k, /*allow_tree=*/true, ran_dmtp, input, fork);
+        DraftDFlash2One(r.slot, r.token, r.pos, planned_d, r.route.top_k, /*allow_tree=*/r.trim_drafts == nullptr,
+                        ran_dmtp, input, fork, /*allow_alts=*/r.trim_drafts == nullptr);
+        if (r.trim_drafts && !fork.Branched() && input.size() > 1) {
+          const int legal = std::clamp(
+              r.trim_drafts(r.trim_ctx, std::span<const int>(input).subspan(1)), 0, int(input.size()) - 1);
+          input.resize(size_t(1 + legal));
+        }
       }
     }
     const int M = int(input.size());
@@ -1002,6 +1034,14 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
   std::vector<dflash2_gpu::DraftLinearOut> batch_out;
   if (!draft_descs.empty()) {
     DraftDFlash2Batch(draft_descs, max_route_k, batch_out, use_ragged);
+    for (size_t bi = 0; bi < draft_row_indices.size(); ++bi) {
+      const auto& r = rows[draft_row_indices[bi]];
+      int avail = std::clamp(batch_out[bi].count, 0, std::min(draft_descs[bi].max_d, kLookupRows - 1));
+      if (r.trim_drafts && avail > 0) {
+        avail = std::clamp(r.trim_drafts(r.trim_ctx, {batch_out[bi].tokens, size_t(avail)}), 0, avail);
+      }
+      batch_out[bi].count = avail;
+    }
     if (use_ragged) {
       NemoRaggedDFlashPlan plan{};
       for (size_t bi = 0; bi < draft_row_indices.size(); ++bi) {

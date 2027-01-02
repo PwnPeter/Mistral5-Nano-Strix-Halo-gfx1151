@@ -1552,8 +1552,8 @@ class NemoSession final : public ffi::SessionBackend {
     return Guard([&] {
       auto start = Clock::now();
       std::array<DecodeRow,kMaxSlots> rows;
-      std::array<std::vector<int>,kMaxSlots> matches;
-      std::array<std::vector<int>,kMaxSlots> committed;
+      std::array<std::vector<int>,kMaxSlots> matches, committed;
+      std::array<int,kMaxSlots> copied_lens{};
       const int limit=model_.DecodeRows()/int(ids.size())-1;
       std::array<Events,kMaxSlots> events;
 #ifdef __HIPCC__
@@ -1591,6 +1591,8 @@ class NemoSession final : public ffi::SessionBackend {
         rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
                    draft_ && (s.request.spec || s.cache.live),matches[i],route,
                    s.phase.phase == sampling::Phase::Thinking || (hybrid_ && s.dflash_phase.thinking)};
+        copied_lens[i] = PrepareConstrainedDrafts(
+            s.grammar.get(), verify, s.request.spec, s.request.lookup, remaining, limit, matches[i], rows[i]);
         if (hybrid_ && ids.size()==1 && s.dflash_phase.thinking && rows[i].depth>0) {
           rows[i].use_mtp_draft=true;
           rows[i].depth=std::min(kTreeDepth,rows[i].depth);
@@ -1602,8 +1604,8 @@ class NemoSession final : public ffi::SessionBackend {
         const auto before=s.progress.draft_accepted;
         const int from=s.cursor;
         const int kept=Accept(s,events[i],offset,input,fork,paged_ ? &committed[i] : nullptr);
-        s.views.ObserveAccepted(size_t(std::max(0, kept - 1)));
-        s.copy_suffix.Observe(int(rows[i].lookup.size()), std::max(0, kept - 1), s.request.spec > 0);
+        const int cp = std::min(copied_lens[i], int(rows[i].lookup.size())), acc = std::min(std::max(0, kept - 1), cp);
+        s.views.ObserveAccepted(size_t(acc)); s.copy_suffix.Observe(cp, acc, s.request.spec > 0);
         NoteRoute(s,from,rows[i].route.NonNative());
         if (model_.HasDFlash() && s.dflash_lineage.valid) {
           s.dflash_lineage.routes = s.routes;
