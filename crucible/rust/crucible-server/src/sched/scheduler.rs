@@ -8,6 +8,11 @@ pub const DECODE_MAX_SECONDS: f64 = 0.25;
 pub const BURST_DRAIN_MAX_SECONDS: f64 = 1.5;
 /// Prompt length ceiling (tokens) eligible for short-prefill burst draining and multi-slot prefill batching.
 pub const BURST_SHORT_ROWS: i64 = 1024;
+/// Bounded extra decode deadline (seconds) to flush a single tiny final prefill tail chunk before an
+/// established decode step so the waiting prompt emits its first token and joins the next packed batch.
+pub const TAIL_FLUSH_GRACE_SECONDS: f64 = 0.08;
+/// Maximum remaining prefill rows eligible for completion-aligned tail-flush.
+pub const TAIL_FLUSH_ROWS: i64 = 256;
 /// server/batch_scheduler.py: AGING_FACTOR
 pub const AGING_FACTOR: f64 = 2.0;
 /// server/batch_scheduler.py: AGING_FLOOR_SECONDS
@@ -73,6 +78,8 @@ pub struct PendingPrefill {
     pub progress_credit_s: f64,
     /// A think-cap continuation: its client already has the turn's first token.
     pub continuation: bool,
+    /// True while vision encoder slices remain; a single prefill command runs one slice rather than finishing TTFT.
+    pub has_encoder_work: bool,
 }
 
 impl PendingPrefill {
@@ -86,6 +93,7 @@ impl PendingPrefill {
             last_progress_at: None,
             progress_credit_s: 0.0,
             continuation: false,
+            has_encoder_work: false,
         }
     }
 }
@@ -109,6 +117,10 @@ pub struct ChooseOptions {
     pub burst_short_rows: i64,
     /// True when every ready decoder has just completed prefill in the current burst (no established stream waiting).
     pub burst_fresh: bool,
+    /// Bounded extra decode deadline when the next scheduled prefill is a tiny final tail chunk (0 disables).
+    pub tail_flush_grace: f64,
+    /// Maximum remaining tokens eligible for completion-aligned prefill tail-flush (0 disables).
+    pub tail_flush_rows: i64,
 }
 
 impl Default for ChooseOptions {
@@ -120,6 +132,8 @@ impl Default for ChooseOptions {
             burst_drain_max: BURST_DRAIN_MAX_SECONDS,
             burst_short_rows: BURST_SHORT_ROWS,
             burst_fresh: false,
+            tail_flush_grace: TAIL_FLUSH_GRACE_SECONDS,
+            tail_flush_rows: TAIL_FLUSH_ROWS,
         }
     }
 }
@@ -144,15 +158,32 @@ pub fn choose_with(
     if pending.is_empty() {
         return if ready.is_empty() { None } else { Some(Action::Step(ready.to_vec())) };
     }
+    let candidate = next_prefill(now, pending, rate, options.aging, options.aging_floor);
     let has_short_burst = options.burst_fresh
         && options.burst_short_rows > 0
         && pending.iter().any(|item| !item.continuation && item.remaining <= options.burst_short_rows);
-    let decode_bound =
-        if has_short_burst { options.burst_drain_max.max(options.decode_max) } else { options.decode_max };
+    let has_tail_flush = !has_short_burst
+        && options.tail_flush_rows > 0
+        && options.tail_flush_grace.is_finite()
+        && options.tail_flush_grace > 0.0
+        && pending.iter().any(|item| {
+            item.request_id == candidate
+                && !item.continuation
+                && !item.has_encoder_work
+                && item.remaining > 0
+                && item.remaining <= options.tail_flush_rows
+        });
+    let decode_bound = if has_short_burst {
+        options.burst_drain_max.max(options.decode_max)
+    } else if has_tail_flush {
+        options.decode_max + options.tail_flush_grace
+    } else {
+        options.decode_max
+    };
     if !ready.is_empty() && now - last_step >= decode_bound {
         return Some(Action::Step(ready.to_vec()));
     }
-    Some(Action::Prefill(next_prefill(now, pending, rate, options.aging, options.aging_floor)))
+    Some(Action::Prefill(candidate))
 }
 
 /// server/batch_scheduler.py: packed_mode with the default leave.
@@ -327,6 +358,36 @@ mod tests {
         assert_eq!(choose_with(10.0, &[1, 2], &short_pending, 9.6, 1000.0, established), Some(Action::Step(vec![1, 2])));
         let long_pending = [pp(5, 4096, 9.0)];
         assert_eq!(choose_with(10.0, &[1, 2], &long_pending, 9.6, 1000.0, fresh), Some(Action::Step(vec![1, 2])));
+    }
+
+    #[test]
+    fn test_completion_aligned_prefill_tail_flush_bounded_and_selective() {
+        let established = ChooseOptions { burst_fresh: false, ..Default::default() };
+        // Established decoders at 0.28s (> 0.25s decode_max, < 0.33s tail_flush grace):
+        // a tiny <= 256-row final prefill tail flushes so it emits TTFT and joins the next packed batch.
+        let tail = [pp(5, 192, 9.0), pp(6, 4096, 9.0)];
+        assert_eq!(choose_with(10.0, &[1, 2, 3], &tail, 9.72, 1000.0, established), Some(Action::Prefill(5)));
+        // Past decode_max + tail_flush_grace (0.33s), decoders preempt unconditionally (zero starvation).
+        assert_eq!(choose_with(10.0, &[1, 2, 3], &tail, 9.66, 1000.0, established), Some(Action::Step(vec![1, 2, 3])));
+        // Continuations never receive tail-flush grace (decode_max still preempts them).
+        let cont_tail = [cont(6, 26, 9.0)];
+        assert_eq!(choose_with(10.0, &[1, 2], &cont_tail, 9.72, 1000.0, established), Some(Action::Step(vec![1, 2])));
+        // Pending vision encoder slices need more than one step to emit TTFT, so no tail-flush grace.
+        let mut enc_tail = pp(7, 128, 9.0);
+        enc_tail.has_encoder_work = true;
+        assert_eq!(choose_with(10.0, &[1, 2], &[enc_tail], 9.72, 1000.0, established), Some(Action::Step(vec![1, 2])));
+        // Non-finite grace never starves decoders.
+        let inf_grace = ChooseOptions { tail_flush_grace: f64::INFINITY, ..established };
+        assert_eq!(choose_with(10.0, &[1, 2, 3], &tail, 9.72, 1000.0, inf_grace), Some(Action::Step(vec![1, 2, 3])));
+        // When an overdue long prompt wins next_prefill over a short tail, decoders must NOT wait for it.
+        let overdue_long = [pp(5, 16_384, 0.0), pp(6, 128, 39.0)];
+        assert_eq!(
+            choose_with(40.0, &[1, 2], &overdue_long, 39.72, 1000.0, established),
+            Some(Action::Step(vec![1, 2]))
+        );
+        // Zero tail_flush_rows disables tail flush completely.
+        let disabled = ChooseOptions { tail_flush_rows: 0, ..established };
+        assert_eq!(choose_with(10.0, &[1, 2, 3], &tail, 9.72, 1000.0, disabled), Some(Action::Step(vec![1, 2, 3])));
     }
 
     #[test]

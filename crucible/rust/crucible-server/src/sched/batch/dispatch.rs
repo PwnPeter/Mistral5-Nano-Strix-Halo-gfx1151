@@ -10,7 +10,7 @@ use crate::sched::job::SchedJob;
 use crate::sched::lines;
 use crate::sched::scheduler::{
     choose_with, encoder_rows, interleave_passes, packed_mode, Action, ChooseOptions, PendingPrefill,
-    BURST_SHORT_ROWS, ENCODER_SLICE_BAND,
+    BURST_SHORT_ROWS, ENCODER_SLICE_BAND, TAIL_FLUSH_ROWS,
 };
 use crate::sched::sync::lock;
 use crucible_chat::Value;
@@ -127,6 +127,7 @@ impl Batch {
                     last_progress_at: entry.last_prefill_at,
                     progress_credit_s: entry.credit_since_prefill_s,
                     continuation: entry.job.after.is_some() || entry.already_emitted > 0,
+                    has_encoder_work: entry.vision_slices > 0,
                     ..PendingPrefill::new(*id, rem, entry.admitted_at)
                 }
             })
@@ -433,7 +434,8 @@ impl Batch {
         let pending = self.release_together(self.pending_prefills());
         let burst_fresh = !ready.is_empty() && ready.iter().all(|id| !self.active[id].stepped);
         let burst_short_rows = self.prefill_rows.filter(|g| *g >= 64).map_or(0, |g| g.min(BURST_SHORT_ROWS));
-        let options = ChooseOptions { burst_fresh, burst_short_rows, ..Default::default() };
+        let tail_flush_rows = self.prefill_rows.filter(|g| *g >= 64).map_or(0, |g| (g / 2).min(TAIL_FLUSH_ROWS));
+        let options = ChooseOptions { burst_fresh, burst_short_rows, tail_flush_rows, ..Default::default() };
         let now = self.mono();
         let nano_tail = self.nano_tail(&ready, &pending);
         // A slow step can exceed the normal decode deadline. The interleaved chunk already gives
