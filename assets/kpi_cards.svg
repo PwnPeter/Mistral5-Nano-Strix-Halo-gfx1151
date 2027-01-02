@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="1100" height="156" viewBox="0 0 1100 156">
-  <title>Prompt 100K: 2,806 tok/s · Decode (1 user): 70.9 tok/s · Decode (4 users): 167.8 tok/s · 100K Context: 81.9 tok/s</title>
+  <title>Prompt 100K: 2,814 tok/s · Decode (1 user): 71.0 tok/s · Decode (4 users): 168.1 tok/s · 100K Context: 82.0 tok/s</title>
   <g fill="#161b22" stroke="#30363d" stroke-width="1">
     <rect x="0.5" y="6.5" width="262" height="143" rx="12"/>
     <rect x="279.5" y="6.5" width="262" height="143" rx="12"/>
@@ -20,16 +20,16 @@
       <text x="857" y="38">100K Context</text>
     </g>
     <g font-size="35" font-weight="700" fill="#f0f6fc">
-      <text x="20" y="86">2,806<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="299" y="86">70.9<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="578" y="86">167.8<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="857" y="86">81.9<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="20" y="86">2,814<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="299" y="86">71.0<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="578" y="86">168.1<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="857" y="86">82.0<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
     </g>
     <g font-size="11.5" font-weight="500">
-      <text x="20" y="122" fill="#3fb950">3,069 peak @ 25.6K &#183; 2,815 4&#215;100K</text>
-      <text x="299" y="122" fill="#3fb950">82.8 code &#183; 194.6 edit &#183; 105.9 JSON</text>
-      <text x="578" y="122" fill="#58a6ff">MTP &#8596; DFlash-2 + CopySuffix (24 s boot)</text>
-      <text x="857" y="122" fill="#58a6ff">100% native &#183; 0.83 s Pixtral vision</text>
+      <text x="20" y="122" fill="#3fb950">3,098 peak @ 25.6K &#183; 2,911 @ 51.2K</text>
+      <text x="299" y="122" fill="#3fb950">82.9 code &#183; 194.7 edit &#183; 106.1 JSON</text>
+      <text x="578" y="122" fill="#58a6ff">165.3 C8 &#183; MTP &#8596; DFlash-2 (22 s boot)</text>
+      <text x="857" y="122" fill="#58a6ff">100% native &#183; 0.80 s Pixtral vision</text>
     </g>
   </g>
 </svg>

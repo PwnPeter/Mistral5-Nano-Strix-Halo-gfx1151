@@ -1,4 +1,4 @@
-# Build & Verification Guide — Mistral 5 Nano 95B (`gfx1151`, v1.7.0)
+# Build & Verification Guide — Mistral 5 Nano 95B (`gfx1151`, v1.8.0)
 
 ## 1. Prerequisites
 
@@ -14,8 +14,8 @@
 ./build_fedora.sh --plan --tests
 
 # Build release serving image + GPU verification image (Podman default; set CONTAINER_ENGINE=docker for Docker)
-TAG=localhost/mistral5-nano-gfx1151:v1.7.0 BUILD_JOBS=4 ./build_fedora.sh --tests
-CONTAINER_ENGINE=docker TAG=mistral5-nano-gfx1151:v1.7.0 BUILD_JOBS=4 ./build_fedora.sh --tests
+TAG=localhost/mistral5-nano-gfx1151:v1.8.0 BUILD_JOBS=4 ./build_fedora.sh --tests
+CONTAINER_ENGINE=docker TAG=mistral5-nano-gfx1151:v1.8.0 BUILD_JOBS=4 ./build_fedora.sh --tests
 ```
 
 Verify static repository invariants without touching any GPU:
@@ -36,7 +36,7 @@ podman run --rm --network=none \
   --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --security-opt seccomp=unconfined \
   -v /path/to/model:/models:ro \
-  localhost/mistral5-nano-gfx1151:v1.7.0-tests \
+  localhost/mistral5-nano-gfx1151:v1.8.0-tests \
   bash -lc '
     python3 /src/tools/kernel_regs.py check-spills --strict /build/lib/libcrucible_nemochonk.so && \
     ./nemochonk_native_head_gpu && \
@@ -47,18 +47,18 @@ podman run --rm --network=none \
   '
 ```
 
-Expected v1.7.0 gates: `0` GPU test failures across all suites (`24/24` runnable binaries including `RaBitQ 0 ULP`, `ScreenBoundKernel 0 ULP`, `nemochonk_dflash2_gpu`, and `nemochonk_tree_gpu /models`), `0` VGPR/SGPR spills and `0` private scratch across `1,028` kernels (`21/21` ISA checks PASS), `93/93` CTest host tests passing (`0` skipped), `1,720/1,720` Rust unit tests passing (`106` `crucible-chat` + `1,614` `crucible-server`, `0` ignored), `108/108` Python invariants passing, and exact 262,144-vocab PPL `PASS` (`prose top-5 99.93%`, `code top-5 100.00%`, `code median KL 0.000333`).
+Expected `v1.8.0` gates: `0` GPU test failures across all suites (`24/24` standalone GPU suites + real-weight `nemochonk_tree_gpu /models` `8/8` parity), `0` VGPR/SGPR spills and `0` private scratch across `1,028` kernels (`21/21` ISA checks PASS, `BlockAttnMerge*` at `13` VGPRs, `4× ds_load_b128` in `PixtralWmmaKernel`), `93/93` CTest host tests passing (`0` skipped), `1,761/1,761` Rust unit, formal listener replay, and integration tests passing (`0` ignored), `159/159` Python tests passing (`0` skipped), and exact 262,144-vocab PPL `PASS` (`prose top-5 99.93%`, `code top-5 100.00%`, `code median KL 0.000333`).
 
 ## 4. Launch Serving Container (Podman & Docker — MTP or Zero-Latency DFlash-2 Hybrid)
 
-**Podman — Default MTP mode** (zero extra weights, `66.4 GiB` base, `167.8 C4`, `82.8 code`, `194.6` CopySuffix edit, `0.83 s` vision):
+**Podman — Default MTP mode** (zero extra weights, `66.4 GiB` base, `168.1 C4`, `82.9 code`, `194.7` CopySuffix edit, `22 s` boot):
 
 ```bash
 podman run --rm --name mistral5-nano \
   --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --ipc=host --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
   -v /path/to/model:/models:ro \
-  localhost/mistral5-nano-gfx1151:v1.7.0 \
+  localhost/mistral5-nano-gfx1151:v1.8.0 \
   /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
   --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check
 ```
@@ -70,12 +70,12 @@ docker run --rm --name mistral5-nano \
   --device /dev/kfd --device /dev/dri --group-add video --group-add render \
   --ipc=host --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
   -v /path/to/model:/models:ro \
-  mistral5-nano-gfx1151:v1.7.0 \
+  mistral5-nano-gfx1151:v1.8.0 \
   /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
   --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check
 ```
 
-**Podman — Zero-Latency DFlash-2 Hybrid mode** (`69.4 GiB` base, `24 s` direct BF16 boot, automatic 24K+ long-ctx MTP handoff, `0.87 s` cold / `0.34–0.36 s` warm / `0.17 s` no-think vision):
+**Podman — Zero-Latency DFlash-2 Hybrid mode** (`69.4 GiB` base, direct BF16 loader, 10/15-split long-window DFlash-2, `168.0 C4`, `165.3 C8` Tree, `1.70 s` 672×672 vision):
 
 ```bash
 podman run --rm --name mistral5-nano \
@@ -83,7 +83,7 @@ podman run --rm --name mistral5-nano \
   --ipc=host --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
   -v /path/to/model:/models:ro \
   -v /path/to/dflash2:/dflash:ro \
-  localhost/mistral5-nano-gfx1151:v1.7.0 \
+  localhost/mistral5-nano-gfx1151:v1.8.0 \
   /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
   --dflash /dflash --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check
 ```

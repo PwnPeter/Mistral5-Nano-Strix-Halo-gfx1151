@@ -32,12 +32,12 @@
   <text x="28" y="110" font-size="10.5" font-weight="600" letter-spacing="0.6" fill="#8b949e">100% NATIVE WEIGHTS</text>
 
   <text x="254" y="136.5" text-anchor="end" font-size="12.5" font-weight="600" fill="#f0f6fc">This Engine &#183; MTP (Native)</text>
-  <rect x="270" y="122" width="248.4" height="20" rx="4" fill="#3fb950"/>
-  <text x="528.4" y="136.5" font-size="12.5"><tspan font-weight="600" fill="#f0f6fc">82.8 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" font-weight="500" fill="#56d364">code (194.6 edit &#183; 167.8 C4)</tspan></text>
+  <rect x="270" y="122" width="248.7" height="20" rx="4" fill="#3fb950"/>
+  <text x="528.7" y="136.5" font-size="12.5"><tspan font-weight="600" fill="#f0f6fc">82.9 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" font-weight="500" fill="#56d364">code (194.7 edit &#183; 168.1 C4)</tspan></text>
 
   <text x="254" y="170.5" text-anchor="end" font-size="12.5" font-weight="600" fill="#f0f6fc">This Engine &#183; DFlash-2 Hybrid</text>
-  <rect x="270" y="156" width="240.3" height="20" rx="4" fill="#58a6ff"/>
-  <text x="520.3" y="170.5" font-size="12.5"><tspan font-weight="600" fill="#f0f6fc">80.1 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" font-weight="500" fill="#6cb6ff">code (24 s boot &#183; 0.87 s vision)</tspan></text>
+  <rect x="270" y="156" width="240.9" height="20" rx="4" fill="#58a6ff"/>
+  <text x="520.9" y="170.5" font-size="12.5"><tspan font-weight="600" fill="#f0f6fc">80.3 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" font-weight="500" fill="#6cb6ff">code (165.3 C8 &#183; 163.5 100K C4)</tspan></text>
 
   <text x="254" y="204.5" text-anchor="end" font-size="12.5" fill="#c9d1d9">libosmos v0.39.2</text>
   <rect x="270" y="190" width="191.4" height="20" rx="4" fill="#6e7681"/>
