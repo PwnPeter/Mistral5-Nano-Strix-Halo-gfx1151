@@ -301,8 +301,9 @@ inline void Network::TeachBatch(std::span<const DecodeRow> rows,const gpu::Windo
   }
   const int m=p.count;
   if (!m) return;
-  if (wave9::route && BudgetC4(int(rows.size()), DecodeRows(),
-                               native_ && !exact_ && (!HasDFlash() || (wave16::batch_mtp_gate && DFlashHybrid()))))
+  if (wave9::route && m <= gpu::kMaxC4Rows &&
+      BudgetC4(int(rows.size()), DecodeRows(),
+               native_ && !exact_ && (!HasDFlash() || (wave16::batch_mtp_gate && DFlashHybrid()))))
     gpu::StageC4Draft(DevicePass(),p);
   else Buffer::Upload(DevicePass(),&p,sizeof(p));
   if (FuseDecode(m))

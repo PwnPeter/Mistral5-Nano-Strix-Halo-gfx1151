@@ -62,8 +62,8 @@ static_assert(TreeRows(kTreeDepth)<=kLookupRows);
 // ragged mode allows each lane up to min(kLookupRows - 1, rows - active) before per-slot packing
 // enforces active + reserved_lookup + sum(neural_drafts) <= rows.
 inline int BatchDFlashDepth(int active, int rows = kPackedRows, bool ragged = false) {
-  if (active <= 0 || active > 8) return 0;
-  if (ragged) return std::min({kLookupRows - 1, dflash::kBlockRows - 1, std::max(0, rows - active)});
+  if (active <= 0 || active > 8 || rows <= active) return 0;
+  if (ragged) return std::min({kLookupRows - 1, dflash::kBlockRows - 1, rows - active});
   return std::min(dflash::kBlockRows - 1, rows / active - 1);
 }
 
