@@ -26,7 +26,7 @@ This product includes software developed as part of the Crucible project
 (https://github.com/jaedync/crucible-strix-halo, Apache License 2.0, including
 upstream PRs #596, #603, #612, #626, #630, #641, #665, #670, #671, #682, #689,
 #707, #718, #720, #721, #723, #724, #725, #726, #727, #728, #731, #733, #734,
-#735, #736, #737, #738, #739, #740, #743, and #747 through commit 112c1960).
+#735, #736, #737, #738, #739, #740, #743, #747, #749, #753, #755, #756, and #758).
 
 SGLang
 ------
@@ -57,14 +57,18 @@ vision_gpu.h), adaptive multi-session BatchVerifyPlanner (verify_plan.h), and
 per-request isolated PromptViews copy drafter (prompt_views.h) adapt code from:
 - https://github.com/strigid-ai/strigid (commits 157f9f66 / 60be216 / 823fe7d v0.8.0, MIT License)
 - https://github.com/gufo-org/gufo (commits 84676202 / a8c1d60 #2704 / 7e72f6f #2725, MIT License)
+- https://github.com/franzmoca/muse-glimmer-gufo-extension (commit d13081140a, MIT License; confidence-based per-request ragged verification heuristic in verify_plan.h)
+- https://github.com/jesdga95/basalt (commits b964be0f90..450076d75e, MIT License; request-local rename-aware CopySuffix cursor & lookahead in draft_policy.h)
 
-The following MIT License applies to ExLlamaV3, Strigid, and gufo:
+The following MIT License applies to ExLlamaV3, Strigid, gufo, muse-glimmer-gufo-extension, and basalt:
 
 MIT License
 
 Copyright (c) 2025 Turboderp
 Copyright (c) 2026 gufo contributors
 Copyright (c) 2026 Strigid contributors
+Copyright (c) 2026 muse-glimmer-gufo-extension contributors
+Copyright (c) 2026 basalt contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
