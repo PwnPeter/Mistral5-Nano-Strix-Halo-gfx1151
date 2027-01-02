@@ -667,7 +667,7 @@ void TestA1ConstrainedSpecBoost() {
     // Test rank-free TrimConstraintDrafts directly on a linear neural draft [legal '{', illegal 'X', legal '"'].
     const int neural[3] = {id_of('{'), id_of('X'), id_of('"')};
     const long cuts_before = g->counts.cut_drafts;
-    const int legal = mix_row.trim_drafts(mix_row.trim_ctx, neural);
+    const int legal = mix_row.trim_drafts(mix_row.trim_ctx, std::span<const int>(neural));
     Check(legal == 1 && g->counts.cut_drafts == cuts_before + 2,
           "TrimConstraintDrafts must keep legal prefix and count cut suffix");
 
@@ -703,7 +703,7 @@ void TestA1ConstrainedSpecBoost() {
       round.Select(0, order, steps, [&](int i, int tok) { chosen[size_t(i)].push_back(tok); },
                    [&](int i, int tok) {
                      const int t[1] = {tok};
-                     return c4_rows[size_t(i)].trim_drafts(c4_rows[size_t(i)].trim_ctx, t) == 1;
+                     return c4_rows[size_t(i)].trim_drafts(c4_rows[size_t(i)].trim_ctx, std::span<const int>(t)) == 1;
                    });
       Check(chosen[0].empty() && chosen[1].size() == 1 && chosen[1][0] == id_of('{') && !round.lane[0].live,
             "P1-05 C4Round::Select must reject illegal lane and give its row to legal peer");

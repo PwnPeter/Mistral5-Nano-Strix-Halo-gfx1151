@@ -340,7 +340,7 @@ struct Check {
 // Windows and draft trees of the DFlash2 path over the native weights. Two slots with the same text must stay equal to the
 // bit: the logits, the state of the network and the state of the drafter, whatever the shape of their passes.
 void CheckDFlash(Network& net,Check& check,const std::string& root,std::span<uint8_t> state) {
-  setenv("CRUCIBLE_DRAFT_CHAIN","adaptive=0",1);  // Always the largest tree.
+  setenv("CRUCIBLE_DRAFT_CHAIN","adaptive=0,ragged=0",1);  // Always the largest tree and uniform 8-row two-slot batch.
   net.LoadDFlash(root+"/dflash",true);
   net.Select(0);
   net.SetRace({0,0,0,true});
