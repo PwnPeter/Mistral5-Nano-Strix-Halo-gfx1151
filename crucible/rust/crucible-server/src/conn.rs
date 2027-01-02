@@ -5,7 +5,7 @@
 //! feedparser (compat32) of Python 3.14. Limits: a request line of 65536 bytes (414), header lines of 65536 bytes
 //! and 99 headers (431).
 use crate::error::Fail;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::Duration;
 
@@ -373,6 +373,19 @@ pub trait Conn: Send {
         permit.grow(n as u64)?;
         self.read_body(n)
     }
+    /// Read and discard up to `limit` bytes of a refused request body within `timeout`.
+    fn drain_body(&mut self, mut limit: usize, timeout: Duration) {
+        let deadline = crate::pyval::monotonic() + timeout.as_secs_f64();
+        while limit > 0 {
+            if crate::pyval::monotonic() >= deadline {
+                return;
+            }
+            match self.read_body(limit.min(1 << 16)) {
+                Ok(chunk) if !chunk.is_empty() => limit = limit.saturating_sub(chunk.len()),
+                _ => return,
+            }
+        }
+    }
     /// The client address (client_address[0]), or None.
     fn client_address(&self) -> Option<String>;
     /// A stderr write of the server (log_message), in this process or the test process.
@@ -599,6 +612,28 @@ impl Conn for TcpConn {
         })
     }
 
+    fn drain_body(&mut self, mut limit: usize, timeout: Duration) {
+        let prev_timeout = self.stream.read_timeout().ok().flatten();
+        let deadline = std::time::Instant::now() + timeout;
+        let mut buf = [0u8; 8192];
+        while limit > 0 {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() || self.stream.set_read_timeout(Some(remaining)).is_err() {
+                break;
+            }
+            let want = limit.min(buf.len());
+            match self.reader.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => limit -= n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = self.stream.set_read_timeout(prev_timeout);
+    }
+
     fn client_address(&self) -> Option<String> {
         self.peer.clone()
     }
@@ -774,5 +809,17 @@ mod tests {
         assert_eq!(h.content_type(), "application/json");
         let h = Headers::new(vec![("Content-Type".into(), "json".into())]);
         assert_eq!(h.content_type(), "text/plain");
+    }
+
+    #[test]
+    fn drain_body_restores_previous_socket_read_timeout() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut conn = TcpConn::new(listener.accept().unwrap().0, Box::new(|_| {})).unwrap();
+        let expected = Duration::from_secs(30);
+        assert_eq!(conn.stream.read_timeout().unwrap(), Some(expected));
+        client.write_all(b"abcd").unwrap();
+        conn.drain_body(4, Duration::from_millis(50));
+        assert_eq!(conn.stream.read_timeout().unwrap(), Some(expected));
     }
 }

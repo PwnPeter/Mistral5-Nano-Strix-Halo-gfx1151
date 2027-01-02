@@ -27,7 +27,8 @@ pub use retry::RETRY_ROOM_FLOOR;
 
 pub const END_OF_TURN_KEPT: [i64; 2] = [16, 4];
 pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
-pub const DRAIN_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+pub const DRAIN_LIMIT_BYTES: u64 = 64 * 1024;
+pub const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 pub const MESSAGES_PATH: &str = "/v1/messages";
 pub const RESPONSES_PATH: &str = "/v1/responses";
 pub const LOGGED_PATHS: [&str; 14] = [
@@ -146,8 +147,19 @@ pub fn next_event(
     Ok(event)
 }
 
+struct CancelOnDrop(Vec<JobRef>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        for job in &self.0 {
+            job.cancel();
+        }
+    }
+}
+
 pub struct Handler<'s> {
     pub service: &'s Service,
+    cancel_on_drop: CancelOnDrop,
     pub wire: Wire,
     pub req: Incoming,
     pub output: Option<CompletionResponse>,
@@ -186,6 +198,7 @@ impl<'s> Handler<'s> {
     pub fn new(service: &'s Service, wire: Wire, req: Incoming) -> Handler<'s> {
         Handler {
             service,
+            cancel_on_drop: CancelOnDrop(Vec::new()),
             wire,
             req,
             output: None,
@@ -208,6 +221,7 @@ impl<'s> Handler<'s> {
         if let Some(group) = &self.group {
             group.add(&job);
         }
+        self.cancel_on_drop.0.push(job.clone());
         self.wire.jobs.push(job);
     }
 
@@ -254,6 +268,7 @@ impl<'s> Handler<'s> {
         }
         self.output = None;
         self.wire.jobs.clear();
+        self.cancel_on_drop.0.clear();
     }
 
     /// The method alone, as an invoke() test calls do_POST: an unexpected failure goes to the caller.
@@ -267,6 +282,7 @@ impl<'s> Handler<'s> {
         };
         self.output = None;
         self.wire.jobs.clear();
+        self.cancel_on_drop.0.clear();
         result
     }
 
@@ -369,8 +385,8 @@ impl<'s> Handler<'s> {
                 headers.push(("Retry-After".into(), "1".into()));
             }
             let r = self.wire.send_json(error.status, &body, &headers);
-            if r.is_ok() {
-                self.discard_body();
+            if r.is_ok() && !matches!(error.status, 401 | 403) {
+                self.discard_sent_body();
             }
             r
         };
@@ -488,24 +504,27 @@ impl<'s> Handler<'s> {
         self.wire.send_json(200, &Value::Dict(body), &[])
     }
 
-    /// SH-2: read the rest of a refused body before the close.
+    /// GET already released its read deadline. A refused Expect client will not send a body.
+    fn discard_sent_body(&mut self) {
+        let expect = self.req.headers.as_ref().and_then(|h| h.get("Expect"));
+        if self.req.command == "POST" && !expect.is_some_and(|value| value.eq_ignore_ascii_case("100-continue")) {
+            self.discard_body();
+        }
+    }
+
+    /// SH-2: read the rest of a refused body before the close, bounded by size and time.
     fn discard_body(&mut self) {
         if self.body_read {
             return;
         }
         self.body_read = true;
-        let Some(mut length) = declared_length(self.req.headers.as_ref()) else { return };
+        let Some(length) = declared_length(self.req.headers.as_ref()) else { return };
         if length > DRAIN_LIMIT_BYTES {
             return;
         }
         // A refusal during growth leaves only the unread suffix, not another full body.
-        length = length.saturating_sub(self.body_consumed as u64);
-        while length > 0 {
-            match self.wire.conn.read_body(length.min(1 << 16) as usize) {
-                Ok(chunk) if !chunk.is_empty() => length -= chunk.len() as u64,
-                _ => return,
-            }
-        }
+        let remaining = (length as usize).saturating_sub(self.body_consumed);
+        self.wire.conn.drain_body(remaining, DRAIN_TIMEOUT);
     }
 
     fn read_body(&mut self) -> Res<Value> {
