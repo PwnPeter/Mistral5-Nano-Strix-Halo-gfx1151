@@ -625,11 +625,14 @@ struct NemoSlotViews {
   ViewLookup lookup;
   std::optional<ViewResume> pending;
   std::size_t proposed = 0;
+  std::vector<int> draft_buf;
 
   void Reset() {
     lookup.Clear();
     pending.reset();
     proposed = 0;
+    draft_buf.clear();
+    if (draft_buf.capacity() < 8) draft_buf.reserve(8);
   }
 
   void Start(std::span<const int> prompt, const std::shared_ptr<const TekkenViewVocab>& vocab) {
@@ -651,21 +654,20 @@ struct NemoSlotViews {
     if (!copy.tokens.empty()) {
       pending = ViewResume{copy.json, copy.start};
       proposed = copy.tokens.size();
-      out = std::move(copy.tokens);
+      out.assign(copy.tokens.begin(), copy.tokens.end());
     }
   }
 
   template <class Lookup, class Guard>
   bool DraftFromSlot(std::vector<int>& out, Lookup& raw, Guard& guard, int max_copy, int lookup_min,
                      bool has_neural, std::size_t completion_tokens, bool json_hint) {
+    out.clear();
     const bool probe_raw = guard.ShouldProbe(has_neural);
     if (!probe_raw && !HasResume()) return false;
     const int min_m = guard.EffectiveMinMatch(lookup_min, has_neural);
     int raw_match_len = 0;
     if (probe_raw) {
-      auto copy = raw.CopySuffixDraftWithMatch(max_copy, min_m);
-      out = std::move(copy.tokens);
-      raw_match_len = copy.match_len;
+      raw_match_len = raw.CopySuffixDraftInto(out, max_copy, min_m);
     }
     std::array<int, 64> view_tail;
     const std::size_t tail_n = raw.OutputTail(completion_tokens, view_tail);

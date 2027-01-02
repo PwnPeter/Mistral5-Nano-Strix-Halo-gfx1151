@@ -2,12 +2,14 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
@@ -509,32 +511,70 @@ class LookupIndex {
     return Find(kMatchLimit, -1, kCopySuffixProbeLimit, min_, false, kCopySuffixMaxComparisons).length;
   }
 
+  // Zero-allocation CopySuffix drafter writing directly into caller-owned `out` buffer.
+  // Returns match length (> 0 on hit, 0 on miss) and sets `out_len` to written token count.
+  int CopySuffixProposeInto(std::span<int> out, int& out_len, int min_match,
+                            int max_probes = kCopySuffixProbeLimit,
+                            int max_match = kMatchLimit,
+                            int max_comparisons = kCopySuffixMaxComparisons) const noexcept {
+    out_len = 0;
+    const int depth = std::min<int>(int(out.size()), kMatchLimit);
+    const int need = std::max(min_match, min_);
+    if (depth <= 0 || max_probes <= 0 || LiveSize() <= size_t(need)) return 0;
+    const int lim = std::max(max_match, need);
+    const auto dst = out.first(size_t(depth));
+    if (!renames_.prompt) {
+      const auto match = Find(lim, -1, max_probes, need, false, max_comparisons);
+      if (match.end < 0 || match.length < need) return 0;
+      const size_t period = total_len_ - size_t(match.end);
+      for (int i = 0; i < depth; ++i) dst[size_t(i)] = ring_[(size_t(match.end) + size_t(i) % period) & mask_];
+      out_len = depth;
+      return match.length;
+    }
+    const auto at = [this](size_t q) noexcept -> int { return ring_[q & mask_]; };
+    if (cursor_.next != 0 && cursor_.next >= window_start_ && cursor_.next < total_len_ && cursor_.match >= need) {
+      const int n = ReadRename(cursor_, renames_, at, window_start_, total_len_, dst);
+      if (n > 0) {
+        out_len = n;
+        return std::min(cursor_.match, lim);
+      }
+    }
+    const auto match = Find(lim, -1, max_probes, need, false, max_comparisons);
+    if (match.end < int64_t(window_start_) || match.length < need || size_t(match.end) >= total_len_) return 0;
+    const RenameCursor seeded{size_t(match.end), match.length, -1, 0};
+    const int n = ReadRename(seeded, renames_, at, window_start_, total_len_, dst);
+    if (n <= 0) return 0;
+    out_len = n;
+    return match.length;
+  }
+
+  // Zero-reallocation overload writing into a caller-owned vector (retains capacity across steps).
+  int CopySuffixDraftInto(std::vector<int>& out, int max_draft, int min_match,
+                          int max_probes = kCopySuffixProbeLimit,
+                          int max_match = kMatchLimit,
+                          int max_comparisons = kCopySuffixMaxComparisons) const {
+    std::array<int, kCopySuffixMaxDraft> buf{};
+    const int cap = std::clamp(max_draft, 0, kCopySuffixMaxDraft);
+    int len = 0;
+    const int mlen = CopySuffixProposeInto({buf.data(), size_t(cap)}, len, min_match, max_probes, max_match,
+                                           max_comparisons);
+    out.assign(buf.data(), buf.data() + len);
+    return mlen;
+  }
+
   // Bounded-probe & bounded-comparison (< 20 us even on 100K+ repetitive prompts) CPU CopySuffix drafter.
   // When MarkPrompt() is active, follows request-local learned prompt renames across cursor continuations.
   CopySuffixMatch CopySuffixPropose(int max_draft, int min_match,
                                     int max_probes = kCopySuffixProbeLimit,
                                     int max_match = kMatchLimit,
                                     int max_comparisons = kCopySuffixMaxComparisons) const {
-    const int depth = std::min(max_draft, kMatchLimit);
-    const int need = std::max(min_match, min_);
-    if (depth <= 0 || max_probes <= 0 || LiveSize() <= size_t(need)) return {};
-    const int lim = std::max(max_match, need);
-    if (!renames_.prompt) {
-      const auto match = Find(lim, -1, max_probes, need, false, max_comparisons);
-      if (match.end < 0 || match.length < need) return {};
-      return {Copy(match, depth), match.length};
-    }
-    const auto at = [this](size_t q) noexcept -> int { return ring_[q & mask_]; };
-    if (cursor_.next != 0 && cursor_.next >= window_start_ && cursor_.next < total_len_ && cursor_.match >= need) {
-      auto out = ReadRename(cursor_, renames_, at, window_start_, total_len_, depth);
-      if (!out.empty()) return {std::move(out), std::min(cursor_.match, lim)};
-    }
-    const auto match = Find(lim, -1, max_probes, need, false, max_comparisons);
-    if (match.end < int64_t(window_start_) || match.length < need || size_t(match.end) >= total_len_) return {};
-    const RenameCursor seeded{size_t(match.end), match.length, -1, 0};
-    auto out = ReadRename(seeded, renames_, at, window_start_, total_len_, depth);
-    if (out.empty()) return {};
-    return {std::move(out), match.length};
+    std::array<int, kMatchLimit> buf{};
+    const int cap = std::clamp(max_draft, 0, kMatchLimit);
+    int len = 0;
+    const int mlen = CopySuffixProposeInto({buf.data(), size_t(cap)}, len, min_match, max_probes, max_match,
+                                           max_comparisons);
+    if (len <= 0) return {};
+    return {std::vector<int>(buf.data(), buf.data() + len), mlen};
   }
 
   CopySuffixMatch CopySuffixDraftWithMatch(int max_draft, int min_match,
@@ -551,7 +591,7 @@ class LookupIndex {
                                          int max_probes = kCopySuffixProbeLimit,
                                          int max_match = kMatchLimit,
                                          int max_comparisons = kCopySuffixMaxComparisons) const {
-    const int depth = std::min(max_draft, kMatchLimit);
+    const int depth = std::clamp(max_draft, 0, kMatchLimit);
     const int need = std::max(min_match, min_);
     const size_t base = total_len_;
     const size_t total = base + extra.size();
@@ -560,14 +600,14 @@ class LookupIndex {
     const int lim = std::max(max_match, need);
     const auto at = [&](size_t q) noexcept -> int { return q < base ? ring_[q & mask_] : extra[q - base]; };
     if (extra.empty()) return CopySuffixPropose(depth, need, max_probes, lim, max_comparisons);
+    std::array<int, kMatchLimit> buf{};
+    const auto dst = std::span<int>(buf.data(), size_t(depth));
     if (!renames_.prompt) {
       const auto m = FindWithExtra(at, min_valid, total, lim, max_probes, need, max_comparisons);
       if (m.end < int64_t(min_valid) || m.length < need || size_t(m.end) >= total) return {};
-      std::vector<int> out;
-      out.reserve(size_t(depth));
       const size_t period = total - size_t(m.end);
-      for (int i = 0; i < depth; ++i) out.push_back(at(size_t(m.end) + size_t(i) % period));
-      return {std::move(out), m.length};
+      for (int i = 0; i < depth; ++i) dst[size_t(i)] = at(size_t(m.end) + size_t(i) % period);
+      return {std::vector<int>(buf.data(), buf.data() + depth), m.length};
     }
     RenameCursor look = cursor_;
     RenameState renames = renames_;
@@ -585,15 +625,15 @@ class LookupIndex {
       }
     }
     if (look.next != 0 && look.next >= min_valid && look.next < total && look.match >= need) {
-      auto out = ReadRename(look, renames, at, min_valid, total, depth);
-      if (!out.empty()) return {std::move(out), std::min(look.match, lim)};
+      const int n = ReadRename(look, renames, at, min_valid, total, dst);
+      if (n > 0) return {std::vector<int>(buf.data(), buf.data() + n), std::min(look.match, lim)};
     }
     const auto m = FindWithExtra(at, min_valid, total, lim, max_probes, need, max_comparisons);
     if (m.end < int64_t(min_valid) || m.length < need || size_t(m.end) >= total) return {};
     const RenameCursor seeded{size_t(m.end), m.length, -1, 0};
-    auto out = ReadRename(seeded, renames, at, min_valid, total, depth);
-    if (out.empty()) return {};
-    return {std::move(out), m.length};
+    const int n = ReadRename(seeded, renames, at, min_valid, total, dst);
+    if (n <= 0) return {};
+    return {std::vector<int>(buf.data(), buf.data() + n), m.length};
   }
 
   std::vector<int> CopySuffixDraft(int max_draft, int min_match, int max_probes = kCopySuffixProbeLimit,
@@ -732,9 +772,9 @@ class LookupIndex {
 
   template <class At>
   static bool ExpectRename(RenameCursor& c, const RenameState& r, const At& at, size_t min_valid, size_t end,
-                           int& out_tok) noexcept {
+                           size_t prompt_stop, int& out_tok) noexcept {
     if (c.next < min_valid || c.next >= end) return false;
-    const size_t stop = std::min(end, r.prompt);
+    const size_t stop = std::min(end, prompt_stop);
     const bool enter = c.rename < 0 && c.next < stop;
     for (size_t i = 0, longest = 0; enter && i < kRenames; ++i) {
       const RenameEntry& x = r.kept[i];
@@ -752,9 +792,9 @@ class LookupIndex {
 
   template <class At>
   static bool FollowRename(RenameCursor& c, const RenameState& r, int token, const At& at, size_t min_valid,
-                           size_t end) noexcept {
+                           size_t end, size_t prompt_stop) noexcept {
     int expected = 0;
-    if (!ExpectRename(c, r, at, min_valid, end, expected) || expected != token) return false;
+    if (!ExpectRename(c, r, at, min_valid, end, prompt_stop, expected) || expected != token) return false;
     ++c.match;
     if (c.rename < 0) {
       ++c.next;
@@ -770,17 +810,20 @@ class LookupIndex {
   }
 
   template <class At>
-  static std::vector<int> ReadRename(RenameCursor c, const RenameState& r, const At& at, size_t min_valid, size_t end,
-                                     int depth) {
-    std::vector<int> out;
-    out.reserve(size_t(depth));
-    while (int(out.size()) < depth && c.next >= min_valid && c.next < end) {
+  static int ReadRename(RenameCursor c, const RenameState& r, const At& at, size_t min_valid, size_t end,
+                        std::span<int> out) noexcept {
+    int written = 0;
+    const int depth = int(out.size());
+    const size_t prompt_stop = std::min(end, r.prompt);
+    const auto vat = [&](size_t q) noexcept -> int { return q < end ? at(q) : out[q - end]; };
+    while (written < depth && c.next >= min_valid && c.next < end + size_t(written)) {
+      const size_t virtual_end = end + size_t(written);
       int tok = 0;
-      if (!ExpectRename(c, r, at, min_valid, end, tok)) break;
-      out.push_back(tok);
-      if (!FollowRename(c, r, tok, at, min_valid, end)) break;
+      if (!ExpectRename(c, r, vat, min_valid, virtual_end, prompt_stop, tok)) break;
+      out[size_t(written++)] = tok;
+      if (!FollowRename(c, r, tok, vat, min_valid, virtual_end + 1, prompt_stop)) break;
     }
-    return out;
+    return written;
   }
 
   template <class At>
@@ -841,7 +884,7 @@ class LookupIndex {
   static void AdvanceRename(RenameCursor& c, RenameState& r, const At& at, size_t min_valid, size_t pos) noexcept {
     if (c.next != 0 && (c.next < min_valid || c.next >= pos)) c = {};
     if (r.source != 0 && (r.source < min_valid || r.reply < min_valid)) r.source = 0;
-    while (c.next != 0 && !FollowRename(c, r, at(pos), at, min_valid, pos)) {
+    while (c.next != 0 && !FollowRename(c, r, at(pos), at, min_valid, pos, std::min(pos, r.prompt))) {
       if (c.rename >= 0) {
         r.kept[size_t(c.rename)].n_from = 0;
         c.rename = -1;
@@ -1063,14 +1106,19 @@ class LookupIndex {
     const auto& tag = use_short ? tag4_ : tag_;
     const int64_t min_valid_end = int64_t(window_start_ + size_t(anchor));
     const size_t live = cur_len - window_start_;
-    const bool full_scan = (probes >= int(live));
-    int hops_left = full_scan ? int(live) : std::max(probes * 4, 64);
+    const int live_int = int(std::min<size_t>(live, size_t(std::numeric_limits<int>::max())));
+    const bool full_scan = (probes >= live_int);
+    const int hops_cap = (probes > std::numeric_limits<int>::max() / 4)
+                             ? std::numeric_limits<int>::max()
+                             : std::max(probes * 4, 64);
+    int hops_left = full_scan ? live_int : hops_cap;
     int cmp_left = max_comparisons > 0 ? max_comparisons : std::numeric_limits<int>::max();
     Match best;
-    // Newest first. Check the entire suffix within the live window even on a hash hit.
-    for (int64_t end = buckets[b]; end >= min_valid_end && probes > 0 && hops_left-- > 0 && cmp_left > 0;
+    // Newest first. Skip future entries (>= cur_len) before charging hops_left so historical replay matches live Find.
+    for (int64_t end = buckets[b]; end >= min_valid_end && probes > 0 && hops_left > 0 && cmp_left > 0;
          end = prev[size_t(end) & mask_]) {
       if (end >= int64_t(cur_len)) continue;
+      --hops_left;
       if (tag[size_t(end) & mask_] != want_tag) continue;
       --probes;
       if (first >= 0 && ring_[size_t(end) & mask_] != first) continue;
@@ -1091,21 +1139,49 @@ class LookupIndex {
   template <class At>
   Match FindWithExtra(const At& at, size_t min_valid, size_t cur_len, int max_match, int probes, int req_min,
                       int max_comparisons) const noexcept {
-    if (cur_len <= min_valid + size_t(min_)) return {};
-    Match best;
+    if (cur_len <= min_valid + size_t(min_) || probes <= 0) return {};
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = cur_len - size_t(min_); i < cur_len; ++i)
+      h = (h ^ uint32_t(at(i))) * 1099511628211ull;
+    const size_t tmask = table_mask_ ? table_mask_ : (std::min(NextPow2(window_), kMaxBuckets) - 1);
+    const uint16_t b = uint16_t(h & tmask);
+    const uint32_t want_tag = uint32_t(h >> 32);
+    const size_t live = cur_len - min_valid;
+    const int live_int = int(std::min<size_t>(live, size_t(std::numeric_limits<int>::max())));
+    const bool full_scan = (probes >= live_int);
+    const int hops_cap = (probes > std::numeric_limits<int>::max() / 4)
+                             ? std::numeric_limits<int>::max()
+                             : std::max(probes * 4, 64);
+    int p_left = probes;
+    int hops_left = full_scan ? live_int : hops_cap;
     int cmp_left = max_comparisons > 0 ? max_comparisons : std::numeric_limits<int>::max();
+    Match best;
+    const size_t min_valid_end = min_valid + size_t(min_);
+    // 1. Hypothetical suffixes in [max(total_len_, min_valid_end), cur_len), newest first, matching Append+Find bucket/tag order.
+    const size_t extra_lo = std::max(total_len_, min_valid_end);
+    for (size_t end = cur_len; end-- > extra_lo && p_left > 0 && hops_left > 0 && cmp_left > 0;) {
+      uint64_t he = 1469598103934665603ull;
+      for (size_t i = end - size_t(min_); i < end; ++i)
+        he = (he ^ uint32_t(at(i))) * 1099511628211ull;
+      if (uint16_t(he & tmask) != b) continue;
+      --hops_left;
+      if (uint32_t(he >> 32) != want_tag) continue;
+      --p_left;
+      const int avail = int(std::min<size_t>(size_t(max_match), end - min_valid));
+      int length = 0;
+      while (length < avail && cmp_left-- > 0 && at(end - size_t(length) - 1) == at(cur_len - size_t(length) - 1)) {
+        ++length;
+      }
+      if (length < req_min || length <= best.length) continue;
+      best = {int64_t(end), length};
+      if (length == max_match) return best;
+    }
+    // 2. Stored history in [min_valid_end, total_len_), continuing with remaining probes/hops/comparisons.
     if (!ring_.empty() && total_len_ > window_start_ + size_t(min_)) {
-      uint64_t h = 1469598103934665603ull;
-      for (size_t i = cur_len - size_t(min_); i < cur_len; ++i)
-        h = (h ^ uint32_t(at(i))) * 1099511628211ull;
-      const uint16_t b = uint16_t(h & table_mask_);
-      const uint32_t want_tag = uint32_t(h >> 32);
-      const int64_t min_valid_end = int64_t(min_valid + size_t(min_));
-      int p_left = probes;
-      int hops_left = std::max(probes * 4, 64);
-      for (int64_t end = buckets_[b]; end >= min_valid_end && p_left > 0 && hops_left-- > 0 && cmp_left > 0;
+      for (int64_t end = buckets_[b]; end >= int64_t(min_valid_end) && p_left > 0 && hops_left > 0 && cmp_left > 0;
            end = prev_[size_t(end) & mask_]) {
         if (end >= int64_t(cur_len)) continue;
+        --hops_left;
         if (tag_[size_t(end) & mask_] != want_tag) continue;
         --p_left;
         const int avail = int(std::min<size_t>(size_t(max_match), size_t(end) - min_valid));
@@ -1116,17 +1192,6 @@ class LookupIndex {
         if (length < req_min || length <= best.length) continue;
         best = {end, length};
         if (length == max_match) break;
-      }
-    }
-    // Check hypothetical suffixes ending in [total_len_, cur_len) (newest first so ties keep the latest).
-    for (size_t end = cur_len; end-- > std::max(total_len_, min_valid + size_t(req_min)) && cmp_left > 0;) {
-      const int avail = int(std::min<size_t>(size_t(max_match), end - min_valid));
-      int length = 0;
-      while (length < avail && cmp_left-- > 0 && at(end - size_t(length) - 1) == at(cur_len - size_t(length) - 1)) {
-        ++length;
-      }
-      if (length >= req_min && (length > best.length || (length == best.length && int64_t(end) > best.end))) {
-        best = {int64_t(end), length};
       }
     }
     return best;

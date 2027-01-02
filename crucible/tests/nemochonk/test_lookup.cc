@@ -252,7 +252,7 @@ void CheckRenameAwareCopySuffix() {
           "ordinary prose with prompt mark matches raw CopySuffix");
   }
 
-  // 13. Crucible ring-wrap eviction safety + Truncate() exact rollback + zero heap overhead.
+  // 13. Crucible ring-wrap eviction safety + Truncate() exact rollback + zero-alloc hot path + adversarial fixtures.
   {
     LookupIndex ring_small(3, 64, LookupIndex::Mode::PrimaryOnly);
     ring_small.MarkAndAppendPrompt(src);
@@ -261,7 +261,7 @@ void CheckRenameAwareCopySuffix() {
     Check(ring_small.LiveSize() == ring_small.WindowCapacity(), "ring wrapped cleanly");
     const std::array<int, 4> probe{100, 101, 102, 103};
     ring_small.Append(probe);
-    (void)ring_small.CopySuffixPropose(7, 3);  // Must never read evicted prompt slots!
+    Check(ring_small.CopySuffixPropose(7, 3).tokens.empty(), "evicted prompt tokens must not match after wraparound");
 
     auto tr = after({100, 101, 102, 103, 9, 104, 105, 106});
     const size_t before_trunc = tr.Size();
@@ -272,6 +272,66 @@ void CheckRenameAwareCopySuffix() {
     Check(proposes(tr, {107, 9, 108, 109, 110, 111, 112, 9, 113}), "Truncate restores exact rename state");
     Check(tr.MemoryBytes() == LookupIndex::ExpectedMemoryBytes(3, tr.WindowCapacity(), LookupIndex::Mode::PrimaryOnly),
           "inline rename tracker adds zero heap overhead");
+
+    // P1-10: Cyclic CopySuffix continuation preserved with MarkPrompt active.
+    LookupIndex cyc_marked(3, 4096, LookupIndex::Mode::PrimaryOnly), cyc_plain(3, 4096, LookupIndex::Mode::PrimaryOnly);
+    const std::array<int, 3> ones{1, 1, 1};
+    const int one = 1;
+    cyc_marked.MarkAndAppendPrompt(ones);
+    cyc_marked.Append({&one, 1});
+    cyc_plain.Append(ones);
+    cyc_plain.Append({&one, 1});
+    const auto cm = cyc_marked.CopySuffixPropose(7, 3).tokens;
+    const auto cp = cyc_plain.CopySuffixPropose(7, 3).tokens;
+    Check(cm.size() == 7 && cm == cp, "P1-10 cyclic CopySuffix must propose all 7 tokens with MarkPrompt");
+
+    // P1-11: Truncate replay excludes future entries from historical hop budget.
+    LookupIndex hist(1, 1024, LookupIndex::Mode::PrimaryOnly);
+    const std::array<int, 7> hp{1, 7, 2, 3, 4, 5, 7};
+    hist.MarkAndAppendPrompt(hp);
+    const std::array<int, 5> hr1{1, 9, 2, 3, 4};
+    hist.Append(hr1);
+    std::vector<int> many_ones(513, 1);
+    hist.Append(many_ones);
+    const std::array<int, 2> hr2{99, 5};
+    hist.Append(hr2);
+    const size_t saved = hist.Size();
+    const auto before_hop = hist.CopySuffixPropose(1, 1).tokens;
+    const int extra42 = 42;
+    hist.Append({&extra42, 1});
+    hist.Truncate(saved);
+    const auto after_hop = hist.CopySuffixPropose(1, 1).tokens;
+    Check(!before_hop.empty() && before_hop[0] == 9 && after_hop == before_hop,
+          "P1-11 Truncate replay must preserve rename across dense future bucket entries");
+
+    // P1-12 + P0-03: Lookahead agrees with Append+Find even under 4097-token extra & INT_MAX probes.
+    LookupIndex la(3, 8192, LookupIndex::Mode::PrimaryOnly);
+    const std::array<int, 7> base_seq{4, 5, 6, 7, 1, 2, 3};
+    la.Append(base_seq);
+    std::vector<int> big_extra(4097, 9);
+    big_extra.insert(big_extra.end(), {1, 2, 3});
+    const auto la_pred = la.CopySuffixProposeAfter(big_extra, 1, 3);
+    const auto la_maxp = la.CopySuffixProposeAfter(big_extra, 1, 3, std::numeric_limits<int>::max());
+    la.Append(big_extra);
+    const auto la_real = la.CopySuffixPropose(1, 3);
+    Check(!la_real.tokens.empty() && la_pred.tokens == la_real.tokens && la_maxp.tokens == la_real.tokens,
+          "P1-12/P0-03 CopySuffixProposeAfter must match Append+Find and handle INT_MAX probes");
+
+    // P1-13: Zero-reallocation buffer reuse on CopySuffixDraftInto & CopySuffixProposeInto.
+    std::vector<int> reused;
+    reused.reserve(LookupIndex::kCopySuffixMaxDraft);
+    const int* const buf_ptr = reused.data();
+    const size_t buf_cap = reused.capacity();
+    for (int iter = 0; iter < 16; ++iter) {
+      const int mlen = tr.CopySuffixDraftInto(reused, 7, 3);
+      Check(mlen >= 3 && reused.size() == 7 && reused.data() == buf_ptr && reused.capacity() == buf_cap,
+            "P1-13 CopySuffixDraftInto must never reallocate pre-reserved buffer");
+    }
+    std::array<int, 7> stack_buf{};
+    int stack_len = 0;
+    Check(tr.CopySuffixProposeInto(stack_buf, stack_len, 3) >= 3 && stack_len == 7 && stack_buf[0] == 107 &&
+              stack_buf[1] == 9,
+          "P1-13 CopySuffixProposeInto must populate stack span directly");
   }
 
   // 14. Real Tekken v15 by_content -> seen prompt: Rename-Aware CopySuffix beats raw CopySuffix!

@@ -1115,8 +1115,10 @@ void ImplicitGrammarWithoutCalls() {
 // Qwen/Qwen4-35B-A3B-FP8 and deepseek_v41 ship tokenizer.json only in tokenizer-compat/.
 void TokenizerInCompatFolder() {
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / ("crucible_constraint_compat_" + std::to_string(::getpid()));
-  fs::remove_all(dir);
+  std::string tmpl = (fs::temp_directory_path() / "crucible_constraint_compat_XXXXXX").string();
+  char* made = ::mkdtemp(tmpl.data());
+  assert(made != nullptr);
+  const fs::path dir(made);
   fs::create_directories(dir / "tokenizer-compat");
   const fs::path top = dir / "tokenizer.json", compat = dir / "tokenizer-compat" / "tokenizer.json";
   const auto load = [&](int rows) { return LoadConstraintVocab(FindTokenizerJson(dir.string()), rows, 1); };
