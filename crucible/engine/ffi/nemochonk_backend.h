@@ -1552,7 +1552,7 @@ class NemoSession final : public ffi::SessionBackend {
     return Guard([&] {
       auto start = Clock::now();
       std::array<DecodeRow,kMaxSlots> rows;
-      std::array<std::vector<int>,kMaxSlots> matches, committed;
+      std::array<std::vector<int>,kMaxSlots> committed;
       std::array<int,kMaxSlots> copied_lens{};
       const int limit=model_.DecodeRows()/int(ids.size())-1;
       std::array<Events,kMaxSlots> events;
@@ -1580,22 +1580,22 @@ class NemoSession final : public ffi::SessionBackend {
           model_.SetRace(RaceFor(s));
         }
         const int slot_depth = df_turn
-            ? (ids.size() == 1 ? model_.DFlashMaxSpec() : BatchDFlashDepth(int(ids.size()), model_.DecodeRows(), !exact_batch))
+            ? (ids.size() == 1 ? model_.DFlashMaxSpec() : BatchDFlashDepth(int(ids.size()), model_.DecodeRows(), model_.DFlashRaggedEnabled()))
             : (ids.size() == 1 ? kTreeDepth : BatchDraftDepth(int(ids.size()), exact_batch, model_.DecodeRows()));
         const int depth = verify ? std::min({s.request.spec,remaining-1,slot_depth}) : 0;
+        s.views.draft_buf.clear();
         if (verify && s.lookup && remaining>1 &&
-            s.views.DraftFromSlot(matches[i], *s.lookup, s.copy_suffix,
+            s.views.DraftFromSlot(s.views.draft_buf, *s.lookup, s.copy_suffix,
                                   std::min({limit, s.request.lookup, remaining - 1, LookupIndex::kCopySuffixMaxDraft}),
                                   s.request.lookup_min, s.request.spec > 0, size_t(s.progress.completion_tokens),
                                   bool(s.grammar)) && spec_stats_) ++s.stats.probes;
-        rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
-                   draft_ && (s.request.spec || s.cache.live),matches[i],route,
+        rows[i] = {s.index,s.last,s.cursor,s.views.draft_buf.empty() ? depth : 0,
+                   draft_ && (s.request.spec || s.cache.live),s.views.draft_buf,route,
                    s.phase.phase == sampling::Phase::Thinking || (hybrid_ && s.dflash_phase.thinking)};
-        copied_lens[i] = PrepareConstrainedDrafts(
-            s.grammar.get(), verify, s.request.spec, s.request.lookup, remaining, limit, matches[i], rows[i]);
+        copied_lens[i] = PrepareConstrainedDrafts(s.grammar.get(), verify, exact_batch, s.request.spec,
+                                                  s.request.lookup, remaining, limit, depth, s.views.draft_buf, rows[i]);
         if (hybrid_ && ids.size()==1 && s.dflash_phase.thinking && rows[i].depth>0) {
-          rows[i].use_mtp_draft=true;
-          rows[i].depth=std::min(kTreeDepth,rows[i].depth);
+          rows[i].use_mtp_draft=true; rows[i].depth=std::min(kTreeDepth,rows[i].depth);
         }
         s.stats.Plan(rows[i],int(ids.size()),model_.DecodeRows(),!exact_batch && !df_turn && TuneNemoRows());
       }
@@ -1611,7 +1611,7 @@ class NemoSession final : public ffi::SessionBackend {
           s.dflash_lineage.routes = s.routes;
           if (rows[i].route.NonNative() && !s.reply_tenant) s.dflash_lineage.cacheable = false;
         }
-        s.stats.Record(rows[i],int(input.size()),kept,int(s.progress.draft_accepted-before),spec_stats_);
+        s.stats.Record(rows[i],int(input.size()),kept,int(s.progress.draft_accepted-before),spec_stats_,cp,acc);
         return kept;
       };
       if (df_turn) {

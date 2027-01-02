@@ -124,7 +124,8 @@ inline constexpr float kNativeBar = .8f;
 // within the fast R<=6 verify budget.
 template<class ProposeOne, class ProposePair>
 TreeWindow PlanTree2(int root, ProposeOne propose_one, ProposePair propose_pair,
-                     int depth = 3, int budget = 6, bool allow_pair = true, float scale = 1) {
+                     int depth = 3, int budget = 6, bool allow_pair = true, float scale = 1,
+                     bool allow_branch = true) {
   TreeWindow w;
   w.tokens[0] = root;
   budget = std::min(budget, int(w.tokens.size()));
@@ -138,7 +139,7 @@ TreeWindow PlanTree2(int root, ProposeOne propose_one, ProposePair propose_pair,
   w.Append(a.first);
 
   const bool want_b1 = depth >= 2 && a.primary >= kExtend;
-  const bool want_b2 = allow_pair && want_b1 && budget >= 5 && a.second >= 0 && a.alternate >= kAltDraft;
+  const bool want_b2 = allow_branch && allow_pair && want_b1 && budget >= 5 && a.second >= 0 && a.alternate >= kAltDraft;
   DraftPair b1{}, b2{};
   if (want_b2) {
     auto [p0, p1] = propose_pair(a.first, a.second);
@@ -150,7 +151,7 @@ TreeWindow PlanTree2(int root, ProposeOne propose_one, ProposePair propose_pair,
 
   float path = a.primary * b1.primary;
   if (b1.first < 0 || path < kExtra) {
-    if (w.count < budget && a.second >= 0 && a.alternate >= kFirst) {
+    if (allow_branch && w.count < budget && a.second >= 0 && a.alternate >= kFirst) {
       const int alt_row = w.count;
       w.Add(0, a.second);
       if (w.count < budget && want_b2 && b2.first >= 0 && a.alternate * b2.primary >= kExtra)
@@ -160,8 +161,8 @@ TreeWindow PlanTree2(int root, ProposeOne propose_one, ProposePair propose_pair,
   }
   w.Append(b1.first);
 
-  const float p_alt1 = a.second >= 0 ? a.alternate : 0.f;
-  const float p_alt2 = b1.second >= 0 ? a.primary * b1.alternate : 0.f;
+  const float p_alt1 = allow_branch && a.second >= 0 ? a.alternate : 0.f;
+  const float p_alt2 = allow_branch && b1.second >= 0 ? a.primary * b1.alternate : 0.f;
   const float p_d2b = want_b2 && b2.first >= 0 ? a.alternate * b2.primary : 0.f;
   const float side = std::max(p_alt1, p_alt2);
 
@@ -175,6 +176,8 @@ TreeWindow PlanTree2(int root, ProposeOne propose_one, ProposePair propose_pair,
     if (next.first < 0 || path < floor || (last && path < side)) break;
     w.Append(next.first);
   }
+
+  if (!allow_branch) return w;
 
   // Attach lateral branches up to R <= min(budget, 6) (or budget for depth > 3 when very strong).
   const int branch_cap = std::min(budget, depth > 3 ? budget : 6);

@@ -72,8 +72,8 @@ struct C4Round {
 
   // Pick winners only after the current leads are known. Prioritize
   // stronger complete prefixes. Slot IDs break ties across batch reorders.
-  template<class Steps,class Append>
-  void Select(int step,std::span<const int> order,const Steps& steps,Append append) {
+  template<class Steps,class Append,class Legal>
+  void Select(int step,std::span<const int> order,const Steps& steps,Append append,Legal legal) {
     std::array<int,4> ranked{};
     int count=0;
     for (int j=0;j<int(order.size());++j) {
@@ -81,7 +81,7 @@ struct C4Round {
       auto& l=lane[i];
       l.live=false;
       const auto [token,lead]=steps[j];
-      if (!(lead>=0) || unsigned(token)>=kVocab) continue;
+      if (!(lead>=0) || unsigned(token)>=kVocab || !legal(i,token)) continue;
       const float bar=C4LaneBar(rows[i],step);
       const auto action=PlanDraft(step,lead,bar);
       l.weakest=std::min(l.weakest,lead);
@@ -102,6 +102,10 @@ struct C4Round {
       --remaining;
       l.live=step+1<rows[i].depth && l.weakest>=std::max(step ? third : second,3*C4LaneBar(rows[i],step+1));
     }
+  }
+  template<class Steps,class Append>
+  void Select(int step,std::span<const int> order,const Steps& steps,Append append) {
+    Select(step,order,steps,append,[](int,int) { return true; });
   }
 };
 }  // namespace crucible::nemochonk

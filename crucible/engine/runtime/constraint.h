@@ -206,10 +206,12 @@ class Constraint {
     if (history_.size() > size_t(4 * kConstraintRollback)) history_.erase(history_.begin(), history_.end() - kConstraintRollback);
   }
   // The legal prefix of a draft chain; the state is the same after the call.
-  int WalkDrafts(std::span<const int> drafts) {
+  // When stop_before_eos is true, speculative prefixes stop immediately before stop_ so no row is wasted after EOS.
+  int WalkDrafts(std::span<const int> drafts, bool stop_before_eos = false) {
     const size_t limit = std::min(drafts.size(), size_t(kConstraintRollback));
     int legal = 0;
     for (size_t i = 0; i < limit; ++i) {
+      if (stop_before_eos && drafts[i] == stop_) break;
       if (!Accept(drafts[i])) break;
       ++legal;
     }
@@ -616,8 +618,8 @@ inline int ChoosePenalized(Constraint& c, std::span<const float> logits, const s
 
 // Cuts a draft chain at its first draft that the grammar refuses: that draft never equals a masked target, so the
 // cut changes the rows of the pass only. Returns the drafts cut.
-inline int CutDrafts(Constraint& c, std::vector<int>& drafts) {
-  const int legal = c.WalkDrafts(drafts);
+inline int CutDrafts(Constraint& c, std::vector<int>& drafts, bool stop_before_eos = false) {
+  const int legal = c.WalkDrafts(drafts, stop_before_eos);
   const int cut = int(drafts.size()) - legal;
   drafts.resize(size_t(legal));
   c.counts.cut_drafts += cut;
@@ -625,10 +627,11 @@ inline int CutDrafts(Constraint& c, std::vector<int>& drafts) {
 }
 
 // Rank-free legal-prefix callback for linear neural draft chains (used via DecodeRow::trim_drafts).
+// Stops strictly before grammar stop_ so terminal tokens never waste a target bonus verification row.
 inline int TrimConstraintDrafts(void* ctx, std::span<const int> drafts) {
   if (!ctx || drafts.empty()) return int(drafts.size());
   auto& c = *static_cast<Constraint*>(ctx);
-  const int legal = c.WalkDrafts(drafts);
+  const int legal = c.WalkDrafts(drafts, true);
   c.counts.cut_drafts += int(drafts.size()) - legal;
   return legal;
 }

@@ -69,7 +69,7 @@ struct SpecStats {
     row.depth=std::min(row.depth,depth);
   }
 
-  void Record(const DecodeRow& row,int count,int kept,int matches,bool report) {
+  void Record(const DecodeRow& row,int count,int kept,int matches,bool report,int copied_len=-1,int copied_acc=-1) {
     // kept includes the mandatory root. A stop or a phase transition can
     // terminate a chain early. No rejected row contributes credit.
     if (row.budgeted) c4[row.thinking].Observe(count,kept);
@@ -81,10 +81,12 @@ struct SpecStats {
     }
     if (!report) return;
     ++widths.at(count-1);
-    if (!row.lookup.empty()) {
+    const int eff_len = copied_len >= 0 ? copied_len : int(row.lookup.size());
+    const int eff_acc = copied_len >= 0 ? (copied_acc >= 0 ? copied_acc : std::min(matches, eff_len)) : matches;
+    if (eff_len > 0) {
       ++hits;
-      proposed+=int(row.lookup.size());
-      accepted+=matches;
+      proposed+=eff_len;
+      accepted+=eff_acc;
     }
   }
 };
@@ -158,14 +160,20 @@ inline std::optional<int> PacketDraw(const Packet& p, const sampling::Options& o
 }
 
 // Grammar-aware draft trimming, uniquely-forced token drafting, and neural draft filter binding.
-// Strictly gated on verify && (req_spec > 0 || req_lookup > 0) so AR witnesses stay untouched.
-// Returns legal copied prefix length so forced tokens never credit CopySuffixGuard or PromptViews.
-inline int PrepareConstrainedDrafts(Constraint* grammar, bool verify, int req_spec, int req_lookup, int remaining,
-                                    int row_limit, std::vector<int>& lookup_out, DecodeRow& row) {
+// Strictly gated on !exact && verify && (req_spec > 0 || req_lookup > 0) so AR & exact witnesses stay untouched.
+// Preserves eligible neural_depth when an illegal lookup is fully cut and no forced continuation exists.
+// Returns legal copied prefix length so forced tokens never credit CopySuffixGuard, PromptViews, or SpecStats.
+inline int PrepareConstrainedDrafts(Constraint* grammar, bool verify, bool exact, int req_spec, int req_lookup,
+                                    int remaining, int row_limit, int neural_depth, std::vector<int>& lookup_out,
+                                    DecodeRow& row) {
   int copied = int(lookup_out.size());
-  if (!grammar || !verify || (req_spec <= 0 && req_lookup <= 0) || remaining <= 1) return copied;
+  if (!grammar || !verify || exact || (req_spec <= 0 && req_lookup <= 0) || remaining <= 1) {
+    row.lookup = lookup_out;
+    row.depth = lookup_out.empty() ? neural_depth : 0;
+    return copied;
+  }
   if (!lookup_out.empty()) {
-    CutDrafts(*grammar, lookup_out);
+    CutDrafts(*grammar, lookup_out, true);
     copied = int(lookup_out.size());
   }
   const int cap = std::min({row_limit, std::max(req_spec, req_lookup), remaining - 1, kLookupRows - 1});
@@ -173,7 +181,7 @@ inline int PrepareConstrainedDrafts(Constraint* grammar, bool verify, int req_sp
     grammar->ProposeForced(cap - int(lookup_out.size()), lookup_out, lookup_out);
   }
   row.lookup = lookup_out;
-  if (!lookup_out.empty()) row.depth = 0;
+  row.depth = lookup_out.empty() ? neural_depth : 0;
   row.trim_drafts = &TrimConstraintDrafts;
   row.trim_ctx = grammar;
   return copied;

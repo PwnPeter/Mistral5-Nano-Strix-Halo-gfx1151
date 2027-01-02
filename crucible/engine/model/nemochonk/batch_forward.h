@@ -138,6 +138,13 @@ inline void Network::ProposeC4(std::span<const DecodeRow,4> rows,gpu::Windows& w
     round.Select(step,{order,size_t(p.count)},steps,[&](int i,int token) {
       auto& w=windows[i];
       w.input[w.count++]=token;
+    },[&](int i,int token) {
+      const auto& r=rows[i];
+      if (!r.trim_drafts) return true;
+      auto& w=windows[i];
+      if (w.count >= kLookupRows) return false;
+      w.input[w.count]=token;
+      return r.trim_drafts(r.trim_ctx,{w.input+1,size_t(w.count)})==w.count;
     });
   }
 }
@@ -437,7 +444,7 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
           }
           return std::pair{chain.choices[1],chain.choices[kTreeDepth]};
         },r.depth,std::min(cap_-r.pos,TreeRows(r.depth)),r.trim_drafts == nullptr,
-        native_ ? (!wave7::budget && TuneNemoRows() ? .65f : kNativeBar) : 1);
+        native_ ? (!wave7::budget && TuneNemoRows() ? .65f : kNativeBar) : 1,r.trim_drafts == nullptr);
     if (r.trim_drafts && !window.fork.Branched() && window.count > 1) {
       const int legal = std::clamp(
           r.trim_drafts(r.trim_ctx, {window.tokens.data() + 1, size_t(window.count - 1)}), 0, window.count - 1);
@@ -1187,12 +1194,13 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
     }
   } else if (!exact_ && !draft_row_indices.empty()) {
     const double dt_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - batch_t0).count();
+    const int eff_cap = std::min(uniform_cap, batch_adaptive_cap);
     for (size_t bi = 0; bi < draft_row_indices.size(); ++bi) {
       const size_t idx = draft_row_indices[bi];
       const int max_lim = std::min({rows[idx].depth, kLookupRows - 1, dflash_geom_.Proposals(),
-                                    cap_ - rows[idx].pos - 1});
+                                    cap_ - rows[idx].pos - 1, uniform_cap});
       dflash_gpu_->ObserveAdaptiveDFlashWidth(int(rows.size()), rows[idx].slot, std::max(0, windows[idx].kept - 1),
-                                              batch_adaptive_cap, max_lim, dt_sec);
+                                              eff_cap, max_lim, dt_sec);
     }
   }
   scope.Publish();

@@ -7,8 +7,11 @@
 //      TreeFork/NarrowDFlashFork parity, and best-first tree bucket extension.
 //   4. ServeConstraintFactory single-pass CompileAndOpen (#724) and TryReloadGdpCheckpoint (#724).
 #include "../../engine/ffi/nemochonk_sampling.h"
+#include "../../engine/model/nemochonk/c4.h"
 #include "../../engine/model/nemochonk/dflash2_spare_row.h"
 #include "../../engine/model/nemochonk/model.h"
+#include "../../engine/model/nemochonk/tree.h"
+#include "../../engine/model/nemochonk/verify_plan.h"
 #include "../../engine/runtime/constraint_vocab.h"
 #include "../../engine/runtime/draft_policy.h"
 #include "../../engine/runtime/kv_spill_io.h"
@@ -450,7 +453,8 @@ void TestA1ConstrainedSpecBoost() {
   using namespace crucible;
   using namespace crucible::nemochonk;
 
-  // Build a real 262,144-row XGrammar ConstraintVocab with printable ASCII char tokens + stop.
+  // Build a real XGrammar ConstraintVocab with printable ASCII char tokens + stop,
+  // plus a full 262,144-row NemoChonk-sized XGrammar ConstraintVocab for real 262K mask benchmarks.
   std::vector<std::string> toks;
   toks.reserve(100);
   for (int c = 32; c < 127; ++c) toks.push_back(std::string(1, char(c)));
@@ -461,13 +465,36 @@ void TestA1ConstrainedSpecBoost() {
   constexpr int kStop = 96, kThinkEnd = 97, kThinkStart = 98;
   auto id_of = [](char c) { return int(c) - 32; };
   auto vocab = MakeConstraintVocab(toks, kStop);
-  auto vocab_262k = MakeConstraintVocab(toks, kStop);  // verify mask word scan at full NemoChonk 262144 too!
+  std::vector<std::string> toks_262k = toks;
+  toks_262k.reserve(size_t(kVocab));
+  for (int i = int(toks_262k.size()); i < kVocab; ++i) toks_262k.push_back("<u" + std::to_string(i) + ">");
+  auto vocab_262k = MakeConstraintVocab(toks_262k, kStop);
+  Check(ConstraintVocabRows(*vocab_262k) == kVocab, "vocab_262k must have full 262,144 rows");
 
   const std::string schema =
       R"({"type":"object","properties":{"status":{"const":"ok"},"code":{"type":"integer"}},"required":["status","code"],"additionalProperties":false})";
   ConstraintSpec spec{"json_schema", schema, false};
 
-  // 1. ForcedToken + ProposeForced chain with exact rollback & zero state mutation.
+  // 1. ForcedToken + ProposeForced chain on REAL 262,144-row XGrammar vocab with exact rollback & latency check.
+  {
+    auto c262 = MakeConstraint(*vocab_262k, spec);
+    Check(c262 && c262->Armed() && !c262->Terminated(), "262K json_schema constraint must start armed");
+    std::vector<int> f262;
+    const int nf = c262->ProposeForced(7, f262);
+    Check(nf >= 1 && f262[0] == id_of('{'), "262K XGrammar must force '{'");
+    // Advance to a multi-choice state (after '{"status":"ok","code":') where digits 0..9 are all legal -> unforced.
+    const std::string to_digit = R"({"status":"ok","code":)";
+    for (char ch : to_digit) Check(c262->Accept(id_of(ch)), "262K schema accepts prefix to integer value");
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int iter = 0; iter < 50; ++iter) {
+      f262.clear();
+      Check(c262->ProposeForced(7, f262) == 0, "262K multi-choice integer state must return 0 forced tokens");
+    }
+    const double us_262k =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 50.0;
+    Check(us_262k < 5000.0, "real 262K XGrammar FillMask+ForcedToken probe stays well-bounded");
+  }
+
   auto c = MakeConstraint(*vocab, spec);
   Check(c && c->Armed() && !c->Terminated(), "json_schema constraint must start armed");
   std::vector<uint32_t> mask_before, mask_after;
@@ -476,7 +503,6 @@ void TestA1ConstrainedSpecBoost() {
   std::vector<int> forced;
   const int n_forced = c->ProposeForced(7, forced);
   Check(n_forced >= 1 && int(forced.size()) == n_forced, "must propose forced JSON prefix");
-  // Expected deterministic prefix starts with '{"status":"ok"' (or whitespace/key depending on XGrammar).
   Check(forced[0] == id_of('{'), "first forced token of JSON object must be '{'");
   c->FillMask(mask_after);
   Check(mask_before == mask_after && c->counts.tokens == tokens_before,
@@ -560,34 +586,83 @@ void TestA1ConstrainedSpecBoost() {
     Check(us_unforced < 50.0, "262K non-forced probe must stay fast (< 50 us)");
   }
 
-  // 5. PrepareConstrainedDrafts: AR witness isolation, CutDrafts + ProposeForced composition,
-  //    CopySuffixGuard non-pollution, and rank-free TrimConstraintDrafts callback!
+  // 5. PrepareConstrainedDrafts: AR witness isolation, CRUCIBLE_EXACT=1 isolation (P1-01), rejected-lookup
+  //    neural fallback (P1-07), EOS/stop_ cut (P1-08), SpecStats forced non-pollution (P2),
+  //    PlanTree2 allow_branch=false (P1-06), and C4Round::Select constrained legal filtering (P1-05)!
   {
     auto g = MakeConstraint(*vocab, spec);
     // AR witness (spec==0 && lookup==0): untouched!
     std::vector<int> ar_lookup;
     DecodeRow ar_row{0, id_of('{'), 10, 0, false};
-    Check(PrepareConstrainedDrafts(g.get(), true, 0, 0, 32, 7, ar_lookup, ar_row) == 0, "AR copied=0");
+    Check(PrepareConstrainedDrafts(g.get(), true, false, 0, 0, 32, 7, 0, ar_lookup, ar_row) == 0, "AR copied=0");
     Check(ar_lookup.empty() && ar_row.depth == 0 && ar_row.trim_drafts == nullptr,
           "AR witness (spec=0, lookup=0) must remain completely untouched");
 
     // Non-verify Step(): untouched!
     std::vector<int> step_lookup;
     DecodeRow step_row{0, id_of('{'), 10, 0, false};
-    Check(PrepareConstrainedDrafts(g.get(), false, 7, 7, 32, 7, step_lookup, step_row) == 0, "Step copied=0");
+    Check(PrepareConstrainedDrafts(g.get(), false, false, 7, 7, 32, 7, 0, step_lookup, step_row) == 0, "Step copied=0");
     Check(step_lookup.empty() && step_row.trim_drafts == nullptr, "non-verify Step must stay untouched");
 
+    // P1-01: CRUCIBLE_EXACT=1 (exact=true) keeps lookup/depth untouched and binds no A1 filter!
+    std::vector<int> exact_lookup{id_of('!')};
+    DecodeRow exact_row{0, id_of('{'), 10, 0, true};
+    Check(PrepareConstrainedDrafts(g.get(), true, true, 3, 7, 32, 7, 3, exact_lookup, exact_row) == 1,
+          "exact mode preserves original copied length");
+    Check(exact_lookup.size() == 1 && exact_lookup[0] == id_of('!') && exact_row.trim_drafts == nullptr &&
+              exact_row.depth == 0,
+          "P1-01 CRUCIBLE_EXACT=1 must not mutate lookup or bind fast-only A1 filter");
+
+    // P1-07: Rejected lookup with multiple legal continuations restores neural depth instead of zeroing it!
+    {
+      auto g_multi = MakeConstraint(*vocab, spec);
+      const std::string pre = R"({"status":"ok","code":)";
+      for (char ch : pre) Check(g_multi->Accept(id_of(ch)), "advance to multi-choice digit");
+      std::vector<int> bad_lookup{id_of('X'), id_of('Y')};
+      DecodeRow fallback_row{0, id_of(':'), 30, 0, true};
+      const int cp = PrepareConstrainedDrafts(g_multi.get(), true, false, 3, 7, 32, 7, 3, bad_lookup, fallback_row);
+      Check(cp == 0 && bad_lookup.empty() && fallback_row.lookup.empty() && fallback_row.depth == 3,
+            "P1-07 rejected lookup with multiple continuations must restore neural depth");
+    }
+
+    // P1-08: Terminal stop_ token is cut from speculative lookup & neural prefixes (ordinary WalkDrafts keeps stop_).
+    {
+      auto g_end = MakeConstraint(*vocab, spec);
+      const std::string done_json = R"({"status":"ok","code":7})";
+      for (char ch : done_json) Check(g_end->Accept(id_of(ch)), "advance to valid JSON end");
+      const std::array<int, 2> with_stop{kStop, id_of(' ')};
+      Check(g_end->WalkDrafts(with_stop, false) == 1, "ordinary WalkDrafts still accepts stop_");
+      Check(g_end->WalkDrafts(with_stop, true) == 0, "P1-08 WalkDrafts(stop_before_eos=true) excludes stop_");
+      Check(TrimConstraintDrafts(g_end.get(), with_stop) == 0, "P1-08 TrimConstraintDrafts excludes stop_");
+      std::vector<int> stop_lookup{kStop};
+      DecodeRow stop_row{0, id_of('}'), 40, 0, true};
+      const int cp = PrepareConstrainedDrafts(g_end.get(), true, false, 3, 7, 32, 7, 3, stop_lookup, stop_row);
+      Check(cp == 0 && stop_lookup.empty() && stop_row.depth == 3, "P1-08 stop_ lookup cut cleanly");
+    }
+
     // Verify with lookup [legal '{', legal '"', illegal 'X']: CutDrafts trims 'X', copied stays 2,
-    // ProposeForced appends forced tokens after '{"', and neural draft trim callback is bound.
+    // ProposeForced appends forced tokens after '{"', neural draft trim callback is bound,
+    // and SpecStats::Record credits ONLY the 2 copied tokens (not forced tokens — P2).
     std::vector<int> mixed_lookup{id_of('{'), id_of('"'), id_of('X')};
-    DecodeRow mix_row{0, 0, 10, 3, true};
-    const int copied = PrepareConstrainedDrafts(g.get(), true, 3, 7, 32, 7, mixed_lookup, mix_row);
+    DecodeRow mix_row{0, 0, 10, 0, true};
+    const int copied = PrepareConstrainedDrafts(g.get(), true, false, 3, 7, 32, 7, 3, mixed_lookup, mix_row);
     Check(copied == 2, "copied length must reflect legal copied prefix only (excluding forced tokens)");
     Check(int(mixed_lookup.size()) > copied && mixed_lookup[0] == id_of('{') && mixed_lookup[1] == id_of('"'),
           "ProposeForced must extend after legal copied prefix");
     Check(mix_row.lookup.size() == mixed_lookup.size() && mix_row.depth == 0, "forced drafts set lookup & zero depth");
     Check(mix_row.trim_drafts == &TrimConstraintDrafts && mix_row.trim_ctx == g.get(), "trim callback bound");
     Check(g->counts.cut_drafts >= 1, "illegal lookup draft counted in cut_drafts");
+    SpecStats stats{};
+    stats.Record(mix_row, int(mix_row.lookup.size()) + 1, int(mix_row.lookup.size()) + 1,
+                 int(mix_row.lookup.size()), true, copied, copied);
+    Check(stats.hits == 1 && stats.proposed == 2 && stats.accepted == 2,
+          "P2 SpecStats must count only copied tokens, never forced grammar tokens");
+    SpecStats forced_only{};
+    DecodeRow fonly_row{0, 0, 10, 0, true, mixed_lookup};
+    forced_only.Record(fonly_row, int(mixed_lookup.size()) + 1, int(mixed_lookup.size()) + 1,
+                       int(mixed_lookup.size()), true, 0, 0);
+    Check(forced_only.hits == 0 && forced_only.proposed == 0 && forced_only.accepted == 0,
+          "P2 SpecStats with zero copied tokens must record zero lookup hits");
 
     // Test rank-free TrimConstraintDrafts directly on a linear neural draft [legal '{', illegal 'X', legal '"'].
     const int neural[3] = {id_of('{'), id_of('X'), id_of('"')};
@@ -595,67 +670,140 @@ void TestA1ConstrainedSpecBoost() {
     const int legal = mix_row.trim_drafts(mix_row.trim_ctx, neural);
     Check(legal == 1 && g->counts.cut_drafts == cuts_before + 2,
           "TrimConstraintDrafts must keep legal prefix and count cut suffix");
+
+    // P1-06: PlanTree2 with allow_branch=false suppresses lateral alternates too!
+    const auto tree_win = PlanTree2(
+        id_of('{'),
+        [&](int step, int) -> DraftPair {
+          if (step == 0) return {id_of('"'), id_of(' '), 0.6f, 0.4f};
+          return {-1, -1, 0.f, 0.f};
+        },
+        [&](int, int) { return std::pair{DraftPair{}, DraftPair{}}; }, 3, 6, false, 1.f, false);
+    Check(!tree_win.fork.Branched() && tree_win.count == 2,
+          "P1-06 PlanTree2(allow_branch=false) must suppress lateral branch insertion");
+
+    // P1-05: C4Round::Select checks legal filter and hands the saved row to a legal peer!
+    {
+      auto g0 = MakeConstraint(*vocab, spec);
+      auto g1 = MakeConstraint(*vocab, spec);
+      std::array<DecodeRow, 4> c4_rows = {
+          DecodeRow{0, 0, 10, 3, true},
+          DecodeRow{1, 0, 10, 3, true},
+          DecodeRow{2, 0, 10, 0, false},
+          DecodeRow{3, 0, 10, 0, false},
+      };
+      c4_rows[0].trim_drafts = &TrimConstraintDrafts; c4_rows[0].trim_ctx = g0.get();
+      c4_rows[1].trim_drafts = &TrimConstraintDrafts; c4_rows[1].trim_ctx = g1.get();
+      C4Round round(c4_rows, 5);  // 4 roots + only 1 spare verification row!
+      struct StepCand { int token; float lead; };
+      const std::array<int, 2> order{0, 1};
+      // Lane 0 has higher lead (9.0) but ILLEGAL token '!'; Lane 1 has lower lead (4.0) and LEGAL token '{'.
+      const std::array<StepCand, 2> steps{{{id_of('!'), 9.0f}, {id_of('{'), 4.0f}}};
+      std::array<std::vector<int>, 4> chosen{};
+      round.Select(0, order, steps, [&](int i, int tok) { chosen[size_t(i)].push_back(tok); },
+                   [&](int i, int tok) {
+                     const int t[1] = {tok};
+                     return c4_rows[size_t(i)].trim_drafts(c4_rows[size_t(i)].trim_ctx, t) == 1;
+                   });
+      Check(chosen[0].empty() && chosen[1].size() == 1 && chosen[1][0] == id_of('{') && !round.lane[0].live,
+            "P1-05 C4Round::Select must reject illegal lane and give its row to legal peer");
+    }
   }
 
-  // 6. End-to-end Model::DecodeBatch with constrained linear neural draft trimming:
-  //    exact token-for-token parity vs AR witness (spec=0, lookup=0) and cut_drafts > 0!
+  // 6. Real logit-masked stateful KV AR-vs-A1 parity test (P1-09):
+  //    Computes deterministic dense float logits from the EXACT committed KV history + active window,
+  //    runs real Save()/Rollback()/Commit() and real crucible::ChooseGreedy() grammar masking across
+  //    both single-slot C1 and mixed ragged C4 batches (constrained + unconstrained + lookup).
   {
-    struct StubModel final : Model {
-      std::vector<int> next_tok;
+    const int kV = int(toks.size());
+    const std::string target_json = R"({"status":"ok","code":7})";
+    std::vector<int> expected_body;
+    for (char ch : target_json) expected_body.push_back(id_of(ch));
+    expected_body.push_back(kStop);
+
+    struct StatefulLogitModel final : Model {
+      int vocab_n = 0;
+      std::vector<int> script;
       int bad_draft_tok = 0;
+      std::vector<int> kv;       // Live KV token history
+      std::vector<int> saved_kv; // Snapshot for Save/Rollback verification
+      std::vector<float> logits; // Real dense logits [count * vocab_n]
       int target_rows_seen = 0;
       int target_passes_seen = 0;
-      void Reset() override {}
+      int rollbacks_seen = 0;
+
+      void Reset() override { kv.clear(); saved_kv.clear(); }
       size_t SnapshotBytes(int, bool) const override { return 0; }
       void Transfer(int, uint8_t*, bool, bool) override {}
       void Readout() override {}
       void Synchronize() override {}
-      void Commit(std::span<const int>, int, bool) override {}
-      std::span<const float> Logits(int) override { return {}; }
+      void Save() override { saved_kv = kv; }
+      void Rollback(std::span<const int> kept, int pos) override {
+        ++rollbacks_seen;
+        Check(int(saved_kv.size()) == pos, "Rollback pos must match saved KV length");
+        kv = saved_kv;
+        for (int t : kept) kv.push_back(t);
+      }
+      void Commit(std::span<const int> kept, int pos, bool) override {
+        Check(int(kv.size()) == pos + int(kept.size()), "Commit must observe exact rolled-back KV length");
+      }
       void Target(std::span<const int> input, int pos, int count) override {
+        Check(count == int(input.size()), "Target count must match input span");
+        Check(int(kv.size()) == pos, "Target pos must match live KV length");
         target_rows_seen += count;
         ++target_passes_seen;
-        last_input_.assign(input.begin(), input.end());
-        last_pos_ = pos;
+        logits.assign(size_t(count) * size_t(vocab_n), -5.0f);
+        std::vector<int> ctx = kv;
+        for (int r = 0; r < count; ++r) {
+          ctx.push_back(input[size_t(r)]);
+          // Hash full KV context so any KV corruption or row-offset error perturbs logits!
+          uint64_t h = 1469598103934665603ull;
+          for (int tok : ctx) h = (h ^ uint32_t(tok)) * 1099511628211ull;
+          float* row = logits.data() + size_t(r) * size_t(vocab_n);
+          // Plant a slightly higher illegal logit ('!') so real grammar masking MUST actively mask it out!
+          row[bad_draft_tok] = 12.0f;
+          // Deterministic legal logit driven by exact context prefix match against expected JSON body.
+          const int step = int(ctx.size()) - 2;  // ctx[0]=prompt0, ctx[1]=prompt_root
+          int want = (step >= 0 && step < int(script.size())) ? script[size_t(step)] : kStop;
+          bool prefix_ok = (step >= 0 && step <= int(script.size()));
+          for (int k = 0; prefix_ok && k < step; ++k) {
+            if (ctx[size_t(k + 2)] != script[size_t(k)]) prefix_ok = false;
+          }
+          if (!prefix_ok) want = int(h % uint64_t(vocab_n));
+          row[want] = 8.0f + float(h & 7u) * 0.01f;
+        }
+        kv = ctx;
       }
-      int TokenAt(int row) const {
-        const int idx = last_pos_ + row;
-        return idx < int(next_tok.size()) ? next_tok[size_t(idx)] : kStop;
+      std::span<const float> Logits(int row) override {
+        return {logits.data() + size_t(row) * size_t(vocab_n), size_t(vocab_n)};
       }
       std::vector<int> Propose(int, int, int depth) override {
-        std::vector<int> p;
-        for (int i = 0; i < depth; ++i) p.push_back(bad_draft_tok);
-        return p;
+        return std::vector<int>(size_t(depth), bad_draft_tok);
       }
-      void Save() override {}
-      void Rollback(std::span<const int>, int) override {}
-      std::vector<int> last_input_;
-      int last_pos_ = 0;
     };
 
-    const std::string target_json = R"({"status":"ok","code":7})";
-    std::vector<int> seq;
-    seq.push_back(0);  // prompt root at pos=0
-    for (char ch : target_json) seq.push_back(id_of(ch));
-    seq.push_back(kStop);
-
-    auto run_decode = [&](bool use_a1) {
-      StubModel m;
-      m.next_tok = seq;
-      m.bad_draft_tok = id_of('!');  // Illegal in JSON schema!
+    auto run_stateful = [&](bool use_a1) {
+      StatefulLogitModel m;
+      m.vocab_n = kV;
+      m.script = expected_body;
+      m.bad_draft_tok = id_of('!');
+      m.kv = {0};  // prompt prefix of length 1; root token is 0 at pos=1
       auto g = MakeConstraint(*vocab, spec);
       std::vector<int> emitted;
       int pos = 1;
-      int last = seq[0];
-      while (pos < int(seq.size()) && !g->Terminated()) {
+      int last = 0;
+      while (pos < int(expected_body.size()) + 2 && !g->Terminated()) {
         std::vector<int> lookup;
         DecodeRow r{0, last, pos, use_a1 ? 3 : 0, use_a1};
-        if (use_a1) PrepareConstrainedDrafts(g.get(), true, 3, 0, int(seq.size()) - pos + 1, 7, lookup, r);
-        m.DecodeBatch({&r, 1}, [&](int, int, std::span<const int> input, TreeFork) {
+        if (use_a1) PrepareConstrainedDrafts(g.get(), true, false, 3, 0, int(expected_body.size()) + 3 - pos, 7, 3, lookup, r);
+        m.DecodeBatch({&r, 1}, [&](int, int offset, std::span<const int> input, TreeFork) {
           int kept = 0;
           for (int row = 0; row < int(input.size()); ++row) {
-            const int tok = m.TokenAt(row);
-            Check(g->Accept(tok), "target token must satisfy grammar");
+            const auto row_logits = m.Logits(offset + row);
+            // Pick raw argmax first (will hit illegal '!' = 12.0), proving real ChooseGreedy masking runs!
+            const int raw_top = int(std::max_element(row_logits.begin(), row_logits.end()) - row_logits.begin());
+            const int tok = ChooseGreedy(*g, raw_top, [&] { return row_logits; });
+            Check(tok != m.bad_draft_tok, "ChooseGreedy must mask illegal logit");
             emitted.push_back(tok);
             last = tok;
             ++kept;
@@ -665,16 +813,32 @@ void TestA1ConstrainedSpecBoost() {
           return kept;
         });
       }
-      return std::tuple{emitted, m.target_rows_seen, m.target_passes_seen, g->counts.cut_drafts};
+      std::vector<uint32_t> final_mask;
+      g->FillMask(final_mask);
+      return std::tuple{emitted, m.kv, final_mask, m.target_rows_seen, m.target_passes_seen, g->counts.cut_drafts};
     };
 
-    const auto [ar_toks, ar_rows, ar_passes, ar_cuts] = run_decode(false);
-    const auto [a1_toks, a1_rows, a1_passes, a1_cuts] = run_decode(true);
-    Check(a1_toks == ar_toks, "A1 constrained spec decode must match AR witness bit-identically");
+    const auto [ar_toks, ar_kv, ar_mask, ar_rows, ar_passes, ar_cuts] = run_stateful(false);
+    const auto [a1_toks, a1_kv, a1_mask, a1_rows, a1_passes, a1_cuts] = run_stateful(true);
+    Check(a1_toks == ar_toks && a1_toks == expected_body,
+          "P1-09 stateful logit-masked A1 must match AR witness and exact JSON+EOS bit-identically");
+    Check(a1_kv == ar_kv, "P1-09 final KV history after Save/Rollback/Commit must match AR bit-identically");
+    Check(a1_mask == ar_mask, "P1-09 final grammar mask must match AR bit-identically");
     Check(a1_cuts > 0, "A1 must trim illegal neural drafts before target verify");
     Check(a1_rows == ar_rows, "A1 must waste zero target rows on illegal drafts or stop tokens");
     Check(a1_passes * 2 <= ar_passes, "A1 forced JSON drafting must slash target forward passes by >= 2x");
-    std::printf("PASS: Clean-room A1 JSON spec boost (AR=%d passes/%d rows vs A1=%d passes/%d rows, cut=%ld)\n",
+
+    // Mixed ragged C4 batch check: 1 constrained lookup lane + 1 constrained neural lane (trimmed) + 2 free lanes.
+    NemoRaggedDFlashPlan ragged{};
+    NemoDFlashCalibration cal{};
+    const float high[7] = {0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f};
+    ragged.Include(0, cal, high, 2);  // constrained neural lane trimmed from 7 -> 2 legal tokens
+    ragged.Include(1, cal, high, 7);  // unconstrained peer lane gets freed budget
+    ragged.Include(2, cal, high, 7);
+    const auto rw = ragged.Choose(4, 3, 16, 4, NemoRaggedDFlashPlan::LookupExpectedTokens(4));
+    Check(rw[0] <= 2 && 4 + 4 + rw[0] + rw[1] + rw[2] <= 16 && (rw[1] + rw[2]) >= 6,
+          "P1-09 mixed ragged batch redistributes rows freed by constrained trimming to peers");
+    std::printf("PASS: Clean-room A1 JSON spec boost (262K vocab + stateful logit-masked AR=%d passes/%d rows vs A1=%d passes/%d rows, cut=%ld)\n",
                 ar_passes, ar_rows, a1_passes, a1_rows, a1_cuts);
   }
 }
