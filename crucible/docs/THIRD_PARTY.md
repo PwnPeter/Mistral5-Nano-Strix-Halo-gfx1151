@@ -50,7 +50,7 @@ Preserve their full notices when distributing an environment or a linked binary.
 | Component | Use | Principal license |
 |---|---|---|
 | ROCm HIP | GPU headers and runtime | MIT; inspect the selected ROCm distribution |
-| LLVM/Clang | HIP compilation | Apache-2.0 with LLVM exceptions |
+| LLVM/Clang | HIP compilation & `gfx1151` VGPR allocation granule (`engine/layers/persistent_gdn.h`) | Apache-2.0 with LLVM exceptions |
 | GNU compiler runtime | Host C++ build | GPL with applicable runtime exceptions |
 | Python | Tools and local HTTP frontend | Python Software Foundation License |
 | NumPy | CPU numerical references | BSD-3-Clause, plus bundled notices |

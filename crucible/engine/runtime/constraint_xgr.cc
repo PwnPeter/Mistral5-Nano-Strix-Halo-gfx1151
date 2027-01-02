@@ -36,6 +36,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <tuple>
@@ -232,11 +233,37 @@ class XgrammarState final : public GrammarState {
 };
 
 std::string ReadFile(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) throw ConstraintError("constraint_vocab: the tokenizer file does not open");
-  std::ostringstream text;
-  text << in.rdbuf();
-  return text.str();
+  if (path.empty()) throw ConstraintError("constraint_vocab: the tokenizer file does not open");
+  static constexpr size_t kMaxTokenizerBytes = size_t{64} << 20;
+  const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) throw ConstraintError("constraint_vocab: the tokenizer file does not open");
+  struct FdGuard {
+    int fd;
+    ~FdGuard() { if (fd >= 0) ::close(fd); }
+  } guard{fd};
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    throw ConstraintError("constraint_vocab: the tokenizer file is not a regular file");
+  }
+  if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kMaxTokenizerBytes) {
+    throw ConstraintError("constraint_vocab: the tokenizer file is too large");
+  }
+  std::string text;
+  text.reserve(static_cast<size_t>(st.st_size));
+  char buf[65536];
+  for (;;) {
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      throw ConstraintError("constraint_vocab: the tokenizer file does not open");
+    }
+    if (n == 0) break;
+    if (text.size() + static_cast<size_t>(n) > kMaxTokenizerBytes) {
+      throw ConstraintError("constraint_vocab: the tokenizer file is too large");
+    }
+    text.append(buf, static_cast<size_t>(n));
+  }
+  return text;
 }
 
 std::vector<uint8_t> SpecialRows(const std::vector<std::string>& tokens, int rows, int stop) {

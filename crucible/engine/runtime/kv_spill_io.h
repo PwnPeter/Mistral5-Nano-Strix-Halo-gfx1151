@@ -639,6 +639,18 @@ struct SpillStoreConfig {
   std::function<void(const std::string&)> log;  // default stderr
 };
 
+// The reason of a failed file operation, in the words of the state tier (StateIoReason).
+inline std::string SpillIoReason(int error) {
+  return error == ENOSPC || error == EDQUOT ? "full" : "io errno=" + std::to_string(error);
+}
+
+// The failed writes of a store, pages and checkpoints together. last_error: the reason of the newest one, or empty.
+// Its words: full, io errno=N, budget (the file does not fit in max_disk_bytes), memory, fault (another exception).
+struct SpillWriteFailures {
+  uint64_t count = 0;
+  std::string last_error;
+};
+
 struct CompletedSpill {
   int32_t page_id = kInvalidPageId;
   bool is_gdp = false;
@@ -860,6 +872,7 @@ class KvPageSpillStore {
     if (state == FileState::Good) {
       TouchDiskEntry(name);
       out = std::move(bytes);
+      checkpoints_reloaded_.fetch_add(1, std::memory_order_relaxed);
       return true;
     }
     if (state == FileState::GoneOrWrong) RemoveDiskEntry(name, generation);
@@ -893,6 +906,16 @@ class KvPageSpillStore {
 
   uint64_t PagesReloadedTotal() const noexcept {
     return pages_reloaded_.load(std::memory_order_relaxed);
+  }
+
+  uint64_t CheckpointsReloadedTotal() const noexcept {
+    return checkpoints_reloaded_.load(std::memory_order_relaxed);
+  }
+
+  // A failed write counts here before its completion is visible.
+  SpillWriteFailures WriteFailures() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return write_failures_;
   }
 
   double WriteRateMbPerSec() {
@@ -947,6 +970,7 @@ class KvPageSpillStore {
     (Enabled() ? cv_ : done_cv_).notify_one();
   }
 
+  // false with errno.
   static bool WriteAll(int fd, const uint8_t* data, size_t bytes) {
     size_t off = 0;
     while (off < bytes) {
@@ -955,7 +979,10 @@ class KvPageSpillStore {
         if (errno == EINTR) continue;
         return false;
       }
-      if (n == 0) return false;
+      if (n == 0) {
+        errno = ENOSPC;
+        return false;
+      }
       off += static_cast<size_t>(n);
     }
     return true;
@@ -1166,13 +1193,14 @@ class KvPageSpillStore {
     return state == FileState::Good;
   }
 
-  bool WriteVerifiedFile(const std::string& name, const char magic[8], const PageKey& key,
-                         const uint8_t* payload, size_t payload_bytes, bool is_protected, bool mtp_valid) {
+  // Returns "" when the file is on the disk and in the index, or the reason (SpillWriteFailures).
+  std::string WriteVerifiedFile(const std::string& name, const char magic[8], const PageKey& key,
+                                const uint8_t* payload, size_t payload_bytes, bool is_protected, bool mtp_valid) {
     const uint64_t total_bytes = kHeaderBytes + payload_bytes + kDigestBytes;
-    if (total_bytes > cfg_.max_disk_bytes || payload_bytes > std::numeric_limits<uint32_t>::max()) return false;
+    if (total_bytes > cfg_.max_disk_bytes || payload_bytes > std::numeric_limits<uint32_t>::max()) return "budget";
     // The folders of other identities leave before any own page. Not under disk_mu_: a removal can take seconds.
     siblings_->Trim(DiskUsedBytes(), total_bytes, cfg_.max_disk_bytes, /*force=*/false);
-    if (StateBytesOver(cfg_.max_disk_bytes, 0, siblings_->Bytes(), total_bytes)) return false;  // they could not leave
+    if (StateBytesOver(cfg_.max_disk_bytes, 0, siblings_->Bytes(), total_bytes)) return "budget";  // they could not leave
 
     std::array<uint8_t, kHeaderBytes> hdr{};
     std::memcpy(hdr.data(), magic, 8);
@@ -1192,21 +1220,26 @@ class KvPageSpillStore {
     const std::string tmp_name = name + ".tmp." + std::to_string(seq);
     const int fd = ::openat(dir_fd_.Get(), tmp_name.c_str(),
                             O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return false;
+    if (fd < 0) return SpillIoReason(errno);
     bool ok = WriteAll(fd, hdr.data(), hdr.size()) && WriteAll(fd, payload, payload_bytes) &&
               WriteAll(fd, digest.data(), digest.size());
-    if (::close(fd) != 0) ok = false;
+    int error = ok ? 0 : errno;  // the first error: close and unlinkat can set errno again
+    if (::close(fd) != 0 && ok) {
+      error = errno;
+      ok = false;
+    }
     if (!ok) {
       ::unlinkat(dir_fd_.Get(), tmp_name.c_str(), 0);
-      return false;
+      return SpillIoReason(error);
     }
     std::lock_guard<std::mutex> lock(disk_mu_);
     if (::renameat(dir_fd_.Get(), tmp_name.c_str(), dir_fd_.Get(), name.c_str()) != 0) {
+      error = errno;
       ::unlinkat(dir_fd_.Get(), tmp_name.c_str(), 0);
-      return false;
+      return SpillIoReason(error);
     }
     RecordDiskEntryLocked(name, total_bytes, is_protected, mtp_valid);
-    return true;
+    return {};
   }
 
   // Unread: an error of the system says nothing about the file.
@@ -1274,6 +1307,30 @@ class KvPageSpillStore {
                : FileState::GoneOrWrong;
   }
 
+  // The ledger and the rate of a write that is on the disk. An exception here must not turn a good write into a failed one.
+  KvDayWrites CountWrite(uint64_t day_id, uint64_t bytes) noexcept {
+    KvDayWrites day_writes;
+    try {
+      day_writes = ledger_->Charge(day_id, bytes);
+      RecordWriteRateSample(bytes);
+    } catch (...) {
+      std::fprintf(stderr, "kv-pool: spill count failed after a good write\n");
+    }
+    return day_writes;
+  }
+
+  // One line for each run of failed writes: a full disk fails each page. Only the worker calls it.
+  void LogWriteResult(const std::string& failure) noexcept {
+    const bool first = !failure.empty() && !write_failing_;
+    write_failing_ = !failure.empty();
+    if (!first) return;
+    try {
+      cfg_.log("kv-pool: spill write failed reason=" + failure);
+    } catch (...) {
+      std::fprintf(stderr, "kv-pool: spill write failed reason=%s\n", failure.c_str());
+    }
+  }
+
   void WorkerLoop() {
     for (;;) {
       SpillJob job;
@@ -1287,8 +1344,7 @@ class KvPageSpillStore {
         writing_key_ = job.key;
         writing_gdp_ = job.is_gdp;
       }
-      bool ok = false;
-      KvDayWrites day_writes;
+      std::string failure;  // empty: the file is on the disk. Each reason fits in the string object.
       const uint64_t payload_bytes = job.payload.size();
       try {
         if (cfg_.write_delay_ms > 0) {
@@ -1297,17 +1353,22 @@ class KvPageSpillStore {
         const std::string ext = job.is_gdp ? ".gdp" : ".kvp";
         const char* magic = job.is_gdp ? kGdpMagic : kKvMagic;
         const std::string name = PageFileStem(job.key) + ext;
-        ok = WriteVerifiedFile(name, magic, job.key, job.payload.data(), job.payload.size(), job.is_protected,
-                               job.mtp_valid);
-        if (ok) {
-          day_writes = ledger_->Charge(job.day_id, payload_bytes);
-          RecordWriteRateSample(payload_bytes);
-        }
+        failure = WriteVerifiedFile(name, magic, job.key, job.payload.data(), job.payload.size(), job.is_protected,
+                                    job.mtp_valid);
+      } catch (const std::bad_alloc&) {
+        failure = "memory";
       } catch (...) {
-        ok = false;
+        failure = "fault";
       }
+      const bool ok = failure.empty();
+      const KvDayWrites day_writes = ok ? CountWrite(job.day_id, payload_bytes) : KvDayWrites{};
+      LogWriteResult(failure);
       {
         std::lock_guard<std::mutex> lock(mu_);
+        if (!ok) {
+          ++write_failures_.count;
+          write_failures_.last_error = std::move(failure);
+        }
         completed_.push_back(
             CompletedSpill{job.page_id, job.is_gdp, job.aux_ticket, ok, ok ? payload_bytes : 0, day_writes});
         writing_ = false;
@@ -1357,6 +1418,7 @@ class KvPageSpillStore {
   uint64_t spilled_kv_pages_ = 0;
   uint64_t spilled_kv_bytes_ = 0;
   std::atomic<uint64_t> pages_reloaded_{0};
+  std::atomic<uint64_t> checkpoints_reloaded_{0};
 
   std::mutex rate_mu_;
   std::deque<WriteRateSample> recent_writes_;
@@ -1369,6 +1431,8 @@ class KvPageSpillStore {
   bool writing_ = false;
   bool writing_gdp_ = false;
   std::optional<PageKey> writing_key_;  // Guarded by mu_.
+  SpillWriteFailures write_failures_;   // Guarded by mu_.
+  bool write_failing_ = false;          // The last write failed. Only the worker uses it.
   bool paused_for_test_ = false;        // Guarded by mu_.
   bool stop_ = false;
   std::thread worker_;

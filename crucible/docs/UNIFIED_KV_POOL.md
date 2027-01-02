@@ -147,6 +147,20 @@ In `GET /v1/crucible/kv-pool`, `spill.pages_dropped_total` counts rejected reser
 It equals the sum of `dropped_thermal`, `dropped_write_cap`, `dropped_queue_full` and `dropped_rate_limited`.
 Each pool logs cumulative counts to stderr on a rejection, at most once every 30 seconds.
 
+An accepted write can still fail on the disk. `spill.write_failures_total` counts the failed page and checkpoint writes, and `spill.last_write_error` gives the reason of the newest one.
+The reason stays after later writes succeed, and is `null` before the first failure:
+
+| Reason | Cause |
+|---|---|
+| `full` | The disk or the disk quota has no space. |
+| `io errno=N` | The system refused to open, write, close, or rename the file. `13` means no permission, and `5` means an I/O error. |
+| `budget` | The file does not fit in `--state-disk-gib`, next to the files that the store cannot remove. |
+| `memory` | The server had no memory for the write. |
+| `fault` | Another error in the server. |
+
+The server logs `kv-pool: spill write failed reason=...` once for each run of failed writes. The next good write ends the run.
+`spill.pages_reloaded_total` counts the pages that the pool read back from the disk, and `spill.checkpoints_reloaded_total` counts the checkpoints.
+
 Each accepted spill issues a tracked `SpillTicket` bound to a unique `budget_id` and `ticket_id`.
 Duplicate, fabricated, or cross-budget tickets are rejected safely by `Complete`.
 
@@ -361,6 +375,9 @@ On Mistral 5 Nano, the route returns sanitized numeric metrics and opaque reques
     "pending_bytes": 0,
     "pages_spilled_total": 0,
     "pages_reloaded_total": 0,
+    "checkpoints_reloaded_total": 0,
+    "write_failures_total": 0,
+    "last_write_error": null,
     "pages_dropped_total": 0,
     "dropped_thermal": 0,
     "dropped_write_cap": 0,

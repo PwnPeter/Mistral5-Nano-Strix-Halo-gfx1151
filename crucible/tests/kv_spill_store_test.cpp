@@ -23,6 +23,7 @@
 std::function<int(std::string_view name, int flags)> before_openat;
 std::function<void(std::string_view name, int flags)> after_openat;
 std::function<int()> before_read;
+std::function<ssize_t(size_t bytes)> before_write;
 std::function<void(std::string_view name)> after_renameat;
 extern "C" int openat(int dir, const char* name, int flags, ...) {
   mode_t mode = 0;
@@ -44,6 +45,14 @@ extern "C" ssize_t read(int fd, void* data, size_t bytes) {
   if (before_read)
     if (const int fault = before_read()) { errno = fault; return -1; }
   return ::syscall(SYS_read, fd, data, bytes);
+}
+extern "C" ssize_t write(int fd, const void* data, size_t bytes) {
+  if (before_write) {
+    const ssize_t r = before_write(bytes);
+    if (r < 0) { errno = int(-r); return -1; }
+    if (r == 0) return 0;
+  }
+  return ::syscall(SYS_write, fd, data, bytes);
 }
 extern "C" int renameat(int from, const char* old_name, int to, const char* name) noexcept {
   const int result = int(::syscall(SYS_renameat, from, old_name, to, name));
@@ -687,6 +696,78 @@ void ProbeDrmFailsClosedWhenGttUsedIsUnreadable() {
   assert(!GpuMemHasRoomForSegment(sample, 0, 10ULL << 30, 4ULL << 30));
 }
 
+size_t TmpFilesIn(const fs::path& folder) {
+  size_t files = 0;
+  for (const auto& item : fs::directory_iterator(folder))
+    files += item.path().filename().string().find(".tmp.") != std::string::npos;
+  return files;
+}
+
+// A full disk fails each page, so a run of failed writes gives one line, with the reason of its first failure.
+void FailedWritesLogOncePerRun() {
+  auto config = Config(NewRoot("write-failures"), "engine", 20);
+  std::vector<std::string> lines;
+  config.log = [&](const std::string& line) { lines.push_back(line); };
+  KvPageSpillStore store(std::move(config));
+  const fs::path folder = store.PageDirectory();
+  assert(store.WriteFailures().count == 0 && store.WriteFailures().last_error.empty());
+
+  uint32_t tag = 0;
+  uint64_t failures = 0;
+  const auto fails = [&](FileType type, const std::string& reason) {
+    assert(!type.Write(store, ++tag) && !type.Has(store, tag));
+    const auto status = store.WriteFailures();
+    assert(status.count == ++failures && status.last_error == reason);
+    assert(TmpFilesIn(folder) == 0);
+  };
+  const auto run_ends = [&](const std::string& reason) {
+    assert(lines == std::vector<std::string>{"kv-pool: spill write failed reason=" + reason});
+    assert(kPage.Write(store, ++tag) && kPage.Reload(store, tag) && lines.size() == 1);
+    assert(store.WriteFailures().count == failures && !store.WriteFailures().last_error.empty());
+    lines.clear();
+  };
+
+  const std::pair<ssize_t, std::string> writes[] = {
+      {-EIO, "io errno=5"}, {-ENOSPC, "full"}, {-EDQUOT, "full"}, {0, "full"}};
+  for (const auto& [result, reason] : writes) {
+    before_write = [&](size_t) { return result; };
+    for (const FileType type : {kPage, kCheckpoint}) fails(type, reason);
+    before_write = nullptr;
+    run_ends(reason);
+  }
+
+  before_openat = [](std::string_view name, int) { return name.find(".tmp.") != name.npos ? EACCES : 0; };
+  fails(kPage, "io errno=13");
+  before_openat = nullptr;
+  before_write = [](size_t) { return -EIO; };
+  fails(kPage, "io errno=5");
+  before_write = nullptr;
+  run_ends("io errno=13");
+
+  const fs::path in_the_way = kPage.Path(store, tag + 1);
+  fs::create_directory(in_the_way);
+  fails(kPage, "io errno=" + std::to_string(EISDIR));
+  fs::remove(in_the_way);
+  run_ends("io errno=" + std::to_string(EISDIR));
+
+  before_openat = [](std::string_view, int) -> int { throw std::bad_alloc(); };
+  fails(kPage, "memory");
+  before_openat = nullptr;
+  run_ends("memory");
+
+  before_openat = [](std::string_view, int) -> int { throw std::runtime_error("open"); };
+  fails(kPage, "fault");
+  before_openat = nullptr;
+  run_ends("fault");
+
+  store.EnqueueSpill(0, Key(++tag), std::vector<uint8_t>(20 * kFile));
+  store.Flush();
+  const auto done = store.DrainCompleted();
+  assert(done.size() == 1 && !done[0].succeeded && store.WriteFailures().count == ++failures);
+  run_ends("budget");
+  assert(store.WriteFailures().last_error == "budget");
+}
+
 }  // namespace
 
 // kv_spill_store_test NAME: one test alone.
@@ -698,7 +779,8 @@ int main(int argc, char** argv) {
       TEST(LedgerAddsAllEngines), TEST(LedgerAddsConcurrentEngines), TEST(RunningEnginesShareTheDailyLimit), TEST(BusyLedgerLockDelaysTheCharge),
       TEST(LedgerStopParksUnderABusyLock), TEST(LedgerStopTakesItsParkedBytes), TEST(LedgerStopSurvivesOom), TEST(LedgerParkedDays), TEST(LedgerIgnoresDayZero),
       TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
-      TEST(LedgerStopSurvivesTheLog), TEST(ProbeDrmFailsClosedWhenGttUsedIsUnreadable)};
+      TEST(LedgerStopSurvivesTheLog), TEST(ProbeDrmFailsClosedWhenGttUsedIsUnreadable),
+      TEST(FailedWritesLogOncePerRun)};
 #undef TEST
   bool found = false;
   for (const auto& [name, test] : tests) {

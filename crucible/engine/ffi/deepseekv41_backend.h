@@ -105,15 +105,6 @@ inline sampling::Options ValidateSampling(const OpenRequest& req, int vocab, int
   return base;
 }
 
-inline std::string Dsv41FindTokenizerJson(const std::string& checkpoint) {
-  const std::filesystem::path root(checkpoint);
-  for (const auto& candidate : {root / "tokenizer.json", root / "tokenizer-compat" / "tokenizer.json"}) {
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(candidate, ec)) return candidate.string();
-  }
-  return {};
-}
-
 // Extracts </think> and ｜DSML｜ token IDs from tokenizer.json (added_tokens, with model.vocab fallback).
 inline void Dsv41FindSpecialTokenIds(const std::string& tok_path, int vocab, int& think_end_out, int& dsml_out) {
   think_end_out = -1;
@@ -121,6 +112,7 @@ inline void Dsv41FindSpecialTokenIds(const std::string& tok_path, int vocab, int
   if (tok_path.empty()) return;
   static constexpr uint64_t kMaxTokenizerBytes = uint64_t{64} << 20;
   std::error_code ec;
+  if (!std::filesystem::is_regular_file(tok_path, ec) || ec) return;
   const uint64_t fsize = std::filesystem::file_size(tok_path, ec);
   if (ec || fsize == 0 || fsize > kMaxTokenizerBytes) return;
   std::ifstream in(tok_path, std::ios::binary);
@@ -208,7 +200,7 @@ struct Dsv41ConstraintBundle {
     if (cached != -2) return cached;
     int think_end = -1;
     int dsml = -1;
-    Dsv41FindSpecialTokenIds(Dsv41FindTokenizerJson(checkpoint), vocab, think_end, dsml);
+    Dsv41FindSpecialTokenIds(crucible::FindTokenizerJson(checkpoint), vocab, think_end, dsml);
     default_think_end->store(think_end, std::memory_order_release);
     return think_end;
   }
@@ -221,7 +213,7 @@ inline std::shared_ptr<Dsv41ConstraintBundle> MakeDsv41ConstraintBundle(
   bundle->vocab = cfg.geom.vocab_size;
   auto think_end_cell = bundle->default_think_end;
   bundle->service = crucible::StartConstraintService([checkpoint, cfg, think_end_cell]() {
-    const std::string tok_path = Dsv41FindTokenizerJson(checkpoint);
+    const std::string tok_path = crucible::FindTokenizerJson(checkpoint);
     if (tok_path.empty()) {
       throw crucible::ConstraintError("constraint_vocab: the tokenizer file does not open");
     }
@@ -361,9 +353,18 @@ inline uint64_t HashDsv41EngramTokenMap(std::span<const int> token_map) {
 // tokenizer.json. The map itself is not known yet when the session opens the folder, so the key holds the file's hash.
 // The map also enters the policy tenant of each page (Dsv41PolicyTenant).
 inline std::string Dsv41SpillIdentity(const std::string& checkpoint, int layers, bool dspark) {
-  const std::string tokenizer = Dsv41FindTokenizerJson(checkpoint);
+  const std::string tokenizer = crucible::FindTokenizerJson(checkpoint);
   std::string sha = "none";
   if (!tokenizer.empty()) {
+    std::error_code ec;
+    static constexpr uint64_t kMaxTokenizerBytes = uint64_t{64} << 20;
+    if (!std::filesystem::is_regular_file(tokenizer, ec) || ec) {
+      throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41: --state-dir needs a readable tokenizer.json");
+    }
+    const uint64_t fsize = std::filesystem::file_size(tokenizer, ec);
+    if (ec || fsize > kMaxTokenizerBytes) {
+      throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41: --state-dir needs a readable tokenizer.json");
+    }
     std::ifstream in(tokenizer, std::ios::binary);
     crucible::Sha256 hash;
     std::vector<char> buf(size_t{1} << 20);

@@ -68,6 +68,16 @@ inline void AppendSpillDrops(std::ostream& out, const SpillBudgetStats& stats) {
       << R"(,"dropped_rate_limited":)" << stats.drop_rate_limited;
 }
 
+// The reloads and the failed writes of the disk tier. Null: the pool has no disk tier. The reason words need no JSON escape.
+inline void AppendSpillFileCounts(std::ostream& out, nemochonk::KvPageSpillStore* store) {
+  const auto failures = store ? store->WriteFailures() : nemochonk::SpillWriteFailures{};
+  out << R"(,"pages_reloaded_total":)" << (store ? store->PagesReloadedTotal() : 0)
+      << R"(,"checkpoints_reloaded_total":)" << (store ? store->CheckpointsReloadedTotal() : 0)
+      << R"(,"write_failures_total":)" << failures.count << R"(,"last_write_error":)";
+  if (failures.last_error.empty()) out << "null";
+  else out << '"' << failures.last_error << '"';
+}
+
 template<class Backend, class Checkpoints>
 struct KvSpillWriter {
   KvPagePool& pool;
