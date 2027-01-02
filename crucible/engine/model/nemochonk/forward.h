@@ -2295,7 +2295,7 @@ class Network final : public Model {
                        bool run_dmtp, std::vector<int>& out_input, DFlashTreeFork& out_fork);
   // True batched multi-slot DFlash2 drafting (C = 2..8): reads drafter & ScreenHead weights ONCE across all C slots!
   void DraftDFlash2Batch(const std::vector<dflash2_gpu::BatchSlotDesc>& descs, int route_k,
-                         std::vector<dflash2_gpu::DraftLinearOut>& out_slots);
+                         std::vector<dflash2_gpu::DraftLinearOut>& out_slots, bool ragged_batch = false);
 #endif
   bool dflash_active_ = false;
   bool dflash_tree_ = false;

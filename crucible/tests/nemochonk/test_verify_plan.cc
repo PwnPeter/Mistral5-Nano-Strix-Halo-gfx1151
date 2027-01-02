@@ -101,10 +101,104 @@ static void TestFinalRowsDirectFp8() {
   assert(final_rows::UseAttendWide(true, false, true, 16384, 32768));
 }
 
+static void TestRaggedDFlashPlan() {
+  // 1. Calibration updates only up to first mismatch (censored tail) and ignores invalid scores.
+  NemoDFlashCalibration cal{};
+  const float obs[] = {0.92f, 0.55f, 0.15f};
+  cal.Observe(obs, 1);
+  assert(cal.Predict(0.92f) > NemoDFlashCalibration{}.Predict(0.92f));
+  assert(cal.Predict(0.55f) < NemoDFlashCalibration{}.Predict(0.55f));
+  assert(cal.Predict(0.15f) == NemoDFlashCalibration{}.Predict(0.15f));  // censored
+  const float bad[] = {0.90f, std::numeric_limits<float>::quiet_NaN(), 0.90f};
+  NemoDFlashCalibration cal_bad{};
+  cal_bad.Observe(bad, 3);
+  assert(cal_bad.bins[3].trials == 1 && cal_bad.bins[3].hits == 1);
+  cal.Reset();
+  assert(cal.Predict(0.92f) == NemoDFlashCalibration{}.Predict(0.92f));
+
+  // 2. C4 heterogeneous allocation within native DecodeRows() = 16 AND per-slot cap <= 7:
+  // 1 high-confidence code lane (7 drafts @ 0.98) + 3 low-confidence prose lanes (0.05).
+  // Cold prior gives 6 drafts (2x uniform C4's 3); calibrated high-acceptance code lane expands to all 7!
+  std::array<float, 7> high{}, low{};
+  high.fill(0.98f);
+  low.fill(0.05f);
+  {
+    NemoRaggedDFlashPlan plan{};
+    NemoDFlashCalibration fresh{};
+    plan.Include(0, fresh, high, 7);
+    plan.Include(1, fresh, low, 7);
+    plan.Include(2, fresh, low, 7);
+    plan.Include(3, fresh, low, 7);
+    const auto w = plan.Choose(/*active_sessions=*/4, /*neural_lanes=*/4, /*row_budget=*/16);
+    assert(w[0] == 6 && w[1] == 0 && w[2] == 0 && w[3] == 0);
+    assert(4 + w[0] + w[1] + w[2] + w[3] <= 16);
+
+    NemoDFlashCalibration hot{};
+    for (int step = 0; step < 3; ++step) hot.Observe(high, 7);
+    NemoRaggedDFlashPlan cal_plan{};
+    cal_plan.Include(0, hot, high, 7);
+    cal_plan.Include(1, fresh, low, 7);
+    cal_plan.Include(2, fresh, low, 7);
+    cal_plan.Include(3, fresh, low, 7);
+    const auto cw = cal_plan.Choose(4, 4, 16);
+    assert(cw[0] == 7 && cw[1] == 0 && cw[2] == 0 && cw[3] == 0);
+    assert(4 + cw[0] + cw[1] + cw[2] + cw[3] <= 16);
+  }
+
+  // 3. Two-dimensional P0 budget: lookup reservation BEFORE neural allocation + strict <= 16 total & <= 7 per lane.
+  {
+    NemoRaggedDFlashPlan plan{};
+    NemoDFlashCalibration fresh{};
+    for (int l = 0; l < 3; ++l) plan.Include(l, fresh, high, 7);
+    // 4 active sessions, 1 lookup lane already took 6 drafts (base = 4 + 6 = 10, leaving 6 rows for 3 neural lanes).
+    const auto w = plan.Choose(4, 3, 16, /*reserved_lookup_drafts=*/6,
+                               NemoRaggedDFlashPlan::LookupExpectedTokens(6));
+    const int sum = w[0] + w[1] + w[2];
+    assert(sum <= 6 && 4 + 6 + sum <= 16);
+    for (int l = 0; l < 3; ++l) assert(w[l] <= 7);
+    assert(sum == 6);  // All 6 remaining rows used by high-confidence neural lanes.
+  }
+
+  // 4. C8 native DecodeRows() = 16: 2 high-confidence lanes steal unused rows from 6 uncertain lanes!
+  {
+    NemoRaggedDFlashPlan plan{};
+    NemoDFlashCalibration fresh{};
+    for (int l = 0; l < 8; ++l) plan.Include(l, fresh, l < 2 ? high : low, 7);
+    const auto w = plan.Choose(8, 8, 16);
+    int sum = 0;
+    for (int l = 0; l < 8; ++l) {
+      assert(w[l] <= 7);
+      sum += w[l];
+    }
+    assert(8 + sum <= 16);
+    assert(w[0] == 4 && w[1] == 4);  // 4 drafts each (vs 1 in uniform C8!)
+    for (int l = 2; l < 8; ++l) assert(w[l] == 0);
+  }
+
+  // 5. Invalid/NaN confidence terminates only that lane's eligible prefix.
+  {
+    NemoRaggedDFlashPlan plan{};
+    NemoDFlashCalibration fresh{};
+    const float partial[] = {0.98f, std::numeric_limits<float>::quiet_NaN(), 0.98f};
+    plan.Include(0, fresh, partial, 3);
+    plan.Include(1, fresh, high, 5);
+    const auto w = plan.Choose(2, 2, 16);
+    assert(w[0] == 1 && w[1] == 5);
+  }
+
+  // 6. BatchDFlashDepth preserves uniform cap (exact/non-ragged) and allows up to min(7, rows-active) when ragged.
+  assert(BatchDFlashDepth(4, 16, false) == 3);
+  assert(BatchDFlashDepth(4, 16, true) == 7);
+  assert(BatchDFlashDepth(8, 16, false) == 1);
+  assert(BatchDFlashDepth(8, 16, true) == 7);
+  assert(BatchDFlashDepth(8, 12, true) == 4);
+}
+
 int main() {
   TestAdaptiveDFlashWidth();
   TestBatchVerifyPlanner();
   TestFinalRowsDirectFp8();
+  TestRaggedDFlashPlan();
   std::puts("test_verify_plan: PASS");
   return 0;
 }

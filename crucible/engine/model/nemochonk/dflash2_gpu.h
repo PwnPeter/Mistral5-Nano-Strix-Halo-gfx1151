@@ -288,7 +288,7 @@ void LaunchLinearWalk(const GpuWeightsRef& w, const float* hproj, const int* can
 
 void LaunchLinearWalkBatch(const GpuWeightsRef& w, const float* hproj, const int* cand_ids, const float* unary,
                            const BatchSlotDesc* descs_dev, int num_slots, const AdaptiveVerifyCurve& curve,
-                           DraftLinearOut* out_dev, void* stream);
+                           DraftLinearOut* out_dev, void* stream, bool ragged_batch = false);
 
 void LaunchLinearWalkStep(const GpuWeightsRef& w, const float* hproj, const int* cand_ids, const float* unary,
                           const SingleStepArgs* args_dev, DraftLinearOut* out_dev, void* stream, int row_offset = 0);
@@ -390,6 +390,7 @@ struct OwnedGpuSlot {
   bool stale = false;   // Set when C>=2 native DecodeBatch advances slot without DFlash taps
   DFlashHybridArbiter arbiter{};
   NemoDraftHistory width_history{};
+  NemoDFlashCalibration ragged_cal{};
   GpuKvSlotRef ref{};
 
   void Init(const NemoDFlashGeometry& g, bool alloc_pending = false) {
@@ -420,6 +421,7 @@ struct OwnedGpuSlot {
     stale = false;
     arbiter.Reset();
     width_history.Reset();
+    ragged_cal.Reset();
   }
 };
 
@@ -515,6 +517,15 @@ inline bool ResolveDFlashGraphEnabled(bool exact, DFlashHeadMode head_mode) {
   throw std::invalid_argument("nemochonk dflash2: CRUCIBLE_DRAFT_CHAIN graph must be 0 or 1, got " + val);
 }
 
+inline bool ResolveDFlashRaggedEnabled(bool exact) {
+  if (exact) return false;
+  std::string val;
+  if (!ParseDraftChainOption(crucible::SwitchText("CRUCIBLE_DRAFT_CHAIN"), "ragged", val) || val.empty()) return true;
+  if (val == "1" || val == "on" || val == "true") return true;
+  if (val == "0" || val == "off" || val == "false") return false;
+  throw std::invalid_argument("nemochonk dflash2: CRUCIBLE_DRAFT_CHAIN ragged must be 0 or 1, got " + val);
+}
+
 inline bool ResolveDFlashHybridEnabled(bool exact) {
   if (exact || !wave15::think_mtp) return false;
   std::string val;
@@ -605,6 +616,7 @@ class GpuRuntime {
     dmtp_mode_ = ResolveDFlashDmtpMode(exact, tree);
     batch_mtp_min_ = ResolveDFlashBatchMtpMin(exact);
     ewma_arbiter_ = ResolveDFlashEwmaArbiter(exact);
+    ragged_enabled_ = ResolveDFlashRaggedEnabled(exact);
     long_ctx_mtp_min_ = ResolveLongCtxMtpMin(exact, crucible::SwitchText("CRUCIBLE_DRAFT_CHAIN"));
     const LinearStorage dense_mode = ResolveDFlashBitsMode(exact);
 
@@ -912,6 +924,8 @@ class GpuRuntime {
   int BatchMtpMin() const noexcept { return batch_mtp_min_; }
   int LongCtxMtpMin() const noexcept { return long_ctx_mtp_min_; }
   bool EwmaArbiterEnabled() const noexcept { return ewma_arbiter_; }
+  bool RaggedEnabled() const noexcept { return ragged_enabled_; }
+  NemoDFlashCalibration& RaggedCal(int slot) { EnsureSlot(slot); return slots_[size_t(slot)]->ragged_cal; }
 
   void MarkStale(int slot) noexcept {
     if (slot < 0 || slot >= kMaxSlots || !slots_[size_t(slot)]) return;
@@ -1446,7 +1460,7 @@ class GpuRuntime {
   int dmtp_mode_ = 0;
   int batch_mtp_min_ = 0;
   int long_ctx_mtp_min_ = 0;
-  bool ewma_arbiter_ = false;
+  bool ewma_arbiter_ = false, ragged_enabled_ = false;
 
   OwnedGpuLinear fc_, sel_hidden_proj_;
   DevBuf hidden_norm_, norm_, sel_pred_, sel_succ_;

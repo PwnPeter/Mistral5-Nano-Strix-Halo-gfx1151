@@ -1580,7 +1580,7 @@ class NemoSession final : public ffi::SessionBackend {
           model_.SetRace(RaceFor(s));
         }
         const int slot_depth = df_turn
-            ? (ids.size() == 1 ? model_.DFlashMaxSpec() : BatchDFlashDepth(int(ids.size()), model_.DecodeRows()))
+            ? (ids.size() == 1 ? model_.DFlashMaxSpec() : BatchDFlashDepth(int(ids.size()), model_.DecodeRows(), !exact_batch))
             : (ids.size() == 1 ? kTreeDepth : BatchDraftDepth(int(ids.size()), exact_batch, model_.DecodeRows()));
         const int depth = verify ? std::min({s.request.spec,remaining-1,slot_depth}) : 0;
         if (verify && s.lookup && remaining>1 &&

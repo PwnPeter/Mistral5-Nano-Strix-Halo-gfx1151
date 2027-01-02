@@ -29,6 +29,7 @@ inline constexpr float kDFlashSpareMinReach = 0.10f;
 struct DraftLinearOut {
   int count = 0;                                 // Number of primary drafted tokens (0..15)
   int tokens[dflash::kBlockRows - 1] = {};       // Primary drafted token IDs
+  float probs[dflash::kBlockRows - 1] = {};      // Per-step selector confidence p(tokens[e]) for ragged batch planning
   int alt_count = 0;                             // Spare-row 2nd-choice alternates in same DecodeWidth bucket (0..3)
   int alt_tokens[kDFlashSpareMaxAlts] = {};      // Alternate token IDs
   int8_t alt_parents[kDFlashSpareMaxAlts] = {};  // Parent verify row in [0..count-1] for each alternate

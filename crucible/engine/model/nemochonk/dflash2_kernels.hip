@@ -1358,44 +1358,33 @@ __device__ __forceinline__ void RunLinearWalkDevice(
     const int* __restrict__ cand_ids, const float* __restrict__ unary, int max_d, int k, int rank, int anchor,
     float softcap, double temperature, uint64_t seed, int pos, const AdaptiveVerifyCurve& curve,
     DraftLinearOut* __restrict__ out_slot, int dmtp_mode = 0, const int* t1_mtp_dev = nullptr,
-    const float* t1_mtp_prob_dev = nullptr, int row_offset = 0) {
+    const float* t1_mtp_prob_dev = nullptr, int row_offset = 0, bool ragged_batch = false) {
   __shared__ float smem[8];
   __shared__ float raw_sc[kDFlashMaxTopK];
   __shared__ int second_tok[dflash::kBlockRows - 1];
   __shared__ float second_reach[dflash::kBlockRows - 1];
-  __shared__ int shared_pred;
-  __shared__ float best_s;
-  __shared__ int best_c;
-  __shared__ int best_tok;
-  __shared__ float second_s;
-  __shared__ int second_c;
-  __shared__ int second_id;
-  __shared__ float p_cum;
-  __shared__ float e_acc;
-  __shared__ float best_tps;
-  __shared__ int best_d;
+  __shared__ int shared_pred, best_c, best_tok, second_c, second_id, best_d;
+  __shared__ float best_s, second_s, p_cum, e_acc, best_tps;
   const int t = int(threadIdx.x);
   const bool seed_t1 = (dmtp_mode == 1 || dmtp_mode == 3) && t1_mtp_dev != nullptr && max_d > 0;
+  const bool solo_curve = curve.enabled && !ragged_batch;
+  const bool need_probs = curve.enabled || ragged_batch;
   if (t == 0) {
-    shared_pred = anchor;
-    p_cum = 1.0f;
-    e_acc = 1.0f;
-    best_tps = -1.0f;
-    best_d = max_d;
+    shared_pred = anchor; p_cum = 1.0f; e_acc = 1.0f; best_tps = -1.0f; best_d = max_d;
     for (int i = 0; i < dflash::kBlockRows - 1; ++i) {
-      second_tok[i] = -1;
-      second_reach[i] = 0.0f;
+      second_tok[i] = -1; second_reach[i] = 0.0f; out_slot->probs[i] = 0.0f;
     }
     if (seed_t1) {
       const int t1 = max(*t1_mtp_dev, 0);
       out_slot->tokens[0] = t1;
       shared_pred = t1;
-      if (curve.enabled) {
+      if (need_probs) {
         float p0 = t1_mtp_prob_dev ? *t1_mtp_prob_dev : 0.85f;
         if (!(p0 > 0.0f && p0 <= 1.0f)) p0 = 0.85f;
+        out_slot->probs[0] = p0;
         p_cum = p0;
         e_acc = 1.0f + p_cum;
-        if (1 >= min(max(curve.min_d, 1), max_d)) {
+        if (solo_curve && 1 >= min(max(curve.min_d, 1), max_d)) {
           const float denom = curve.draft_ms + curve.verify_ms[2];
           best_tps = (denom > 0.0f) ? (e_acc / denom) : 0.0f;
           best_d = 1;
@@ -1453,13 +1442,12 @@ __device__ __forceinline__ void RunLinearWalkDevice(
     if (t == 0) {
       out_slot->tokens[e] = best_tok;
       shared_pred = best_tok;
-      if (curve.enabled) {
+      if (need_probs) {
         float peak = -INFINITY;
         for (int c = 0; c < k; ++c) peak = fmaxf(peak, raw_sc[c]);
-        const float pscale = (temperature > 0.0) ? float(1.0 / temperature) : curve.temp_scale;
-        float den = 0.0f;
-        float chosen_num = 0.0f;
-        float second_num = 0.0f;
+        const float pscale = (temperature > 0.0) ? float(1.0 / temperature)
+                                                 : (curve.temp_scale > 0.0f ? curve.temp_scale : 1.0f);
+        float den = 0.0f, chosen_num = 0.0f, second_num = 0.0f;
         for (int c = 0; c < k; ++c) {
           const float wv = (isfinite(raw_sc[c]) && isfinite(peak)) ? expf((raw_sc[c] - peak) * pscale) : 0.0f;
           den += wv;
@@ -1468,37 +1456,36 @@ __device__ __forceinline__ void RunLinearWalkDevice(
         }
         const float p_parent = p_cum;
         const float pe = (den > 0.0f) ? (chosen_num / den) : 0.0f;
-        const float p2 = (den > 0.0f && second_c >= 0) ? (second_num / den) : 0.0f;
-        second_tok[e] = second_id;
-        second_reach[e] = p_parent * p2;
-        p_cum *= pe;
-        e_acc += p_cum;
-        const int d_cur = e + 1;
-        const int min_d = min(max(curve.min_d, 1), max_d);
-        if (d_cur >= min_d) {
-          const int m = d_cur + 1;
-          const float denom = curve.draft_ms + curve.verify_ms[m];
-          const float tps = (denom > 0.0f) ? (e_acc / denom) : 0.0f;
-          if (tps > best_tps) {
-            best_tps = tps;
-            best_d = d_cur;
+        out_slot->probs[e] = pe;
+        if (solo_curve) {
+          const float p2 = (den > 0.0f && second_c >= 0) ? (second_num / den) : 0.0f;
+          second_tok[e] = second_id;
+          second_reach[e] = p_parent * p2;
+          p_cum *= pe;
+          e_acc += p_cum;
+          const int d_cur = e + 1;
+          const int min_d = min(max(curve.min_d, 1), max_d);
+          if (d_cur >= min_d) {
+            const float denom = curve.draft_ms + curve.verify_ms[d_cur + 1];
+            const float tps = (denom > 0.0f) ? (e_acc / denom) : 0.0f;
+            if (tps > best_tps) { best_tps = tps; best_d = d_cur; }
           }
         }
       }
     }
     __syncthreads();
   }
-  const int final_count = curve.enabled ? best_d : max_d;
+  const int final_count = solo_curve ? best_d : max_d;
   if (t == 0) {
     out_slot->count = final_count;
-    if (curve.enabled) {
+    if (solo_curve) {
       SelectSpareRowAlternates(final_count, max_d + 1, out_slot->tokens, second_tok, second_reach, out_slot->alt_tokens,
                                out_slot->alt_parents, &out_slot->alt_count);
     } else {
       out_slot->alt_count = 0;
     }
   }
-  if (t >= final_count && t < dflash::kBlockRows - 1) out_slot->tokens[t] = 0;
+  if (t >= final_count && t < dflash::kBlockRows - 1) { out_slot->tokens[t] = 0; out_slot->probs[t] = 0.0f; }
 }
 
 __global__ void __launch_bounds__(256) LinearWalkKernel(
@@ -1515,14 +1502,14 @@ __global__ void __launch_bounds__(256) LinearWalkBatchKernel(
     const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, const float* __restrict__ hproj,
     const int* __restrict__ cand_ids, const float* __restrict__ unary, int proposals_per_slot, int k, int rank,
     float softcap, const BatchSlotDesc* __restrict__ descs, AdaptiveVerifyCurve curve,
-    DraftLinearOut* __restrict__ out_dev) {
+    DraftLinearOut* __restrict__ out_dev, bool ragged_batch) {
   const int slot = int(blockIdx.x);
   const auto& d = descs[slot];
   const int max_d = min(max(d.max_d, 0), proposals_per_slot);
   const int row0 = slot * proposals_per_slot;
   RunLinearWalkDevice(pred_cb, succ_cb, hproj + size_t(row0) * rank, cand_ids + size_t(row0) * k,
                       unary + size_t(row0) * k, max_d, k, rank, d.anchor_token, softcap, d.temperature, d.seed, d.pos,
-                      curve, out_dev + slot);
+                      curve, out_dev + slot, 0, nullptr, nullptr, 0, ragged_batch);
 }
 
 __global__ void __launch_bounds__(256) LinearWalkStepKernel(
@@ -2406,12 +2393,12 @@ void LaunchLinearWalk(const GpuWeightsRef& w, const float* hproj, const int* can
 
 void LaunchLinearWalkBatch(const GpuWeightsRef& w, const float* hproj, const int* cand_ids, const float* unary,
                            const BatchSlotDesc* descs_dev, int num_slots, const AdaptiveVerifyCurve& curve,
-                           DraftLinearOut* out_dev, void* stream) {
+                           DraftLinearOut* out_dev, void* stream, bool ragged_batch) {
   if (num_slots <= 0) return;
   const auto& g = w.geom;
   LinearWalkBatchKernel<<<num_slots, 256, 0, static_cast<hipStream_t>(stream)>>>(
       w.sel_pred, w.sel_succ, hproj, cand_ids, unary, g.Proposals(), g.selector_top_k, g.selector_rank,
-      g.final_logit_softcap, descs_dev, curve, out_dev);
+      g.final_logit_softcap, descs_dev, curve, out_dev, ragged_batch);
   CheckHip(hipGetLastError(), "LinearWalkBatchKernel");
 }
 

@@ -678,7 +678,7 @@ inline void Network::DraftDFlash2One(int slot_idx, int anchor_token, int pos, in
 }
 
 inline void Network::DraftDFlash2Batch(const std::vector<dflash2_gpu::BatchSlotDesc>& descs, int route_k,
-                                       std::vector<dflash2_gpu::DraftLinearOut>& out_slots) {
+                                       std::vector<dflash2_gpu::DraftLinearOut>& out_slots, bool ragged_batch) {
   const int n_slots = int(descs.size());
   out_slots.assign(size_t(n_slots), {});
   if (n_slots <= 0) return;
@@ -727,7 +727,7 @@ inline void Network::DraftDFlash2Batch(const std::vector<dflash2_gpu::BatchSlotD
   dflash2_gpu::LaunchLinear(w.sel_hidden_proj, ws.draft_out, total_prop, ws.hproj, g.selector_rank, ws.exl3_xh,
                             ws.exl3_xh_elems, exact_, nullptr);
   dflash2_gpu::LaunchLinearWalkBatch(w, ws.hproj, ws.cand_ids, ws.unary, ws.batch_descs, n_slots, curve,
-                                     ws.sel_linear_out, nullptr);
+                                     ws.sel_linear_out, nullptr, ragged_batch);
   Buffer::Fetch(out_slots.data(), ws.sel_linear_out, size_t(n_slots) * sizeof(dflash2_gpu::DraftLinearOut));
 }
 
@@ -930,36 +930,24 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
     return;
   }
 
-  // Multi-stream batched DFlash2 (C = 2..8): ONE batched draft pass amortizes drafter & head weights by C!
+  // Multi-stream batched DFlash2 (C = 2..8): ONE batched draft pass amortizes drafter & head weights by C,
+  // and per-request ragged packing allocates DecodeRows() across heterogeneous lanes (default ON in fast mode).
   Require(!rows.empty() && rows.size() <= kMaxSlots && metadata_.Data(), "invalid batched DFlash2 slots");
   const auto batch_t0 = std::chrono::steady_clock::now();
+  const bool use_ragged = !exact_ && dflash_gpu_->RaggedEnabled();
+  const int row_budget = DecodeRows();
+  int free_draft_rows = std::max(0, row_budget - int(rows.size()));
+  int reserved_lookup_drafts = 0;
+  double reserved_lookup_expected = 0.0;
   gpu::Windows windows{};
   unsigned used = 0;
   std::vector<size_t> draft_row_indices;
   std::vector<dflash2_gpu::BatchSlotDesc> draft_descs;
-  std::array<int, kMaxSlots> batch_slots{}, batch_limits{};
+  std::array<int, kMaxSlots> batch_slots{}, batch_limits{}, verified_drafts{};
   int batch_df_n = 0;
   int max_route_k = kTop;
   draft_row_indices.reserve(rows.size());
   draft_descs.reserve(rows.size());
-
-  for (size_t i = 0; i < rows.size(); ++i) {
-    const auto& r = rows[i];
-    if (r.lookup.empty() && r.depth > 0 && r.pos <= cap_ - 2 &&
-        r.pos <= dflash_geom_.max_context - dflash_geom_.block_size) {
-      const int lim = std::min({r.depth, kLookupRows - 1, dflash_geom_.Proposals(), cap_ - r.pos - 1});
-      if (lim > 0) {
-        batch_slots[size_t(batch_df_n)] = r.slot;
-        batch_limits[size_t(batch_df_n)] = lim;
-        ++batch_df_n;
-      }
-    }
-  }
-  const int batch_adaptive_cap =
-      (!exact_ && batch_df_n > 0)
-          ? dflash_gpu_->PlanAdaptiveDFlashWidth({batch_slots.data(), size_t(batch_df_n)},
-                                                 {batch_limits.data(), size_t(batch_df_n)})
-          : (kLookupRows - 1);
 
   for (size_t i = 0; i < rows.size(); ++i) {
     const auto& r = rows[i];
@@ -973,29 +961,73 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
     w.input[0] = r.token;
     w.count = 1;
     if (!r.lookup.empty()) {
-      const int n = std::min<int>(int(r.lookup.size()), std::min(kLookupRows - 1, cap_ - r.pos - 1));
+      const int n = std::min({int(r.lookup.size()), kLookupRows - 1, cap_ - r.pos - 1, free_draft_rows});
       std::copy_n(r.lookup.begin(), n, w.input + 1);
       w.count += n;
+      free_draft_rows -= n;
+      reserved_lookup_drafts += n;
+      reserved_lookup_expected += NemoRaggedDFlashPlan::LookupExpectedTokens(n);
     } else if (r.depth > 0 && r.pos <= cap_ - 2 && r.pos <= dflash_geom_.max_context - dflash_geom_.block_size) {
-      const int max_d =
-          std::min({r.depth, kLookupRows - 1, dflash_geom_.Proposals(), cap_ - r.pos - 1, batch_adaptive_cap});
-      if (max_d > 0) {
-        draft_row_indices.push_back(i);
-        draft_descs.push_back(dflash_gpu_->MakeSlotDesc(r.slot, r.token, r.pos, max_d, slots_[r.slot]->race.temperature,
-                                                        slots_[r.slot]->race.seed, DFlashSlotPrior(r.slot)));
+      const int lim = std::min({r.depth, kLookupRows - 1, dflash_geom_.Proposals(), cap_ - r.pos - 1});
+      if (lim > 0) {
+        batch_slots[size_t(batch_df_n)] = r.slot;
+        batch_limits[size_t(batch_df_n)] = lim;
+        ++batch_df_n;
       }
     }
   }
+  const int uniform_cap =
+      std::min(BatchDFlashDepth(int(rows.size()), row_budget, false), batch_df_n > 0 ? free_draft_rows / batch_df_n : 0);
+  const int batch_adaptive_cap =
+      (!use_ragged && !exact_ && batch_df_n > 0)
+          ? dflash_gpu_->PlanAdaptiveDFlashWidth({batch_slots.data(), size_t(batch_df_n)},
+                                                 {batch_limits.data(), size_t(batch_df_n)})
+          : (kLookupRows - 1);
 
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const auto& r = rows[i];
+    if (!r.lookup.empty() || r.depth <= 0 || r.pos > cap_ - 2 ||
+        r.pos > dflash_geom_.max_context - dflash_geom_.block_size) {
+      continue;
+    }
+    const int lane_cap = use_ragged ? free_draft_rows : std::min({uniform_cap, batch_adaptive_cap, free_draft_rows});
+    const int max_d = std::min({r.depth, kLookupRows - 1, dflash_geom_.Proposals(), cap_ - r.pos - 1, lane_cap});
+    if (max_d > 0) {
+      draft_row_indices.push_back(i);
+      draft_descs.push_back(dflash_gpu_->MakeSlotDesc(r.slot, r.token, r.pos, max_d, slots_[r.slot]->race.temperature,
+                                                      slots_[r.slot]->race.seed, DFlashSlotPrior(r.slot)));
+    }
+  }
+
+  std::vector<dflash2_gpu::DraftLinearOut> batch_out;
   if (!draft_descs.empty()) {
-    std::vector<dflash2_gpu::DraftLinearOut> batch_out;
-    DraftDFlash2Batch(draft_descs, max_route_k, batch_out);
-    for (size_t bi = 0; bi < draft_row_indices.size(); ++bi) {
-      auto& w = windows[draft_row_indices[bi]];
-      const int max_d = draft_descs[bi].max_d;
-      const int n = std::clamp(batch_out[bi].count, 0, std::min(max_d, kLookupRows - 1));
-      for (int j = 0; j < n; ++j) w.input[1 + j] = batch_out[bi].tokens[j];
-      w.count = 1 + n;
+    DraftDFlash2Batch(draft_descs, max_route_k, batch_out, use_ragged);
+    if (use_ragged) {
+      NemoRaggedDFlashPlan plan{};
+      for (size_t bi = 0; bi < draft_row_indices.size(); ++bi) {
+        const size_t idx = draft_row_indices[bi];
+        const int avail = std::clamp(batch_out[bi].count, 0, std::min(draft_descs[bi].max_d, kLookupRows - 1));
+        plan.Include(int(bi), dflash_gpu_->RaggedCal(rows[idx].slot),
+                     std::span<const float>(batch_out[bi].probs, size_t(avail)), avail);
+      }
+      const auto chosen = plan.Choose(int(rows.size()), int(draft_row_indices.size()), row_budget,
+                                      reserved_lookup_drafts, reserved_lookup_expected);
+      for (size_t bi = 0; bi < draft_row_indices.size(); ++bi) {
+        auto& w = windows[draft_row_indices[bi]];
+        const int n = std::clamp(chosen[bi], 0, std::min({batch_out[bi].count, draft_descs[bi].max_d, kLookupRows - 1}));
+        for (int j = 0; j < n; ++j) w.input[1 + j] = batch_out[bi].tokens[j];
+        w.count = 1 + n;
+        verified_drafts[bi] = n;
+      }
+    } else {
+      for (size_t bi = 0; bi < draft_row_indices.size(); ++bi) {
+        auto& w = windows[draft_row_indices[bi]];
+        const int max_d = draft_descs[bi].max_d;
+        const int n = std::clamp(batch_out[bi].count, 0, std::min(max_d, kLookupRows - 1));
+        for (int j = 0; j < n; ++j) w.input[1 + j] = batch_out[bi].tokens[j];
+        w.count = 1 + n;
+        verified_drafts[bi] = n;
+      }
     }
   }
 
@@ -1014,6 +1046,7 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
       p.Append(w.input[j], r.pos + j, s.race);
     }
   }
+  Require(p.count <= row_budget && p.count <= gpu::kBatchRows, "batched DFlash2 row budget exceeded");
 
   PassScope scope(pass_, logit_rows_, p, &batch_ablate_active_, &batch_stock_mask_);
   if (ablation_active_) {
@@ -1103,7 +1136,16 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
   for (size_t i = 0; i < rows.size(); ++i) {
     dflash_gpu_->CommitCapturedLinear(rows[i].slot, decode_tap_off + windows[i].first, windows[i].kept, rows[i].pos);
   }
-  if (!exact_ && !draft_row_indices.empty()) {
+  if (use_ragged && !draft_row_indices.empty()) {
+    for (size_t bi = 0; bi < draft_row_indices.size(); ++bi) {
+      const size_t idx = draft_row_indices[bi];
+      const int vd = verified_drafts[bi];
+      if (vd > 0) {
+        dflash_gpu_->RaggedCal(rows[idx].slot).Observe(
+            std::span<const float>(batch_out[bi].probs, size_t(vd)), std::max(0, windows[idx].kept - 1));
+      }
+    }
+  } else if (!exact_ && !draft_row_indices.empty()) {
     const double dt_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - batch_t0).count();
     for (size_t bi = 0; bi < draft_row_indices.size(); ++bi) {
       const size_t idx = draft_row_indices[bi];

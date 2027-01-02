@@ -5,6 +5,9 @@
 // src/models/nemochonk_nano/nemochonk_coupled.{hpp,cpp}).
 // Runtime-measured adaptive DFlash-2 width planning is adapted from
 // jaedync/crucible-strix-halo (#612, Apache-2.0, engine/model/muse_glimmer/verify_plan.h).
+// Per-request ragged batched DFlash-2 calibration and packing are adapted from
+// jaedync/crucible-strix-halo (#755/#756, Apache-2.0) and
+// franzmoca/muse-glimmer-gufo-extension (MIT License, draft_policy.cpp).
 #pragma once
 
 #include "long_ctx_arbiter.h"
@@ -306,5 +309,114 @@ inline void ObserveSlotDraftWidth(bool exact, int active_count, NemoDraftHistory
   h->Observe(accepted, (used_cap > 0 && used_cap < max_cap) ? used_cap : 0);
   costs[std::min<size_t>(size_t(active_count), kMaxSlots) - 1].Observe(used_cap, elapsed_sec);
 }
+
+// ---- Per-Request Ragged Batched DFlash-2 Verification Packing (adapted from #755/#756) ----
+// Learns per-slot conditional match probabilities in 4 confidence bins (censored on first mismatch)
+// and allocates heterogeneous verification widths across B=2..8 lanes while strictly enforcing BOTH:
+//   1. Total target verify row budget: active_sessions + reserved_lookup_drafts + sum(widths) <= row_budget
+//   2. Per-slot batched window cap: width[l] <= min(lane_cap, kLookupRows - 1) (<= 7 drafts + anchor = 8 rows)
+// Default ON in fast batched DFlash-2 mode; disabled in CRUCIBLE_EXACT=1.
+struct NemoDFlashCalibration {
+  struct Bin {
+    int hits = 0;
+    int trials = 0;
+  };
+  Bin bins[4]{};
+
+  void Reset() noexcept {
+    for (auto& b : bins) b = {};
+  }
+
+  static constexpr int Bucket(float q) noexcept {
+    return q >= 0.75f ? 3 : q >= 0.50f ? 2 : q >= 0.25f ? 1 : 0;
+  }
+
+  double Predict(float q) const noexcept {
+    if (!(q >= 0.0f && q <= 1.0f)) return 0.0;
+    const auto& bin = bins[Bucket(q)];
+    return (double(bin.hits) + 1.0 + 6.0 * double(q)) / (double(bin.trials) + 8.0);
+  }
+
+  void Observe(std::span<const float> confidence, int accepted) noexcept {
+    const int n = int(confidence.size());
+    const int limit = std::clamp(accepted, 0, n);
+    for (int i = 0; i < n && i <= limit; ++i) {
+      const float q = confidence[size_t(i)];
+      if (!(q >= 0.0f && q <= 1.0f)) break;
+      auto& bin = bins[Bucket(q)];
+      ++bin.trials;
+      bin.hits += (i < limit) ? 1 : 0;
+    }
+  }
+};
+
+struct NemoRaggedDFlashPlan {
+  static constexpr int kMaxLanes = kMaxSlots;
+  static constexpr int kMaxDraftsPerLane = kLookupRows - 1;  // 7 (Window::input[8], kGdpWindowRows=8)
+  using Widths = std::array<int, kMaxLanes>;
+
+  double prefix[kMaxLanes][kMaxDraftsPerLane + 1]{};
+  int lane_cap[kMaxLanes]{};
+
+  static double LookupExpectedTokens(int lookup_drafts) noexcept {
+    double expected = 0.0, reach = 1.0;
+    const int n = std::clamp(lookup_drafts, 0, kMaxDraftsPerLane);
+    for (int i = 0; i < n; ++i) {
+      reach *= double(BatchVerifyPlanner::kFoundDraft);
+      expected += reach;
+    }
+    return expected;
+  }
+
+  void Include(int lane, const NemoDFlashCalibration& cal, std::span<const float> probs, int max_drafts) noexcept {
+    if (lane < 0 || lane >= kMaxLanes) return;
+    const int cap = std::clamp(max_drafts, 0, std::min<int>(int(probs.size()), kMaxDraftsPerLane));
+    double p = 1.0;
+    int valid = 0;
+    for (int i = 0; i < cap; ++i) {
+      const float q = probs[size_t(i)];
+      if (!(q >= 0.0f && q <= 1.0f)) break;
+      p *= cal.Predict(q);
+      prefix[lane][i] = p;
+      valid = i + 1;
+    }
+    lane_cap[lane] = valid;
+  }
+
+  Widths Choose(int active_sessions, int neural_lanes, int row_budget, int reserved_lookup_drafts = 0,
+                double reserved_lookup_expected = 0.0) const noexcept {
+    Widths widths{}, best{};
+    if (active_sessions < 1 || neural_lanes < 1) return widths;
+    const int n_lanes = std::min(neural_lanes, kMaxLanes);
+    const int clamped_budget = std::clamp(row_budget, active_sessions, kPackedRows);
+    const int base_rows = active_sessions + std::max(0, reserved_lookup_drafts);
+    if (base_rows >= clamped_budget) return widths;
+
+    double expected = double(active_sessions) + std::max(0.0, reserved_lookup_expected);
+    double best_rate = expected / double(BatchVerifyPlanner::PassMs(active_sessions, base_rows));
+    for (int rows = base_rows + 1; rows <= clamped_budget; ++rows) {
+      int best_lane = -1;
+      double best_gain = 0.0;
+      for (int l = 0; l < n_lanes; ++l) {
+        const int w = widths[size_t(l)];
+        if (w >= lane_cap[l]) continue;
+        const double g = prefix[l][w];
+        if (g > best_gain) {
+          best_gain = g;
+          best_lane = l;
+        }
+      }
+      if (best_lane < 0) break;
+      ++widths[size_t(best_lane)];
+      expected += best_gain;
+      const double rate = expected / double(BatchVerifyPlanner::PassMs(active_sessions, rows));
+      if (rate > best_rate) {
+        best_rate = rate;
+        best = widths;
+      }
+    }
+    return best;
+  }
+};
 
 }  // namespace crucible::nemochonk
