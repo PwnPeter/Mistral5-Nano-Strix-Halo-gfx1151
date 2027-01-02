@@ -929,7 +929,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (r.lookup && r.max_tokens>=3 && r.ids.size()+size_t(r.max_tokens)>size_t(r.lookup_min)+2) {
       // A copied span may start anywhere in the prompt, even after a prefix hit.
       s.lookup.emplace(r.lookup_min,r.ids.size()+size_t(r.max_tokens),LookupIndex::Mode::PrimaryOnly);
-      s.lookup->Append(r.ids);
+      s.lookup->MarkAndAppendPrompt(r.ids);
       s.views.Start(r.ids, view_vocab_);
     }
   }

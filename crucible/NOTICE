@@ -37,6 +37,7 @@ per-request isolated PromptViews copy drafter (prompt_views.h) adapt code from:
 - https://github.com/strigid-ai/strigid (commits 157f9f66 / 60be216 / 823fe7d v0.8.0, MIT License)
 - https://github.com/gufo-org/gufo (commits 84676202 / a8c1d60 #2704 / 7e72f6f #2725, MIT License)
 - https://github.com/franzmoca/muse-glimmer-gufo-extension (commit d13081140a, MIT License; confidence-based per-request ragged verification heuristic in verify_plan.h)
+- https://github.com/jesdga95/basalt (commits b964be0f90..450076d75e, MIT License; request-local rename-aware CopySuffix cursor & lookahead in draft_policy.h)
 
 The following MIT License applies to ExLlamaV3, Strigid, and gufo:
 
@@ -45,6 +46,7 @@ MIT License
 Copyright (c) 2025 Turboderp
 Copyright (c) 2026 gufo contributors
 Copyright (c) 2026 Strigid contributors
+Copyright (c) 2026 basalt contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
