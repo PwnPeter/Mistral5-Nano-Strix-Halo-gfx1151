@@ -1,4 +1,4 @@
-# Build & Verification Guide — Mistral 5 Nano 95B (`gfx1151`, v1.8.0)
+# Build & Verification Guide — Mistral 5 Nano 95B (`gfx1151`, v1.9.0)
 
 ## 1. Prerequisites
 
@@ -14,8 +14,8 @@
 ./build_fedora.sh --plan --tests
 
 # Build release serving image + GPU verification image (Podman default; set CONTAINER_ENGINE=docker for Docker)
-TAG=localhost/mistral5-nano-gfx1151:v1.8.0 BUILD_JOBS=4 ./build_fedora.sh --tests
-CONTAINER_ENGINE=docker TAG=mistral5-nano-gfx1151:v1.8.0 BUILD_JOBS=4 ./build_fedora.sh --tests
+TAG=localhost/mistral5-nano-gfx1151:v1.9.0 BUILD_JOBS=4 ./build_fedora.sh --tests
+CONTAINER_ENGINE=docker TAG=mistral5-nano-gfx1151:v1.9.0 BUILD_JOBS=4 ./build_fedora.sh --tests
 ```
 
 Verify static repository invariants without touching any GPU:
@@ -36,7 +36,7 @@ podman run --rm --network=none \
   --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --security-opt seccomp=unconfined \
   -v /path/to/model:/models:ro \
-  localhost/mistral5-nano-gfx1151:v1.8.0-tests \
+  localhost/mistral5-nano-gfx1151:v1.9.0-tests \
   bash -lc '
     python3 /src/tools/kernel_regs.py check-spills --strict /build/lib/libcrucible_nemochonk.so && \
     ./nemochonk_native_head_gpu && \
@@ -58,7 +58,7 @@ podman run --rm --name mistral5-nano \
   --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --ipc=host --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
   -v /path/to/model:/models:ro \
-  localhost/mistral5-nano-gfx1151:v1.8.0 \
+  localhost/mistral5-nano-gfx1151:v1.9.0 \
   /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
   --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check
 ```
@@ -70,7 +70,7 @@ docker run --rm --name mistral5-nano \
   --device /dev/kfd --device /dev/dri --group-add video --group-add render \
   --ipc=host --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
   -v /path/to/model:/models:ro \
-  mistral5-nano-gfx1151:v1.8.0 \
+  mistral5-nano-gfx1151:v1.9.0 \
   /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
   --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check
 ```
@@ -83,7 +83,7 @@ podman run --rm --name mistral5-nano \
   --ipc=host --security-opt seccomp=unconfined -p 127.0.0.1:18028:18028 \
   -v /path/to/model:/models:ro \
   -v /path/to/dflash2:/dflash:ro \
-  localhost/mistral5-nano-gfx1151:v1.8.0 \
+  localhost/mistral5-nano-gfx1151:v1.9.0 \
   /models --port 18028 --ctx 262144 --streams 4 --fit off --host-reserve-mib 12288 \
   --dflash /dflash --vision --thinking-loop-guard on --end-of-turn-guard on --default-thinking on --no-update-check
 ```
