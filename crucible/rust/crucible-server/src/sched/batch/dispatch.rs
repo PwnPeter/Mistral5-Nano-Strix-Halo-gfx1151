@@ -9,8 +9,8 @@ use crate::sched::error::SchedResult;
 use crate::sched::job::SchedJob;
 use crate::sched::lines;
 use crate::sched::scheduler::{
-    choose_with, encoder_rows, interleave_passes, packed_mode, Action, ChooseOptions, PendingPrefill,
-    BURST_SHORT_ROWS, ENCODER_SLICE_BAND, TAIL_FLUSH_ROWS,
+    choose_with, encoder_rows, interleave_passes, next_prefill_candidate, packed_mode, Action, ChooseOptions,
+    PendingPrefill, BURST_SHORT_ROWS, ENCODER_SLICE_BAND, TAIL_FLUSH_ROWS,
 };
 use crate::sched::sync::lock;
 use crucible_chat::Value;
@@ -111,11 +111,13 @@ impl Batch {
 
     /// True only when a single prefill command is guaranteed to finish this request and emit TTFT without
     /// intermediate encoder slices, restored small-row heads, paged checkpoint cuts, save-point cuts, or phase cuts.
-    fn single_command_tail_eligible(&self, entry: &LiveRequest, rem: i64) -> bool {
+    pub(crate) fn single_command_tail_eligible(&self, entry: &LiveRequest, rem: i64) -> bool {
         if rem <= 0
             || entry.restored
             || entry.vision_slices > 0
             || entry.prefix_cut != 0
+            || entry.job.after.is_some()
+            || entry.already_emitted > 0
             || entry.job.thinking_routes().is_some()
             || entry.job.payload.fields.get("images").is_some_and(Value::truthy)
             || entry.job.payload.fields.get("cache_breakpoints").is_some_and(Value::truthy)
@@ -123,15 +125,14 @@ impl Batch {
         {
             return false;
         }
-        // Unified paged KV pool (PagedPrefillCut) can split a tail on a 64-token page boundary when cache_control=="auto"
-        // and rem > 64. Only tails <= 64 (or cache_control=="none") are guaranteed single-command completion.
-        if self.kv_pool_op
-            && rem > 64
-            && entry.job.payload.fields.get("cache_control").and_then(Value::as_str) != Some("none")
-        {
-            return false;
+        // NemoChonk's PrefillOne loops internally through chunk_rows and always completes rem <= chunk_rows
+        // in one prefill command. Shared BatchSession engines (Qwen4/GLM/DeepSeek) can split a chunk before
+        // prompt_len via PagedPrefillCut (periodic/tail page checkpoints) or PlanSavePoints (Pre/Margin/Header
+        // cuts) unless cache_control == "bypass" or rem <= 8 (kMaxRows).
+        if self.shared.config().policy().supports_short_decoder_tail_burst {
+            return true;
         }
-        true
+        rem <= 8 || entry.job.payload.fields.get("cache_control").and_then(Value::as_str) == Some("bypass")
     }
 
     /// server/batch_backend.py: _pending_prefills
@@ -152,7 +153,6 @@ impl Batch {
                     last_progress_at: entry.last_prefill_at,
                     progress_credit_s: entry.credit_since_prefill_s,
                     continuation: entry.job.after.is_some() || entry.already_emitted > 0,
-                    single_command_tail: self.single_command_tail_eligible(entry, rem),
                     ..PendingPrefill::new(*id, rem, entry.admitted_at)
                 }
             })
@@ -459,9 +459,20 @@ impl Batch {
         let pending = self.release_together(self.pending_prefills());
         let burst_fresh = !ready.is_empty() && ready.iter().all(|id| !self.active[id].stepped);
         let burst_short_rows = self.prefill_rows.filter(|g| *g >= 64).map_or(0, |g| g.min(BURST_SHORT_ROWS));
-        let tail_flush_rows = self.prefill_rows.filter(|g| *g >= 64).map_or(0, |g| (g / 2).min(TAIL_FLUSH_ROWS));
-        let options = ChooseOptions { burst_fresh, burst_short_rows, tail_flush_rows, ..Default::default() };
         let now = self.mono();
+        let mut tail_flush_rows = self.prefill_rows.filter(|g| *g >= 64).map_or(0, |g| (g / 2).min(TAIL_FLUSH_ROWS));
+        if tail_flush_rows > 0 {
+            let defaults = ChooseOptions::default();
+            let eligible = next_prefill_candidate(now, &pending, self.prefill_rate, defaults).is_some_and(|cid| {
+                pending.iter().find(|p| p.request_id == cid).is_some_and(|p| {
+                    self.active.get(&cid).is_some_and(|e| self.single_command_tail_eligible(e, p.remaining))
+                })
+            });
+            if !eligible {
+                tail_flush_rows = 0;
+            }
+        }
+        let options = ChooseOptions { burst_fresh, burst_short_rows, tail_flush_rows, ..Default::default() };
         let nano_tail = self.nano_tail(&ready, &pending);
         // A slow step can exceed the normal decode deadline. The interleaved chunk already gives
         // this decoder a pass, so do not let that deadline postpone the chunk past the burst limit.

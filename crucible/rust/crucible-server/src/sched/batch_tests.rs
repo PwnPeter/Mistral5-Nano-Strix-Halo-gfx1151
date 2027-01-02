@@ -4348,26 +4348,77 @@ fn nemochonk_dflash_count_rounds_validates_pass_rows_and_preserves_telemetry() {
 
 #[test]
 fn b2_tail_flush_excludes_cuttable_paged_tails_and_never_batches_under_grace() {
-    // P1-14: under unified kv_pool_op, a 160-row prompt on a 512-row grid may split at a 64-token page cut,
-    // so single_command_tail must be false (while <= 64 rows or cache_control="none" remains eligible).
+    // P1-14: shared BatchSession engines (non-NemoChonk) can split via PagedPrefillCut (e.g. 64 remaining rows
+    // crossing periodic checkpoint 320 at cursor 288->352) or unpaged exact-resume Pre cuts (65-token prompt).
+    // Only rem <= 8 (kMaxRows) or cache_control="bypass" is single-command eligible on BatchSession engines.
     let mut s = scripted();
     s.batch.prefill_rows = Some(512);
     s.batch.kv_pool_op = true;
-    let j_160 = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(160)));
-    let j_64 = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(64)));
-    let j_none = job(&format!(r#"{{"ids": {}, "max_tokens": 16, "cache_control": "none"}}"#, range_ids(160)));
-    s.batch.active.insert(1, LiveRequest::new(j_160));
-    s.batch.active.insert(2, LiveRequest::new(j_64));
-    s.batch.active.insert(3, LiveRequest::new(j_none));
+    let j_352 = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(352)));
+    let mut req_352 = LiveRequest::new(j_352);
+    req_352.prefilled = 288; // 64 remaining rows across potential checkpoint 320
+    let j_65 = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(65)));
+    let j_8 = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(8)));
+    let j_bypass = job(&format!(r#"{{"ids": {}, "max_tokens": 16, "cache_control": "bypass"}}"#, range_ids(160)));
+    s.batch.active.insert(1, req_352);
+    s.batch.active.insert(2, LiveRequest::new(j_65));
+    s.batch.active.insert(3, LiveRequest::new(j_8));
+    s.batch.active.insert(4, LiveRequest::new(j_bypass));
     let pending = s.batch.pending_prefills();
-    let by_id = |id: u64| pending.iter().find(|p| p.request_id == id).unwrap().single_command_tail;
-    assert!(!by_id(1), "160-row paged auto prompt can page-cut before completion");
-    assert!(by_id(2), "64-row paged tail completes in a single command");
-    assert!(by_id(3), "cache_control=none prompt bypasses PagedPrefillCut");
+    let by_id = |id: u64| {
+        let p = pending.iter().find(|p| p.request_id == id).unwrap();
+        s.batch.single_command_tail_eligible(&s.batch.active[&id], p.remaining)
+    };
+    assert!(!by_id(1), "BatchSession 64-row paged tail may cross periodic checkpoint");
+    assert!(!by_id(2), "BatchSession 65-row prompt may split at unpaged exact-resume Pre cut");
+    assert!(by_id(3), "BatchSession <= 8 rows (kMaxRows) cannot split");
+    assert!(by_id(4), "BatchSession cache_control=bypass disables PagedPrefillCut and PlanSavePoints");
+
+    // End-to-end schedule() on BatchSession with 65-row auto prompt at 280ms: must NOT grant grace (runs step).
+    let mut bs = scripted();
+    bs.batch.prefill_rows = Some(4096);
+    bs.clock.set(10.0);
+    let mut bs_dec = LiveRequest::new(job(r#"{"ids":[1,2,3,4],"max_tokens":32}"#));
+    bs_dec.ready = true;
+    bs_dec.stepped = true;
+    bs_dec.last_step = Some(9.72);
+    bs.batch.active.insert(1, bs_dec);
+    let mut bs_65 = LiveRequest::new(job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(65))));
+    bs_65.admitted_at = 9.0;
+    bs.batch.active.insert(2, bs_65);
+    let bs_ops = Arc::new(Mutex::new(Vec::<String>::new()));
+    let bs_ref = bs_ops.clone();
+    bs.batch.command_stub = Some(Box::new(move |cmd, _| {
+        bs_ref.lock().unwrap().push(cmd.get("op").and_then(Value::as_str).unwrap_or("").to_string());
+        (10.0, 10.01)
+    }));
+    assert!(bs.batch.schedule().unwrap());
+    assert_eq!(*bs_ops.lock().unwrap(), vec!["step"], "BatchSession 65-row prompt must not receive tail-flush grace");
+
+    // On NemoChonk (supports_short_decoder_tail_burst), PrefillOne always runs rem <= chunk_rows in one command.
+    let mut n = scripted();
+    {
+        let mut cfg = n.batch.shared.config_mut();
+        cfg.model.arch = "nemochonk".into();
+        cfg.model_reported = true;
+    }
+    n.batch.prefill_rows = Some(2048);
+    n.batch.kv_pool_op = true;
+    n.batch.active.insert(1, LiveRequest::new(job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(128)))));
+    let np = n.batch.pending_prefills();
+    assert!(
+        n.batch.single_command_tail_eligible(&n.batch.active[&1], np[0].remaining),
+        "NemoChonk 128-row tail completes in one command"
+    );
 
     // P1-15: under tail-flush grace (280ms > 250ms decode_max, < 330ms grace), dispatch must run ONLY
     // the single tail prefill (never prefill_batch piggybacking extra cold prompts into a 4096-row command).
     let mut b = scripted();
+    {
+        let mut cfg = b.batch.shared.config_mut();
+        cfg.model.arch = "nemochonk".into();
+        cfg.model_reported = true;
+    }
     b.batch.prefill_rows = Some(2048);
     b.batch.prefill_batch_op = true;
     b.batch.prefill_batch_rows = Some(4096);

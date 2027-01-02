@@ -78,9 +78,6 @@ pub struct PendingPrefill {
     pub progress_credit_s: f64,
     /// A think-cap continuation: its client already has the turn's first token.
     pub continuation: bool,
-    /// True only when the next prefill command is guaranteed to complete the prompt and emit TTFT in one step
-    /// (no pending encoder slices, no restored small-row head, and no intermediate page/save/phase cuts).
-    pub single_command_tail: bool,
 }
 
 impl PendingPrefill {
@@ -94,7 +91,6 @@ impl PendingPrefill {
             last_progress_at: None,
             progress_credit_s: 0.0,
             continuation: false,
-            single_command_tail: true,
         }
     }
 }
@@ -144,6 +140,20 @@ pub fn choose(now: f64, ready: &[u64], pending: &[PendingPrefill], last_step: f6
     choose_with(now, ready, pending, last_step, rate, ChooseOptions::default())
 }
 
+/// Returns the request ID that `choose_with` would prefill next under the aging/SRPT policy, if any.
+pub fn next_prefill_candidate(
+    now: f64,
+    pending: &[PendingPrefill],
+    rate: f64,
+    options: ChooseOptions,
+) -> Option<u64> {
+    if pending.is_empty() {
+        None
+    } else {
+        Some(next_prefill(now, pending, rate, options.aging, options.aging_floor))
+    }
+}
+
 /// server/batch_scheduler.py: choose. Waiting turns go first because TTFT is the primary metric; decoders still get
 /// one step whenever decode_max has passed since their last step. When every ready decoder is fresh from the current
 /// burst and short pending prefills remain, extend the decode bound to burst_drain_max so the burst drains before
@@ -170,7 +180,6 @@ pub fn choose_with(
         && pending.iter().any(|item| {
             item.request_id == candidate
                 && !item.continuation
-                && item.single_command_tail
                 && item.remaining > 0
                 && item.remaining <= options.tail_flush_rows
         });
@@ -373,10 +382,6 @@ mod tests {
         // Continuations never receive tail-flush grace (decode_max still preempts them).
         let cont_tail = [cont(6, 26, 9.0)];
         assert_eq!(choose_with(10.0, &[1, 2], &cont_tail, 9.72, 1000.0, established), Some(Action::Step(vec![1, 2])));
-        // Requests that may split before completion (encoder slices, restored heads, paged/save cuts) get no grace.
-        let mut multi_cmd = pp(7, 128, 9.0);
-        multi_cmd.single_command_tail = false;
-        assert_eq!(choose_with(10.0, &[1, 2], &[multi_cmd], 9.72, 1000.0, established), Some(Action::Step(vec![1, 2])));
         // Non-finite grace never starves decoders.
         let inf_grace = ChooseOptions { tail_flush_grace: f64::INFINITY, ..established };
         assert_eq!(choose_with(10.0, &[1, 2, 3], &tail, 9.72, 1000.0, inf_grace), Some(Action::Step(vec![1, 2, 3])));
