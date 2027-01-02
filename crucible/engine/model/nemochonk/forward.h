@@ -613,6 +613,13 @@ class Network final : public Model {
     return 0;
 #endif
   }
+  bool DFlashRaggedEnabled() const override {
+#ifdef __HIPCC__
+    return dflash_active_ && dflash_gpu_ && !exact_ && dflash_gpu_->RaggedEnabled();
+#else
+    return false;
+#endif
+  }
 #ifdef __HIPCC__
   void ObserveDFlashStep(int slot, double dt_ms, int proposed, int accepted, int emitted, bool used_mtp) override;
 #else

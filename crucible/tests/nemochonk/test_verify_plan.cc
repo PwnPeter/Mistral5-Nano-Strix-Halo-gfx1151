@@ -175,18 +175,40 @@ static void TestRaggedDFlashPlan() {
     for (int l = 2; l < 8; ++l) assert(w[l] == 0);
   }
 
-  // 5. Invalid/NaN confidence terminates only that lane's eligible prefix.
+  // 5. Invalid/NaN/zero/negative sentinel confidence terminates only that lane's eligible prefix,
+  // even when the low-confidence bin was heavily trained with positive hits (P1-03).
+  {
+    NemoRaggedDFlashPlan plan{};
+    NemoDFlashCalibration trained{};
+    const float low_ok[] = {0.22f};
+    for (int i = 0; i < 70; ++i) trained.Observe(low_ok, 1);
+    assert(trained.Predict(0.0f) == 0.0);
+    assert(trained.Predict(-1.0f) == 0.0);
+    const float zero_sentinel[] = {0.0f, 0.98f};
+    const float neg_sentinel[] = {-1.0f, 0.98f};
+    const float partial[] = {0.98f, std::numeric_limits<float>::quiet_NaN(), 0.98f};
+    plan.Include(0, trained, partial, 3);
+    plan.Include(1, trained, high, 5);
+    plan.Include(2, trained, zero_sentinel, 2);
+    plan.Include(3, trained, neg_sentinel, 2);
+    const auto w = plan.Choose(4, 4, 16);
+    assert(w[0] == 1 && w[1] == 5 && w[2] == 0 && w[3] == 0);
+  }
+
+  // 6. Extreme / out-of-range inputs never violate clamp preconditions or overflow signed addition (P0-04).
   {
     NemoRaggedDFlashPlan plan{};
     NemoDFlashCalibration fresh{};
-    const float partial[] = {0.98f, std::numeric_limits<float>::quiet_NaN(), 0.98f};
-    plan.Include(0, fresh, partial, 3);
-    plan.Include(1, fresh, high, 5);
-    const auto w = plan.Choose(2, 2, 16);
-    assert(w[0] == 1 && w[1] == 5);
+    plan.Include(0, fresh, high, 7);
+    const auto bad_active = plan.Choose(33, 1, 32);
+    assert(bad_active[0] == 0);
+    const auto bad_budget = plan.Choose(4, 1, 3);
+    assert(bad_budget[0] == 0);
+    const auto huge_res = plan.Choose(2, 1, 16, std::numeric_limits<int>::max(), 100.0);
+    assert(huge_res[0] == 0);
   }
 
-  // 6. BatchDFlashDepth preserves uniform cap (exact/non-ragged) and allows up to min(7, rows-active) when ragged.
+  // 7. BatchDFlashDepth preserves uniform cap (exact/non-ragged) and allows up to min(kLookupRows-1, rows-active).
   assert(BatchDFlashDepth(4, 16, false) == 3);
   assert(BatchDFlashDepth(4, 16, true) == 7);
   assert(BatchDFlashDepth(8, 16, false) == 1);

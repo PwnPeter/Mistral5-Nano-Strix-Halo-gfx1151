@@ -1372,7 +1372,7 @@ __device__ __forceinline__ void RunLinearWalkDevice(
   if (t == 0) {
     shared_pred = anchor; p_cum = 1.0f; e_acc = 1.0f; best_tps = -1.0f; best_d = max_d;
     for (int i = 0; i < dflash::kBlockRows - 1; ++i) {
-      second_tok[i] = -1; second_reach[i] = 0.0f; out_slot->probs[i] = 0.0f;
+      second_tok[i] = -1; second_reach[i] = 0.0f; if (ragged_batch) out_slot->probs[i] = -1.0f;
     }
     if (seed_t1) {
       const int t1 = max(*t1_mtp_dev, 0);
@@ -1381,7 +1381,7 @@ __device__ __forceinline__ void RunLinearWalkDevice(
       if (need_probs) {
         float p0 = t1_mtp_prob_dev ? *t1_mtp_prob_dev : 0.85f;
         if (!(p0 > 0.0f && p0 <= 1.0f)) p0 = 0.85f;
-        out_slot->probs[0] = p0;
+        if (ragged_batch) out_slot->probs[0] = p0;
         p_cum = p0;
         e_acc = 1.0f + p_cum;
         if (solo_curve && 1 >= min(max(curve.min_d, 1), max_d)) {
@@ -1455,8 +1455,9 @@ __device__ __forceinline__ void RunLinearWalkDevice(
           else if (c == second_c) second_num = wv;
         }
         const float p_parent = p_cum;
-        const float pe = (den > 0.0f) ? (chosen_num / den) : 0.0f;
-        out_slot->probs[e] = pe;
+        const bool valid_norm = den > 0.0f && isfinite(den) && isfinite(chosen_num);
+        const float pe = valid_norm ? (chosen_num / den) : 0.0f;
+        if (ragged_batch) out_slot->probs[e] = (valid_norm && pe > 0.0f && pe <= 1.0f) ? pe : -1.0f;
         if (solo_curve) {
           const float p2 = (den > 0.0f && second_c >= 0) ? (second_num / den) : 0.0f;
           second_tok[e] = second_id;
@@ -1485,7 +1486,9 @@ __device__ __forceinline__ void RunLinearWalkDevice(
       out_slot->alt_count = 0;
     }
   }
-  if (t >= final_count && t < dflash::kBlockRows - 1) { out_slot->tokens[t] = 0; out_slot->probs[t] = 0.0f; }
+  if (t >= final_count && t < dflash::kBlockRows - 1) {
+    out_slot->tokens[t] = 0; if (ragged_batch) out_slot->probs[t] = -1.0f;
+  }
 }
 
 __global__ void __launch_bounds__(256) LinearWalkKernel(

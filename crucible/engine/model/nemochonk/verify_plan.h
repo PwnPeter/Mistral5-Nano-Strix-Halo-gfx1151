@@ -327,12 +327,16 @@ struct NemoDFlashCalibration {
     for (auto& b : bins) b = {};
   }
 
+  static constexpr bool ValidConfidence(float q) noexcept {
+    return std::isfinite(q) && q > 0.0f && q <= 1.0f;
+  }
+
   static constexpr int Bucket(float q) noexcept {
     return q >= 0.75f ? 3 : q >= 0.50f ? 2 : q >= 0.25f ? 1 : 0;
   }
 
   double Predict(float q) const noexcept {
-    if (!(q >= 0.0f && q <= 1.0f)) return 0.0;
+    if (!ValidConfidence(q)) return 0.0;
     const auto& bin = bins[Bucket(q)];
     return (double(bin.hits) + 1.0 + 6.0 * double(q)) / (double(bin.trials) + 8.0);
   }
@@ -342,7 +346,7 @@ struct NemoDFlashCalibration {
     const int limit = std::clamp(accepted, 0, n);
     for (int i = 0; i < n && i <= limit; ++i) {
       const float q = confidence[size_t(i)];
-      if (!(q >= 0.0f && q <= 1.0f)) break;
+      if (!ValidConfidence(q)) break;
       auto& bin = bins[Bucket(q)];
       ++bin.trials;
       bin.hits += (i < limit) ? 1 : 0;
@@ -375,7 +379,7 @@ struct NemoRaggedDFlashPlan {
     int valid = 0;
     for (int i = 0; i < cap; ++i) {
       const float q = probs[size_t(i)];
-      if (!(q >= 0.0f && q <= 1.0f)) break;
+      if (!NemoDFlashCalibration::ValidConfidence(q)) break;
       p *= cal.Predict(q);
       prefix[lane][i] = p;
       valid = i + 1;
@@ -386,10 +390,13 @@ struct NemoRaggedDFlashPlan {
   Widths Choose(int active_sessions, int neural_lanes, int row_budget, int reserved_lookup_drafts = 0,
                 double reserved_lookup_expected = 0.0) const noexcept {
     Widths widths{}, best{};
-    if (active_sessions < 1 || neural_lanes < 1) return widths;
+    if (active_sessions < 1 || active_sessions > kPackedRows || neural_lanes < 1 || row_budget < active_sessions)
+      return widths;
     const int n_lanes = std::min(neural_lanes, kMaxLanes);
-    const int clamped_budget = std::clamp(row_budget, active_sessions, kPackedRows);
-    const int base_rows = active_sessions + std::max(0, reserved_lookup_drafts);
+    const int clamped_budget = std::min(row_budget, kPackedRows);
+    const int avail_after_active = clamped_budget - active_sessions;
+    const int reserved = std::clamp(reserved_lookup_drafts, 0, avail_after_active);
+    const int base_rows = active_sessions + reserved;
     if (base_rows >= clamped_budget) return widths;
 
     double expected = double(active_sessions) + std::max(0.0, reserved_lookup_expected);

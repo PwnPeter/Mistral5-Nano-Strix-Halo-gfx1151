@@ -495,7 +495,7 @@ inline int ResolveDFlashBatchMtpMin(bool exact) {
   if (!ParseDraftChainOption(crucible::SwitchText("CRUCIBLE_DRAFT_CHAIN"), "batch_mtp_min", val) || val.empty()) return 2;
   if (val == "0" || val == "off" || val == "false") return 0;
   const int n = std::atoi(val.c_str());
-  if (n < 2 || n > kMaxSlots) throw std::invalid_argument("nemochonk dflash2: batch_mtp_min must be 0 or 2..8, got " + val);
+  if (n < 2 || n > kMaxSlots) throw std::invalid_argument("nemochonk dflash2: batch_mtp_min must be 0 or 2..16, got " + val);
   return n;
 }
 
@@ -1049,6 +1049,7 @@ class GpuRuntime {
     if (s.pending_count > 0) {
       if (target_end >= s.pending_pos0 && target_end <= s.pending_pos0 + s.pending_count) {
         s.pending_count = target_end - s.pending_pos0;
+        s.ragged_cal.Reset();
         return true;
       }
       s.pending_count = 0;
@@ -1056,7 +1057,7 @@ class GpuRuntime {
     }
     auto& ref = s.ref;
     if (target_end == ref.end) {
-      s.stale = false;
+      s.stale = false; s.ragged_cal.Reset();
       return true;
     }
     if (target_end > ref.end) return false;
@@ -1075,7 +1076,7 @@ class GpuRuntime {
     ref.layer_valid = next_valid;
     ref.end = target_end;
     ref.valid = max_v;
-    s.stale = false;
+    s.stale = false; s.ragged_cal.Reset();
     return true;
   }
 
@@ -1120,7 +1121,7 @@ class GpuRuntime {
     d.pending_count = 0;
     d.pending_pos0 = 0;
     d.stale = s.stale;
-    d.arbiter = s.arbiter;
+    d.arbiter = s.arbiter; d.ragged_cal.Reset();
     return true;
   }
 
@@ -1226,7 +1227,7 @@ class GpuRuntime {
     slots_[size_t(slot)]->pending_count = 0;
     slots_[size_t(slot)]->pending_pos0 = 0;
     slots_[size_t(slot)]->stale = false;
-    slots_[size_t(slot)]->arbiter.Reset();
+    slots_[size_t(slot)]->arbiter.Reset(); slots_[size_t(slot)]->ragged_cal.Reset();
     ref.layer_valid = next_valid;
     ref.end = target_end;
     ref.valid = max_v;
