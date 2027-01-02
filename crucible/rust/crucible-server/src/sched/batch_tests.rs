@@ -4345,3 +4345,57 @@ fn nemochonk_dflash_count_rounds_validates_pass_rows_and_preserves_telemetry() {
     assert!(s.batch.count_rounds(&toks4, "verify_step", Some(&Value::Int(32))).is_ok());
     assert!(s.batch.count_rounds(&toks4, "verify_step", Some(&Value::Int(33))).is_err());
 }
+
+#[test]
+fn b2_tail_flush_excludes_cuttable_paged_tails_and_never_batches_under_grace() {
+    // P1-14: under unified kv_pool_op, a 160-row prompt on a 512-row grid may split at a 64-token page cut,
+    // so single_command_tail must be false (while <= 64 rows or cache_control="none" remains eligible).
+    let mut s = scripted();
+    s.batch.prefill_rows = Some(512);
+    s.batch.kv_pool_op = true;
+    let j_160 = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(160)));
+    let j_64 = job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(64)));
+    let j_none = job(&format!(r#"{{"ids": {}, "max_tokens": 16, "cache_control": "none"}}"#, range_ids(160)));
+    s.batch.active.insert(1, LiveRequest::new(j_160));
+    s.batch.active.insert(2, LiveRequest::new(j_64));
+    s.batch.active.insert(3, LiveRequest::new(j_none));
+    let pending = s.batch.pending_prefills();
+    let by_id = |id: u64| pending.iter().find(|p| p.request_id == id).unwrap().single_command_tail;
+    assert!(!by_id(1), "160-row paged auto prompt can page-cut before completion");
+    assert!(by_id(2), "64-row paged tail completes in a single command");
+    assert!(by_id(3), "cache_control=none prompt bypasses PagedPrefillCut");
+
+    // P1-15: under tail-flush grace (280ms > 250ms decode_max, < 330ms grace), dispatch must run ONLY
+    // the single tail prefill (never prefill_batch piggybacking extra cold prompts into a 4096-row command).
+    let mut b = scripted();
+    b.batch.prefill_rows = Some(2048);
+    b.batch.prefill_batch_op = true;
+    b.batch.prefill_batch_rows = Some(4096);
+    b.batch.prefill_interleave = 0;
+    b.batch.streams = 4;
+    b.clock.set(10.0);
+    let dec_job = job(r#"{"ids":[1,2,3,4],"max_tokens":32}"#);
+    let mut dec = LiveRequest::new(dec_job);
+    dec.ready = true;
+    dec.stepped = true;
+    dec.last_step = Some(9.72); // 0.28s elapsed -> inside +0.08s tail-flush grace!
+    b.batch.active.insert(1, dec);
+    let mut tail_req = LiveRequest::new(job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(128))));
+    tail_req.admitted_at = 9.0;
+    let mut peer_req = LiveRequest::new(job(&format!(r#"{{"ids": {}, "max_tokens": 16}}"#, range_ids(900))));
+    peer_req.admitted_at = 9.0;
+    b.batch.active.insert(2, tail_req);
+    b.batch.active.insert(3, peer_req);
+    let seen_ops = Arc::new(Mutex::new(Vec::<(String, Option<i64>)>::new()));
+    let seen_ref = seen_ops.clone();
+    b.batch.command_stub = Some(Box::new(move |cmd, rows| {
+        let op = cmd.get("op").and_then(Value::as_str).unwrap_or("").to_string();
+        seen_ref.lock().unwrap().push((op, rows));
+        (10.0, 10.01)
+    }));
+    assert!(b.batch.schedule().unwrap());
+    let ops = seen_ops.lock().unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].0, "prefill", "P1-15 tail-flush grace must dispatch single prefill, never prefill_batch");
+    assert_eq!(ops[0].1, Some(128));
+}

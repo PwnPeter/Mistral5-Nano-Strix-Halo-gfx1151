@@ -78,8 +78,9 @@ pub struct PendingPrefill {
     pub progress_credit_s: f64,
     /// A think-cap continuation: its client already has the turn's first token.
     pub continuation: bool,
-    /// True while vision encoder slices remain; a single prefill command runs one slice rather than finishing TTFT.
-    pub has_encoder_work: bool,
+    /// True only when the next prefill command is guaranteed to complete the prompt and emit TTFT in one step
+    /// (no pending encoder slices, no restored small-row head, and no intermediate page/save/phase cuts).
+    pub single_command_tail: bool,
 }
 
 impl PendingPrefill {
@@ -93,7 +94,7 @@ impl PendingPrefill {
             last_progress_at: None,
             progress_credit_s: 0.0,
             continuation: false,
-            has_encoder_work: false,
+            single_command_tail: true,
         }
     }
 }
@@ -169,7 +170,7 @@ pub fn choose_with(
         && pending.iter().any(|item| {
             item.request_id == candidate
                 && !item.continuation
-                && !item.has_encoder_work
+                && item.single_command_tail
                 && item.remaining > 0
                 && item.remaining <= options.tail_flush_rows
         });
@@ -372,10 +373,10 @@ mod tests {
         // Continuations never receive tail-flush grace (decode_max still preempts them).
         let cont_tail = [cont(6, 26, 9.0)];
         assert_eq!(choose_with(10.0, &[1, 2], &cont_tail, 9.72, 1000.0, established), Some(Action::Step(vec![1, 2])));
-        // Pending vision encoder slices need more than one step to emit TTFT, so no tail-flush grace.
-        let mut enc_tail = pp(7, 128, 9.0);
-        enc_tail.has_encoder_work = true;
-        assert_eq!(choose_with(10.0, &[1, 2], &[enc_tail], 9.72, 1000.0, established), Some(Action::Step(vec![1, 2])));
+        // Requests that may split before completion (encoder slices, restored heads, paged/save cuts) get no grace.
+        let mut multi_cmd = pp(7, 128, 9.0);
+        multi_cmd.single_command_tail = false;
+        assert_eq!(choose_with(10.0, &[1, 2], &[multi_cmd], 9.72, 1000.0, established), Some(Action::Step(vec![1, 2])));
         // Non-finite grace never starves decoders.
         let inf_grace = ChooseOptions { tail_flush_grace: f64::INFINITY, ..established };
         assert_eq!(choose_with(10.0, &[1, 2, 3], &tail, 9.72, 1000.0, inf_grace), Some(Action::Step(vec![1, 2, 3])));

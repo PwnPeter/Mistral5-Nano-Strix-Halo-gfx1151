@@ -109,6 +109,31 @@ impl Batch {
         Ok(ready)
     }
 
+    /// True only when a single prefill command is guaranteed to finish this request and emit TTFT without
+    /// intermediate encoder slices, restored small-row heads, paged checkpoint cuts, save-point cuts, or phase cuts.
+    fn single_command_tail_eligible(&self, entry: &LiveRequest, rem: i64) -> bool {
+        if rem <= 0
+            || entry.restored
+            || entry.vision_slices > 0
+            || entry.prefix_cut != 0
+            || entry.job.thinking_routes().is_some()
+            || entry.job.payload.fields.get("images").is_some_and(Value::truthy)
+            || entry.job.payload.fields.get("cache_breakpoints").is_some_and(Value::truthy)
+            || self.state_disk
+        {
+            return false;
+        }
+        // Unified paged KV pool (PagedPrefillCut) can split a tail on a 64-token page boundary when cache_control=="auto"
+        // and rem > 64. Only tails <= 64 (or cache_control=="none") are guaranteed single-command completion.
+        if self.kv_pool_op
+            && rem > 64
+            && entry.job.payload.fields.get("cache_control").and_then(Value::as_str) != Some("none")
+        {
+            return false;
+        }
+        true
+    }
+
     /// server/batch_backend.py: _pending_prefills
     pub fn pending_prefills(&self) -> Vec<PendingPrefill> {
         self.active
@@ -127,7 +152,7 @@ impl Batch {
                     last_progress_at: entry.last_prefill_at,
                     progress_credit_s: entry.credit_since_prefill_s,
                     continuation: entry.job.after.is_some() || entry.already_emitted > 0,
-                    has_encoder_work: entry.vision_slices > 0,
+                    single_command_tail: self.single_command_tail_eligible(entry, rem),
                     ..PendingPrefill::new(*id, rem, entry.admitted_at)
                 }
             })
@@ -443,6 +468,7 @@ impl Batch {
         let last_step = if nano_tail { now } else { self.step_clock(&ready) };
         let action = choose_with(now, &ready, &pending, last_step, self.prefill_rate, options);
         let Some(mut action) = action else { return Ok(false) };
+        let tail_grace_active = !ready.is_empty() && !burst_fresh && now - last_step >= options.decode_max;
         if let Action::Prefill(target) = action {
             if self.entry(target)?.job.after.is_none() && self.awaiting_continuation() {
                 // A held chunk leaves the device to the ready decoders; the capped job does not step.
@@ -458,7 +484,10 @@ impl Batch {
         match action {
             Action::Prefill(target) => {
                 self.nano_burst = None;
-                let batch = self.prefill_batch_candidates(target, &pending)?;
+                // Under bounded tail-flush grace, dispatch ONLY the selected single-command tail so extra cold
+                // prompts cannot piggyback into a multi-prompt prefill_batch past the decode deadline.
+                let batch =
+                    if tail_grace_active { vec![] } else { self.prefill_batch_candidates(target, &pending)? };
                 if batch.len() >= 2 {
                     self.prefill_batch(&batch)?;
                 } else {
