@@ -317,6 +317,18 @@ void CheckRenameAwareCopySuffix() {
     Check(!la_real.tokens.empty() && la_pred.tokens == la_real.tokens && la_maxp.tokens == la_real.tokens,
           "P1-12/P0-03 CopySuffixProposeAfter must match Append+Find and handle INT_MAX probes");
 
+    // P1-12 reduced-probe cursor seeding parity: hypothetical cursor uses Append's internal limits.
+    LookupIndex rp(3, 1024, LookupIndex::Mode::PrimaryOnly);
+    const std::array<int, 12> rp_prompt{1, 2, 3, 4, 9, 2, 3, 4, 8, 1, 2, 3};
+    rp.MarkAndAppendPrompt(rp_prompt);
+    const std::array<int, 1> rp_extra{4};
+    const auto rp_look = rp.CopySuffixProposeAfter(rp_extra, 1, 3, 1);
+    rp.Append(rp_extra);
+    const auto rp_real = rp.CopySuffixPropose(1, 3, 1);
+    Check(rp_look.tokens == rp_real.tokens && rp_look.match_len == rp_real.match_len &&
+              rp_look.tokens == (std::vector<int>{9}) && rp_look.match_len == 4,
+          "P1-12 CopySuffixProposeAfter must match Append+Propose under reduced probe limit");
+
     // P1-13: Zero-reallocation buffer reuse on CopySuffixDraftInto & CopySuffixProposeInto.
     std::vector<int> reused;
     reused.reserve(LookupIndex::kCopySuffixMaxDraft);

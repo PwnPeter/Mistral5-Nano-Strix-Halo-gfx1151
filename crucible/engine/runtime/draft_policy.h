@@ -617,7 +617,8 @@ class LookupIndex {
       if (pos >= renames.prompt) {
         AdvanceRename(look, renames, at, live_from, pos);
         if (look.next == 0 && renames.source == 0) {
-          const auto m = FindWithExtra(at, live_from, pos + 1, kMatchLimit, max_probes, min_, max_comparisons);
+          const auto m = FindWithExtra(at, live_from, pos + 1, kMatchLimit, kCopySuffixProbeLimit, min_,
+                                       kCopySuffixMaxComparisons);
           if (m.end >= int64_t(live_from) && m.length >= min_ && size_t(m.end) < pos + 1) {
             look = {size_t(m.end), m.length, -1, 0};
           }
